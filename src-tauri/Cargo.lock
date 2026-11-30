@@ -3221,9 +3221,11 @@ dependencies = [
 name = "ssh-manager"
 version = "0.1.0"
 dependencies = [
+ "glob",
  "portable-pty",
  "serde",
  "serde_json",
+ "shell-words",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

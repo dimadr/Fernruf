@@ -1,3 +1,4 @@
+mod ssh_config;
 mod terminal;
 
 use std::process::{Command, Stdio};
@@ -82,6 +83,7 @@ pub fn run() {
         .manage(terminal::TerminalState::default())
         .invoke_handler(tauri::generate_handler![
             ssh_probe,
+            ssh_config::ssh_aliases,
             terminal::terminal_open,
             terminal::terminal_write,
             terminal::terminal_resize,

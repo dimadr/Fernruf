@@ -1,20 +1,49 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
   let terminalVisible = $state(false);
   import { invoke } from '@tauri-apps/api/core';
 
-  let servers = $state(['178']);
-  let selected = $state('178');
+  let servers = $state<string[]>([]);
+  let selected = $state('');
   let alias = $state('');
   let output = $state('');
   let status = $state('Не подключён');
   let busy = $state(false);
+
   let online = $state(false);
+  let importing = $state(false);
+  let importStatus = $state('');
+  let manual: string[] = [];
+
+  async function importServers() {
+    importing = true;
+    try {
+      const imported = await invoke<string[]>('ssh_aliases');
+      servers = [...new Set([...imported, ...manual])];
+
+      if (!servers.includes(selected)) {
+        selectServer(servers[0] ?? '');
+      }
+
+      importStatus = 'Импортировано: ' + imported.length;
+    } catch (e) {
+      importStatus = String(e);
+    } finally {
+      importing = false;
+    }
+  }
+
+  onMount(() => {
+    void importServers();
+  });
+
 
   function addServer() {
     const name = alias.trim();
     if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
     if (!servers.includes(name)) servers = [...servers, name];
+    if (!manual.includes(name)) manual.push(name);
     selectServer(name);
     alias = '';
   }
@@ -59,6 +88,13 @@
       </button>
     {/each}
 
+
+    <button disabled={busy || terminalVisible || importing}
+      onclick={importServers}>
+      {importing ? 'Импорт...' : 'Обновить список'}
+    </button>
+    <p class="import-status">{importStatus}</p>
+
     <input bind:value={alias} placeholder="SSH-алиас" />
     <button disabled={busy || terminalVisible} onclick={addServer}>
       + Добавить сервер
@@ -69,20 +105,20 @@
     <header>
       <div>
         <small>SERVER</small>
-        <h1>{selected}</h1>
+        <h1>{selected || 'Нет сервера'}</h1>
       </div>
       <span class:online>{status}</span>
     </header>
 
     <div class="actions">
-      <button onclick={() => terminalVisible = !terminalVisible}>
+      <button disabled={!selected || importing} onclick={() => terminalVisible = !terminalVisible}>
         {terminalVisible ? 'Закрыть терминал' : 'Терминал'}
       </button>
-      <button disabled={busy}
+      <button disabled={busy || !selected || importing}
         onclick={() => probe(false)}>
         Проверить SSH
       </button>
-      <button disabled={busy}
+      <button disabled={busy || !selected || importing}
         onclick={() => probe(true)}>
         Мониторинг
       </button>
@@ -186,5 +222,11 @@
   main.terminal-open section {
     max-height: 25vh;
     overflow-y: auto;
+  }
+
+  .import-status {
+    font-size: 11px;
+    color: #999;
+    overflow-wrap: anywhere;
   }
 </style>

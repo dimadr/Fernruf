@@ -85,7 +85,9 @@ pub fn terminal_open(
     for arg in [
         "-tt",
         "-o",
-        "BatchMode=yes",
+        "BatchMode=no",
+        "-o",
+        "AddKeysToAgent=1h",
         "-o",
         "StrictHostKeyChecking=yes",
         "-o",
