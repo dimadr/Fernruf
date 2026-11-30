@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
+  import HistoryPanel from '../lib/HistoryPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
@@ -14,6 +15,8 @@
   let light = $state(false);
   let collapsed = $state(false);
   let terminalVisible = $state(false);
+  let historyVisible = $state(false);
+  let historyRevision = $state(0);
   let keyHost = $state('');
   let keys = $state<string[]>([]);
   let key = $state('');
@@ -49,6 +52,7 @@
       servers = [...new Set([...hosts, ...prefs.manual])];
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
+        if (!selected) historyVisible = false;
       }
     } catch (e) {
       importError = String(e);
@@ -160,7 +164,12 @@
   }
 
   async function collect(host: string) {
-    const metrics = await invoke<Metrics>('ssh_metrics', { host });
+    let metrics: Metrics;
+    try {
+      metrics = await invoke<Metrics>('ssh_metrics', { host, interval: prefs.interval });
+    } finally {
+      if (monitor && historyVisible && selected === host) historyRevision++;
+    }
     if (!monitor) return;
     const sample = { metrics, updated: Date.now() };
     states.set(host, { state: 'ok', ...sample });
@@ -193,6 +202,11 @@
     terminalVisible = true;
   }
 
+  function openHistory(host: string) {
+    selected = host;
+    historyVisible = true;
+  }
+
   function uptime(seconds: number) {
     const days = Math.floor(seconds / 86400);
     const hours = Math.floor(seconds % 86400 / 3600);
@@ -211,7 +225,7 @@
     </div>
 
     <button class="nav active"
-      onclick={() => terminalVisible = false}>
+      onclick={() => { terminalVisible = false; historyVisible = false; }}>
       {collapsed ? '▦' : '▦  Dashboard'}
     </button>
 
@@ -253,9 +267,9 @@
   <main>
     <header>
       <div>
-        <h1>{terminalVisible ? selected : 'Dashboard'}</h1>
+        <h1>{terminalVisible ? selected : historyVisible ? 'История' : 'Dashboard'}</h1>
         <small>
-          {terminalVisible ? 'Interactive SSH session' : 'Infrastructure'}
+          {terminalVisible ? 'Interactive SSH session' : historyVisible ? selected : 'Infrastructure'}
         </small>
       </div>
 
@@ -266,6 +280,8 @@
         <button onclick={() => terminalVisible = false}>
           Закрыть терминал
         </button>
+      {:else if historyVisible && selected}
+        <button onclick={() => historyVisible = false}>Dashboard</button>
       {:else}
         <label class="interval">Интервал
           <select aria-label="Интервал автоматического мониторинга" value={prefs.interval}
@@ -293,6 +309,8 @@
           <TerminalPane host={selected} />
         {/key}
       </div>
+    {:else if historyVisible && selected}
+      <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
     {:else}
       <div class="cards">
         {#each filtered as host (host)}
@@ -302,7 +320,8 @@
             <div class="card-title">
               <i class:ok={h.state === 'ok'}
                  class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
-              <strong>{host}</strong>
+              <button class="host-title" title={'История ' + host}
+                onclick={() => openHistory(host)}>{host}</button>
               <span class="status">
                 {h.state === 'ok' ? 'Online' :
                  h.state === 'locked' ? 'Locked' :
@@ -316,6 +335,7 @@
               <button onclick={() => openTerminal(host)}>Terminal</button>
               <button disabled={h.busy} onclick={() => check(host)}>SSH</button>
               <button disabled={h.busy} onclick={() => refresh(host)}>↻ Metrics</button>
+              <button onclick={() => openHistory(host)}>История</button>
             </div>
             <div class="monitor-controls">
               <label class="auto">
@@ -511,7 +531,7 @@
 
   article.chosen { border-color: var(--muted); }
   .card-title { justify-content: flex-start; margin-bottom: 7px; }
-  .card-title strong { font-size: 16px; }
+  .host-title { font-size:16px; font-weight:700; border:0; padding:0; background:transparent; text-align:left; }
   .status { margin-left: auto; color: var(--muted); font-size: 10px; }
 
   i {
@@ -589,7 +609,7 @@
   .auth { color: #d5b66a; }
   .light .auth, .light .unlock { color: #85621c; }
   .actions { flex-wrap: wrap; }
-  .hostname, .card-title strong, .details p {
+  .hostname, .host-title, .details p {
     display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .details { display: grid; grid-template-rows: repeat(4, 1.5em); }

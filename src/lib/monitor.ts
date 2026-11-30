@@ -2,6 +2,7 @@ export const intervals = [15, 30, 60, 120] as const;
 export type Interval = typeof intervals[number];
 export type Status = 'unknown' | 'ok' | 'locked' | 'offline';
 export type Metrics = {
+  net_rx?: number | null; net_tx?: number | null; history_warning?: string;
   hostname: string; os: string; cpu: number; ram: number; disk: number; uptime: number; load: string;
 };
 export type HostState = {

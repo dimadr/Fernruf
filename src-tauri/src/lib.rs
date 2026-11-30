@@ -1,4 +1,5 @@
 mod auth;
+mod history;
 mod host_error;
 mod metrics;
 mod process_group;
@@ -33,6 +34,12 @@ async fn ssh_probe(host: String, metrics: bool) -> Result<String, host_error::Ho
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            app.manage(history::History::new(
+                app.path().app_data_dir().map_err(|e| e.to_string()),
+            ));
+            Ok(())
+        })
         .manage(terminal::TerminalState::default())
         .on_page_load(|webview, payload| {
             if webview.label() == "main"
@@ -54,6 +61,8 @@ pub fn run() {
             auth::ssh_unlock,
             ssh_config::ssh_aliases,
             metrics::ssh_metrics,
+            history::history_series,
+            history::history_set_retention,
             terminal::terminal_generation,
             terminal::terminal_ack,
             terminal::terminal_open,
