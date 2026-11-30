@@ -1,0 +1,199 @@
+use crate::ssh_runner;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::process::Command;
+
+struct Unlock {
+    keys: Vec<String>,
+    constraints: Vec<String>,
+    socket: PathBuf,
+}
+
+fn policy(value: &str) -> Result<Vec<String>, String> {
+    let words: Vec<_> = value.split_whitespace().collect();
+    let mut args = Vec::new();
+    let lifetime = match words.as_slice() {
+        ["false" | "no"] => return Err("AddKeysToAgent=no запрещает добавление ключа".into()),
+        ["true" | "yes" | "ask"] => None,
+        ["confirm", rest @ ..] => {
+            args.push("-c".into());
+            match rest {
+                [] => None,
+                [time] => Some(*time),
+                _ => return Err("Unknown AddKeysToAgent policy".into()),
+            }
+        }
+        ["ask", time] | [time] => Some(*time),
+        _ => return Err("Unknown AddKeysToAgent policy".into()),
+    };
+    if let Some(time) = lifetime {
+        if !time.parse::<u32>().is_ok_and(|n| n > 0) {
+            return Err("Unsupported agent lifetime".into());
+        }
+        args.extend(["-t".into(), time.into()]);
+    }
+    Ok(args)
+}
+
+fn value<'a>(config: &'a str, name: &str) -> Option<&'a str> {
+    config
+        .lines()
+        .filter_map(|s| s.split_once(' '))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+fn identity_path(raw: &str, config: &str, host: &str, home: &Path) -> Option<PathBuf> {
+    let mut path = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            path.push_str(match chars.next()? {
+                '%' => "%",
+                'n' => host,
+                'h' => value(config, "hostname")?,
+                'p' => value(config, "port")?,
+                'r' => value(config, "user")?,
+                'd' => home.to_str()?,
+                _ => return None,
+            });
+        } else if c == '$' && chars.as_str().starts_with('{') {
+            chars.next();
+            let (name, rest) = chars.as_str().split_once('}')?;
+            path.push_str(&env::var(name).ok()?);
+            chars = rest.chars();
+        } else {
+            path.push(c);
+        }
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        Some(home.join(rest))
+    } else if path.starts_with('~') || path == "none" {
+        None
+    } else {
+        Some(std::path::absolute(path).ok()?)
+    }
+}
+
+async fn plan(host: &str) -> Result<Unlock, String> {
+    if !ssh_runner::valid_alias(host) {
+        return Err("Invalid SSH alias".into());
+    }
+    let mut command = Command::new("/usr/bin/ssh");
+    command.args([
+        "-G",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        host,
+    ]);
+    let result = ssh_runner::bounded(command, Duration::from_secs(20)).await?;
+    if !result.status.success() {
+        return Err("OpenSSH не смог прочитать конфигурацию".into());
+    }
+    let config = std::str::from_utf8(&result.stdout).map_err(|e| e.to_string())?;
+    let constraints = policy(value(config, "addkeystoagent").unwrap_or("no"))?;
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME not set")?);
+    let socket = PathBuf::from(env::var_os("SSH_AUTH_SOCK").ok_or("SSH Agent недоступен")?);
+    if !socket.is_absolute() {
+        return Err("SSH_AUTH_SOCK must be absolute".into());
+    }
+    if let Some(agent) = value(config, "identityagent") {
+        if agent != "SSH_AUTH_SOCK"
+            && agent != "$SSH_AUTH_SOCK"
+            && identity_path(agent, config, host, &home).as_deref() != Some(socket.as_path())
+        {
+            return Err(
+                "Для этого хоста настроен другой SSH Agent. Разблокируйте ключ в его интерфейсе."
+                    .into(),
+            );
+        }
+    }
+    let keys: Vec<_> = config
+        .lines()
+        .filter_map(|s| s.strip_prefix("identityfile "))
+        .filter_map(|s| identity_path(s, config, host, &home))
+        .filter(|p| p.is_file() && p.extension().is_none_or(|ext| ext != "pub"))
+        .filter_map(|p| p.into_os_string().into_string().ok())
+        .collect();
+    if keys.is_empty() {
+        return Err("Доступные файловые IdentityFile не найдены".into());
+    }
+    Ok(Unlock {
+        keys,
+        constraints,
+        socket,
+    })
+}
+
+#[tauri::command]
+pub async fn ssh_unlock_keys(host: String) -> Result<Vec<String>, String> {
+    Ok(plan(&host).await?.keys)
+}
+
+#[tauri::command]
+pub async fn ssh_unlock(host: String, key: String) -> Result<(), crate::host_error::HostError> {
+    let plan = plan(&host).await?;
+    if !plan.keys.contains(&key) {
+        return Err("IdentityFile изменился".into());
+    }
+    let mut command = Command::new("/usr/bin/ssh-add");
+    #[cfg(target_os = "macos")]
+    command
+        .env(
+            "SSH_ASKPASS",
+            env::current_exe().map_err(|e| e.to_string())?,
+        )
+        .env("SSH_MANAGER_LOCAL_ASKPASS", "1")
+        .env("APPLE_SSH_ADD_BEHAVIOR", "openssh");
+    #[cfg(not(target_os = "macos"))]
+    {
+        let helper = [
+            "/usr/lib/openssh/gnome-ssh-askpass",
+            "/usr/bin/ssh-askpass",
+            "/usr/libexec/openssh/ssh-askpass",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .ok_or("Установите системный ssh-askpass")?;
+        command.env("SSH_ASKPASS", helper);
+    }
+    command
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("SSH_AUTH_SOCK", plan.socket)
+        .args(plan.constraints)
+        .arg("--")
+        .arg(key);
+    let result = ssh_runner::bounded(command, Duration::from_secs(120)).await?;
+    if !result.status.success() {
+        return Err("Локальная разблокировка отменена или не удалась".into());
+    }
+    crate::ssh_probe(host, false).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserves_agent_constraints() {
+        assert!(policy("false").is_err());
+        assert!(policy("ask").unwrap().is_empty());
+        assert_eq!(policy("confirm 3600").unwrap(), ["-c", "-t", "3600"]);
+        assert_eq!(policy("120").unwrap(), ["-t", "120"]);
+        assert!(policy("unexpected").is_err());
+    }
+    #[test]
+    fn identity_tokens_are_not_shell_expanded() {
+        assert_eq!(
+            identity_path("~/%n-%r", "user me", "lab", Path::new("/home/me")).unwrap(),
+            Path::new("/home/me/lab-me")
+        );
+        assert!(identity_path("~/%Z", "", "", Path::new("/")).is_none());
+    }
+}

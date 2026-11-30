@@ -9,7 +9,7 @@
   let status = $state('Подключение...');
 
   type TerminalEvent =
-    | { type: 'output'; data: number[] }
+    | { type: 'output'; id: number; sequence: number; data: number[] }
     | { type: 'exit'; code: number };
 
   onMount(() => {
@@ -20,10 +20,24 @@
     let ended = false;
     let queue = Promise.resolve();
 
-    function send(data: Uint8Array) {
+    const inputLimit = 65536;
+    let queuedInput = 0;
+    const encoder = new TextEncoder();
+
+    function send(text: string) {
       const target = id;
       if (target === undefined || disposed || ended) return;
 
+      if (text.length > inputLimit - queuedInput) {
+        status = 'Ввод не отправлен: очередь превышает 64 КиБ';
+        return;
+      }
+      const data = encoder.encode(text);
+      if (data.length > inputLimit - queuedInput) {
+        status = 'Ввод не отправлен: очередь превышает 64 КиБ';
+        return;
+      }
+      queuedInput += data.length;
       queue = queue.then(async () => {
         for (let offset = 0; offset < data.length; offset += 8192) {
           if (disposed || ended) return;
@@ -34,10 +48,11 @@
         }
       }).catch(e => {
         if (!disposed && !ended) status = String(e);
-      });
+      }).finally(() => { queuedInput -= data.length; });
     }
 
     async function start() {
+      const generation = await invoke<number>('terminal_generation');
       const { Terminal } = await import('@xterm/xterm');
       const { FitAddon } = await import('@xterm/addon-fit');
 
@@ -70,7 +85,13 @@
         if (disposed) return;
 
         if (event.type === 'output') {
-          term.write(new Uint8Array(event.data));
+          term.write(new Uint8Array(event.data), () => {
+            if (disposed) return;
+            void invoke('terminal_ack', { id: event.id, sequence: event.sequence }).catch(e => {
+              status = String(e);
+              void invoke('terminal_close', { id: event.id }).catch(console.error);
+            });
+          });
         } else {
           ended = true;
           term.options.disableStdin = true;
@@ -78,10 +99,10 @@
         }
       };
 
-      term.onData(data => send(new TextEncoder().encode(data)));
+      term.onData(send);
 
       const sessionId = await invoke<number>('terminal_open', {
-        host,
+        host, generation,
         cols: term.cols,
         rows: term.rows,
         channel

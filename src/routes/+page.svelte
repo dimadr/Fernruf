@@ -1,232 +1,561 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import TerminalPane from '../lib/TerminalPane.svelte';
-  let terminalVisible = $state(false);
+  import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
+  import TerminalPane from '../lib/TerminalPane.svelte';
+
+  type Metrics = {
+    hostname: string;
+    os: string;
+    cpu: number;
+    ram: number;
+    disk: number;
+    uptime: number;
+    load: string;
+  };
+
+  type HostState = {
+    state: 'unknown' | 'ok' | 'locked' | 'offline';
+    busy?: boolean;
+    metrics?: Metrics;
+    message?: string;
+    updated?: string;
+  };
 
   let servers = $state<string[]>([]);
   let selected = $state('');
+  let query = $state('');
   let alias = $state('');
-  let output = $state('');
-  let status = $state('Не подключён');
-  let busy = $state(false);
-
-  let online = $state(false);
+  let light = $state(false);
+  let collapsed = $state(false);
+  let terminalVisible = $state(false);
+  let keyHost = $state('');
+  let keys = $state<string[]>([]);
+  let key = $state('');
   let importing = $state(false);
-  let importStatus = $state('');
+  let importError = $state('');
   let manual: string[] = [];
+
+  const states = new SvelteMap<string, HostState>();
+
+  let filtered = $derived(
+    servers.filter(h =>
+      h.toLowerCase().includes(query.toLowerCase()))
+  );
+
+  let online = $derived(
+    servers.filter(h => states.get(h)?.state === 'ok').length
+  );
+
+  function info(host: string): HostState {
+    return states.get(host) ?? { state: 'unknown' };
+  }
 
   async function importServers() {
     importing = true;
+    importError = '';
     try {
-      const imported = await invoke<string[]>('ssh_aliases');
-      servers = [...new Set([...imported, ...manual])];
-
+      const hosts = await invoke<string[]>('ssh_aliases');
+      servers = [...new Set([...hosts, ...manual])];
       if (!servers.includes(selected)) {
-        selectServer(servers[0] ?? '');
+        selected = servers[0] ?? '';
       }
-
-      importStatus = 'Импортировано: ' + imported.length;
     } catch (e) {
-      importStatus = String(e);
+      importError = String(e);
     } finally {
       importing = false;
     }
   }
 
   onMount(() => {
+    light = localStorage.getItem('theme') === 'light';
     void importServers();
   });
 
+  function toggleTheme() {
+    light = !light;
+    localStorage.setItem('theme', light ? 'light' : 'dark');
+  }
 
   function addServer() {
     const name = alias.trim();
     if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
-    if (!servers.includes(name)) servers = [...servers, name];
     if (!manual.includes(name)) manual.push(name);
-    selectServer(name);
+    if (!servers.includes(name)) servers = [...servers, name];
+    selected = name;
     alias = '';
   }
 
-  function selectServer(host: string) {
-    selected = host;
-    online = false;
-    output = '';
-    status = 'Не подключён';
+  function failure(e: unknown): HostState {
+    if (e && typeof e === 'object' && 'message' in e && 'state' in e) {
+      const state = e.state === 'locked' || e.state === 'offline' ? e.state : 'unknown';
+      return { state, message: String(e.message) };
+    }
+    return { state: 'unknown', message: String(e) };
   }
 
-  async function probe(metrics: boolean) {
-    busy = true;
-    online = false;
-    status = 'Подключение...';
+  async function chooseKey(host: string) {
+    if (info(host).busy) return;
+    const previous = info(host);
+    states.set(host, { ...previous, busy: true });
     try {
-      output = await invoke<string>('ssh_probe', {
-        host: selected,
-        metrics
-      });
-      online = true;
-      status = 'SSH OK';
+      const choices = await invoke<string[]>('ssh_unlock_keys', { host });
+      keys = choices;
+      key = choices[0];
+      keyHost = host;
+      states.set(host, previous);
+    } catch (e) { states.set(host, { ...previous, message: String(e) }); }
+  }
+
+  async function unlockKey(host: string) {
+    if (info(host).busy) return;
+    const previous = info(host);
+    states.set(host, { ...previous, busy: true });
+    keyHost = '';
+    try {
+      await invoke('ssh_unlock', { host, key });
     } catch (e) {
-      output = String(e);
-      status = 'Ошибка подключения';
-    } finally {
-      busy = false;
+      states.set(host, failure(e));
+      return;
     }
+    states.set(host, { ...previous, state: 'ok', busy: false, message: undefined });
+    await refresh(host);
+  }
+
+  async function refresh(host: string) {
+    if (info(host).busy) return;
+
+    states.set(host, { ...info(host), busy: true });
+
+    try {
+      const metrics = await invoke<Metrics>(
+        'ssh_metrics', { host }
+      );
+
+      states.set(host, {
+        state: 'ok',
+        metrics,
+        updated: new Date().toLocaleTimeString()
+      });
+    } catch (e) {
+      states.set(host, failure(e));
+    }
+  }
+
+  async function check(host: string) {
+    if (info(host).busy) return;
+    const previous = info(host);
+    states.set(host, { ...info(host), busy: true });
+
+    try {
+      const result = await invoke<string>('ssh_probe', {
+        host, metrics: false
+      });
+      states.set(host, {
+        ...previous,
+        busy: false,
+        state: 'ok',
+        message: result
+      });
+    } catch (e) {
+      states.set(host, failure(e));
+    }
+  }
+
+  function openTerminal(host: string) {
+    selected = host;
+    terminalVisible = true;
+  }
+
+  function uptime(seconds: number) {
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor(seconds % 86400 / 3600);
+    return `${days}d ${hours}h`;
   }
 </script>
 
-<div class="app">
+<div class="app" class:light class:collapsed>
   <aside>
-    <h2>SSH Manager</h2>
-    <small>INFRASTRUCTURE</small>
-
-    {#each servers as host}
-      <button class:active={selected === host}
-        disabled={busy || terminalVisible}
-        onclick={() => selectServer(host)}>
-        SSH / {host}
-      </button>
-    {/each}
-
-
-    <button disabled={busy || terminalVisible || importing}
-      onclick={importServers}>
-      {importing ? 'Импорт...' : 'Обновить список'}
-    </button>
-    <p class="import-status">{importStatus}</p>
-
-    <input bind:value={alias} placeholder="SSH-алиас" />
-    <button disabled={busy || terminalVisible} onclick={addServer}>
-      + Добавить сервер
-    </button>
-  </aside>
-
-  <main class:terminal-open={terminalVisible}>
-    <header>
-      <div>
-        <small>SERVER</small>
-        <h1>{selected || 'Нет сервера'}</h1>
-      </div>
-      <span class:online>{status}</span>
-    </header>
-
-    <div class="actions">
-      <button disabled={!selected || importing} onclick={() => terminalVisible = !terminalVisible}>
-        {terminalVisible ? 'Закрыть терминал' : 'Терминал'}
-      </button>
-      <button disabled={busy || !selected || importing}
-        onclick={() => probe(false)}>
-        Проверить SSH
-      </button>
-      <button disabled={busy || !selected || importing}
-        onclick={() => probe(true)}>
-        Мониторинг
+    <div class="brand">
+      {#if !collapsed}<strong>SSH Manager</strong>{/if}
+      <button onclick={() => collapsed = !collapsed}
+        aria-label="Toggle sidebar">
+        {collapsed ? '»' : '«'}
       </button>
     </div>
 
-    <section>
-      <h3>Server output</h3>
-      <pre>{output || 'Нет данных'}</pre>
-    </section>
+    <button class="nav active"
+      onclick={() => terminalVisible = false}>
+      {collapsed ? '▦' : '▦  Dashboard'}
+    </button>
 
-    {#if terminalVisible}
-      <TerminalPane host={selected} />
+    {#if !collapsed}
+      <p class="label">SERVERS · {servers.length}</p>
+      <input placeholder="Поиск серверов" bind:value={query} />
+
+      <div class="hosts">
+        {#each filtered as host (host)}
+          <button class:selected={selected === host}
+            onclick={() => {
+              selected = host;
+              if (terminalVisible) terminalVisible = false;
+            }}>
+            <i class:ok={info(host).state === 'ok'}
+               class:locked={info(host).state === 'locked'} class:failed={info(host).state === 'offline'}></i>
+            {host}
+          </button>
+        {/each}
+      </div>
+
+      <input placeholder="SSH-алиас" bind:value={alias} />
+      <button onclick={addServer}>+ Добавить</button>
+      <button disabled={importing || terminalVisible}
+        onclick={importServers}>Обновить список</button>
+      {#if importError}
+        <small>{importError}</small>
+      {/if}
     {/if}
 
-    <footer>OpenSSH · Local only · Zero telemetry</footer>
+    <div class="bottom">
+      <button onclick={toggleTheme} aria-label="Toggle theme">
+        {collapsed ? '◐' : light ? '◐ Тёмная тема' : '◐ Светлая тема'}
+      </button>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div>
+        <h1>{terminalVisible ? selected : 'Dashboard'}</h1>
+        <small>
+          {terminalVisible ? 'Interactive SSH session' : 'Infrastructure'}
+        </small>
+      </div>
+
+      {#if terminalVisible}
+        <button onclick={() => refresh(selected)}>
+          Мониторинг
+        </button>
+        <button onclick={() => terminalVisible = false}>
+          Закрыть терминал
+        </button>
+      {:else}
+        <button disabled={!selected || info(selected).busy}
+          onclick={() => refresh(selected)}>
+          ↻ {selected || 'Обновить'}
+        </button>
+      {/if}
+    </header>
+
+    {#if terminalVisible}
+      <div class="terminal-area">
+        {#if info(selected).metrics}
+          {@const m = info(selected).metrics!}
+          <div class="summary">
+            CPU {m.cpu}% · RAM {m.ram}% · Disk {m.disk}%
+          </div>
+        {/if}
+
+        {#key selected}
+          <TerminalPane host={selected} />
+        {/key}
+      </div>
+    {:else}
+      <div class="cards">
+        {#each filtered as host (host)}
+          {@const h = info(host)}
+
+          <article class:chosen={selected === host}>
+            <div class="card-title">
+              <i class:ok={h.state === 'ok'}
+                 class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
+              <strong>{host}</strong>
+              <span class="status">
+                {h.state === 'ok' ? 'Online' :
+                 h.state === 'locked' ? 'Locked' :
+                 h.state === 'offline' ? 'Offline' : 'Unknown'}
+              </span>
+            </div>
+
+            <small>{h.metrics?.hostname ?? 'OpenSSH host'}</small>
+
+            <div class="actions">
+              <button onclick={() => openTerminal(host)}>Terminal</button>
+              {#if keyHost === host && h.state === 'locked'}
+                <select bind:value={key} aria-label="Локальный SSH-ключ">
+                  {#each keys as path}<option value={path}>{path}</option>{/each}
+                </select>
+                <button disabled={h.busy} onclick={() => unlockKey(host)}>Добавить в локальный агент</button>
+                <button onclick={() => keyHost = ''}>Отмена</button>
+              {:else if h.state === 'locked'}
+                <button class="unlock"
+                  disabled={h.busy} onclick={() => chooseKey(host)}>
+                  Разблокировать
+                </button>
+              {/if}
+              <button disabled={h.busy}
+                onclick={() => check(host)}>SSH</button>
+              <button disabled={h.busy}
+                onclick={() => refresh(host)}>↻ Metrics</button>
+            </div>
+
+            {#each [
+              ['CPU', h.metrics?.cpu],
+              ['RAM', h.metrics?.ram],
+              ['DISK', h.metrics?.disk]
+            ] as metric}
+              <div class="metric">
+                <small>{metric[0]}</small>
+                <progress max="100"
+                  value={Number(metric[1] ?? 0)}></progress>
+                <span>
+                  {metric[1] === undefined ? '—' : metric[1] + '%'}
+                </span>
+              </div>
+            {/each}
+
+            <div class="details">
+              {#if h.metrics}
+                {uptime(h.metrics.uptime)} · {h.metrics.os}
+                <p>Load: {h.metrics.load} · {h.updated}</p>
+              {:else}
+                <p>Метрики не получены</p>
+              {/if}
+
+              {#if h.message && h.state !== 'ok'}
+                <p class:error={h.state === "offline"} class:auth={h.state === "locked"}>{h.message}</p>
+              {/if}
+            </div>
+          </article>
+        {/each}
+      </div>
+    {/if}
+
+    <footer>
+      <span>OpenSSH · Local only</span>
+      <span>{servers.length} hosts · {online} SSH OK</span>
+    </footer>
   </main>
 </div>
 
 <style>
   :global(body) {
     margin: 0;
-    background: #292929;
-    color: #ddd;
-    font-family: system-ui, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
   }
 
-  .app { display: flex; min-height: 100vh; }
+  .app {
+    --bg: #191919;
+    --panel: #232323;
+    --surface: #2b2b2b;
+    --line: #414141;
+    --text: #e6e6e6;
+    --muted: #9c9c9c;
+    --accent: #85b99a;
+    --error: #d78c8c;
+    --track: #161616;
+    --active: #e2e2e2;
+    --active-text: #222;
+
+    height: 100vh;
+    display: flex;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+  }
+
+  .app.light {
+    --bg: #f4f4f4;
+    --panel: #fff;
+    --surface: #ececec;
+    --line: #d8d8d8;
+    --text: #242424;
+    --muted: #686868;
+    --accent: #43835c;
+    --error: #a63e3e;
+    --track: #ddd;
+    --active: #333;
+    --active-text: #fff;
+  }
 
   aside {
-    width: 200px;
-    padding: 18px;
-    background: #222;
-    border-right: 1px solid #454545;
+    width: 220px;
     flex-shrink: 0;
-  }
-
-  aside button, input {
-    display: block;
-    width: 100%;
-    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    padding: 14px;
+    gap: 8px;
     box-sizing: border-box;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
   }
 
-  main { flex: 1; padding: 24px; min-width: 0; }
-  header { display: flex; justify-content: space-between; }
-  h1 { margin-top: 5px; }
-  small { color: #999; letter-spacing: 1px; }
-  .actions { display: flex; gap: 12px; }
+  .collapsed aside { width: 65px; padding: 10px; }
+
+  .brand, header, .card-title, footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .brand { margin: 4px 0 18px; }
 
   button, input {
-    background: #353535;
-    color: #ddd;
-    border: 1px solid #555;
-    border-radius: 6px;
-    padding: 10px 14px;
+    font: inherit;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 9px;
+    padding: 8px 12px;
+    box-sizing: border-box;
+    min-width: 0;
   }
 
   button { cursor: pointer; }
-  button:hover, button.active { background: #365448; }
+  button:hover { filter: brightness(1.13); }
   button:disabled { opacity: .5; cursor: default; }
+  .nav { text-align: left; }
+  .active { background: var(--active); color: var(--active-text); }
+  .label { font-size: 10px; color: var(--muted); letter-spacing: 1px; }
+  small { color: var(--muted); }
 
-  section {
-    margin-top: 24px;
-    padding: 18px;
-    background: #353535;
-    border: 1px solid #505050;
-    border-radius: 8px;
-  }
-
-  pre {
-    color: #a8d5b8;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    font-size: 12px;
-  }
-
-  .online { color: #81c5a0; }
-  footer { margin-top: 20px; color: #888; font-size: 12px; }
-
-  .app {
-    height: 100vh;
+  .hosts {
+    flex: 1;
     min-height: 0;
-    overflow: hidden;
-  }
-
-  aside {
     overflow-y: auto;
   }
+
+  .hosts button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    margin-bottom: 4px;
+    border-color: transparent;
+    background: transparent;
+    text-align: left;
+  }
+
+  .hosts button.selected {
+    background: var(--surface);
+    border-color: var(--line);
+  }
+
+  .bottom { margin-top: auto; }
+  .bottom button { width: 100%; }
 
   main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    overflow-y: auto;
+    padding: 22px;
     box-sizing: border-box;
   }
 
-  header, .actions, section, footer {
-    flex-shrink: 0;
-  }
+  header { flex-shrink: 0; margin-bottom: 20px; }
+  header > div { margin-right: auto; }
+  h1 { font-size: 22px; margin: 0 0 5px; }
 
-  main.terminal-open section {
-    max-height: 25vh;
+  .cards {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
+    align-content: start;
+    gap: 16px;
   }
 
-  .import-status {
+  article {
+    padding: 20px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    min-width: 0;
+  }
+
+  article.chosen { border-color: var(--muted); }
+  .card-title { justify-content: flex-start; margin-bottom: 7px; }
+  .card-title strong { font-size: 16px; }
+  .status { margin-left: auto; color: var(--muted); font-size: 10px; }
+
+  i {
+    width: 8px;
+    height: 8px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: #777;
+  }
+
+  i.ok { background: var(--accent); }
+  i.failed { background: var(--error); }
+
+  .actions { display: flex; gap: 7px; margin: 16px 0; }
+  .actions button { border-radius: 20px; font-size: 11px; }
+
+  .metric {
+    display: grid;
+    grid-template-columns: 35px 1fr 44px;
+    align-items: center;
+    gap: 12px;
+    margin: 13px 0;
     font-size: 11px;
-    color: #999;
+  }
+
+  .metric span { text-align: right; }
+
+  progress {
+    appearance: none;
+    width: 100%;
+    height: 6px;
+    border: 0;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--track);
+  }
+
+  progress::-webkit-progress-bar { background: var(--track); }
+  progress::-webkit-progress-value {
+    background: var(--accent);
+    border-radius: 10px;
+  }
+
+  .details {
+    color: var(--muted);
+    font-size: 11px;
+    margin-top: 20px;
     overflow-wrap: anywhere;
   }
+
+  .error { color: var(--error); }
+  .terminal-area {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .summary { color: var(--muted); font-size: 12px; }
+
+  footer {
+    flex-shrink: 0;
+    padding-top: 14px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+
+  i.locked { background: #d5b66a; }
+
+  .unlock {
+    color: #d5b66a;
+    border-color: #9c8248;
+  }
+
+  .auth { color: #d5b66a; }
+  .light .auth, .light .unlock { color: #85621c; }
+  .actions { flex-wrap: wrap; }
 </style>
