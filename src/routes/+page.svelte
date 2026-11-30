@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TerminalPane from '../lib/TerminalPane.svelte';
+  let terminalVisible = $state(false);
   import { invoke } from '@tauri-apps/api/core';
 
   let servers = $state(['178']);
@@ -51,19 +53,19 @@
 
     {#each servers as host}
       <button class:active={selected === host}
-        disabled={busy}
+        disabled={busy || terminalVisible}
         onclick={() => selectServer(host)}>
         SSH / {host}
       </button>
     {/each}
 
     <input bind:value={alias} placeholder="SSH-алиас" />
-    <button disabled={busy} onclick={addServer}>
+    <button disabled={busy || terminalVisible} onclick={addServer}>
       + Добавить сервер
     </button>
   </aside>
 
-  <main>
+  <main class:terminal-open={terminalVisible}>
     <header>
       <div>
         <small>SERVER</small>
@@ -73,6 +75,9 @@
     </header>
 
     <div class="actions">
+      <button onclick={() => terminalVisible = !terminalVisible}>
+        {terminalVisible ? 'Закрыть терминал' : 'Терминал'}
+      </button>
       <button disabled={busy}
         onclick={() => probe(false)}>
         Проверить SSH
@@ -87,6 +92,10 @@
       <h3>Server output</h3>
       <pre>{output || 'Нет данных'}</pre>
     </section>
+
+    {#if terminalVisible}
+      <TerminalPane host={selected} />
+    {/if}
 
     <footer>OpenSSH · Local only · Zero telemetry</footer>
   </main>
@@ -152,4 +161,30 @@
 
   .online { color: #81c5a0; }
   footer { margin-top: 20px; color: #888; font-size: 12px; }
+
+  .app {
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  aside {
+    overflow-y: auto;
+  }
+
+  main {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+
+  header, .actions, section, footer {
+    flex-shrink: 0;
+  }
+
+  main.terminal-open section {
+    max-height: 25vh;
+    overflow-y: auto;
+  }
 </style>
