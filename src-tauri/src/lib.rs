@@ -39,11 +39,13 @@ pub fn run() {
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
             {
                 webview.state::<terminal::TerminalState>().invalidate();
+                ssh_runner::stop_requests(false);
             }
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.state::<terminal::TerminalState>().invalidate();
+                ssh_runner::stop_requests(true);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -59,6 +61,11 @@ pub fn run() {
             terminal::terminal_resize,
             terminal::terminal_close
         ])
-        .run(tauri::generate_context!())
-        .expect("Application error");
+        .build(tauri::generate_context!())
+        .expect("Application error")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                ssh_runner::stop_requests(true);
+            }
+        });
 }

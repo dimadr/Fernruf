@@ -1,17 +1,35 @@
 use std::io;
 use std::process::{Output, Stdio};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use futures_util::future::try_join;
+use futures_util::future::{Either, select, try_join};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
 const STREAM_LIMIT: usize = 64 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(20);
-static SSH_SLOTS: Semaphore = Semaphore::const_new(4);
+const MAX_PROCESSES: usize = 4;
+static SSH_SLOTS: Semaphore = Semaphore::const_new(MAX_PROCESSES);
+static CLOSING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+// The main event loop calls this before a replacement dashboard starts, or before exit.
+// A supervisor holds its permit through kill and wait, so acquiring all slots drains it.
+pub fn stop_requests(closing: bool) {
+    CLOSING.send_if_modified(|closed| {
+        if *closed {
+            return false;
+        }
+        *closed = closing;
+        true
+    });
+    tauri::async_runtime::block_on(async {
+        let _all = SSH_SLOTS.acquire_many(MAX_PROCESSES as u32).await;
+    });
+}
 
 pub fn valid_alias(host: &str) -> bool {
     !host.is_empty()
@@ -76,6 +94,13 @@ fn start(
     slots: &'static Semaphore,
     timeout: Duration,
 ) -> io::Result<JoinHandle<io::Result<Output>>> {
+    let stop = CLOSING.subscribe();
+    if *stop.borrow() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Dashboard closed",
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let permit = slots.try_acquire().map_err(|_| {
         io::Error::new(
@@ -92,8 +117,14 @@ fn start(
                 "SSH command timed out",
             ));
         }
+        if stop.has_changed().unwrap_or(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Dashboard closed",
+            ));
+        }
         let mut child = spawn_piped(command)?;
-        supervise(&mut child, deadline).await
+        supervise(&mut child, deadline, stop).await
     }))
 }
 
@@ -124,7 +155,11 @@ async fn read_stream(stream: impl AsyncRead + Unpin, name: &str) -> io::Result<V
     Ok(bytes)
 }
 
-async fn supervise(child: &mut Child, deadline: Instant) -> io::Result<Output> {
+async fn supervise(
+    child: &mut Child,
+    deadline: Instant,
+    mut stop: watch::Receiver<bool>,
+) -> io::Result<Output> {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let capture = async {
@@ -136,10 +171,18 @@ async fn supervise(child: &mut Child, deadline: Instant) -> io::Result<Output> {
             stderr,
         })
     };
-    let error = match timeout_at(deadline, capture).await {
-        Ok(Ok(output)) => return Ok(output),
-        Ok(Err(error)) => error,
-        Err(_) => io::Error::new(io::ErrorKind::TimedOut, "SSH command timed out"),
+    let error = match select(
+        Box::pin(timeout_at(deadline, capture)),
+        Box::pin(stop.changed()),
+    )
+    .await
+    {
+        Either::Left((Ok(Ok(output)), _)) => return Ok(output),
+        Either::Left((Ok(Err(error)), _)) => error,
+        Either::Left((Err(_), _)) => {
+            io::Error::new(io::ErrorKind::TimedOut, "SSH command timed out")
+        }
+        Either::Right(_) => io::Error::new(io::ErrorKind::Interrupted, "Dashboard closed"),
     };
 
     // The pipes have been dropped, including if a helper inherited their write ends.
@@ -174,7 +217,7 @@ mod tests {
 
     async fn output(script: &str, timeout: Duration) -> io::Result<Output> {
         let mut child = spawn_piped(shell(script)).unwrap();
-        let result = supervise(&mut child, Instant::now() + timeout).await;
+        let result = supervise(&mut child, Instant::now() + timeout, CLOSING.subscribe()).await;
         assert!(child.id().is_none(), "supervisor returned before reap");
         result
     }
@@ -225,6 +268,24 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::TimedOut);
                 assert!(started.elapsed() < Duration::from_secs(3));
             }
+        });
+    }
+
+    #[test]
+    fn closing_dashboard_interrupts_and_reaps_inflight_poll() {
+        check(async {
+            let (signal, receiver) = watch::channel(false);
+            let mut child = spawn_piped(shell("exec sleep 10")).unwrap();
+            let deadline = Instant::now() + TIME_LIMIT;
+            let (result, ()) =
+                futures_util::future::join(supervise(&mut child, deadline, receiver), async {
+                    tokio::task::yield_now().await;
+                    signal.send_replace(true);
+                })
+                .await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(child.id().is_none());
+            assert!(Instant::now() < deadline);
         });
     }
 

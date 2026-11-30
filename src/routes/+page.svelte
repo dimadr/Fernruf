@@ -4,23 +4,8 @@
   import { invoke } from '@tauri-apps/api/core';
   import TerminalPane from '../lib/TerminalPane.svelte';
 
-  type Metrics = {
-    hostname: string;
-    os: string;
-    cpu: number;
-    ram: number;
-    disk: number;
-    uptime: number;
-    load: string;
-  };
-
-  type HostState = {
-    state: 'unknown' | 'ok' | 'locked' | 'offline';
-    busy?: boolean;
-    metrics?: Metrics;
-    message?: string;
-    updated?: string;
-  };
+  import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
+    type HostState, type Interval, type Metrics } from '../lib/monitor';
 
   let servers = $state<string[]>([]);
   let selected = $state('');
@@ -34,7 +19,11 @@
   let key = $state('');
   let importing = $state(false);
   let importError = $state('');
-  let manual: string[] = [];
+  let prefs = $state(readPreferences(null));
+  let storageError = $state('');
+  let enabled = $derived(new Set(prefs.enabled));
+  let locked = $derived(new Set(prefs.locked));
+  let monitor: DashboardMonitor | undefined;
 
   const states = new SvelteMap<string, HostState>();
 
@@ -48,7 +37,7 @@
   );
 
   function info(host: string): HostState {
-    return states.get(host) ?? { state: 'unknown' };
+    return states.get(host) ?? { state: locked.has(host) ? 'locked' : 'unknown' };
   }
 
   async function importServers() {
@@ -56,7 +45,8 @@
     importError = '';
     try {
       const hosts = await invoke<string[]>('ssh_aliases');
-      servers = [...new Set([...hosts, ...manual])];
+      if (!monitor) return;
+      servers = [...new Set([...hosts, ...prefs.manual])];
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
       }
@@ -64,13 +54,65 @@
       importError = String(e);
     } finally {
       importing = false;
+      configureMonitor();
     }
   }
 
   onMount(() => {
-    light = localStorage.getItem('theme') === 'light';
+    try {
+      prefs = readPreferences(localStorage.getItem(settingsKey));
+      light = localStorage.getItem('theme') === 'light';
+      for (const host of prefs.enabled) {
+        const sample = readSample(localStorage.getItem(sampleKey(host)));
+        if (sample) states.set(host, { ...info(host), ...sample });
+      }
+    } catch { storageError = 'Локальные настройки недоступны'; }
+    servers = [...prefs.manual];
+    monitor = new DashboardMonitor(collect, (host, error) => {
+      const next = failure(info(host), error);
+      states.set(host, next);
+      if (next.state === 'locked') setLocked(host, true);
+    });
     void importServers();
+    function stop() { monitor?.stop(); monitor = undefined; }
+    function pageHide(event: PageTransitionEvent) { if (!event.persisted) stop(); }
+    window.addEventListener('pagehide', pageHide);
+    return () => { window.removeEventListener('pagehide', pageHide); stop(); };
   });
+
+  function configureMonitor() {
+    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h)), prefs.interval);
+  }
+
+  function save() {
+    try { localStorage.setItem(settingsKey, JSON.stringify(prefs)); storageError = ''; }
+    catch { storageError = 'Не удалось сохранить настройки мониторинга'; }
+  }
+
+  function setIntervalSeconds(value: number) {
+    if (!intervals.includes(value as Interval)) return;
+    prefs.interval = value as Interval;
+    save();
+    configureMonitor();
+  }
+
+  function toggleMonitoring(host: string) {
+    const disable = enabled.has(host);
+    prefs.enabled = disable ? prefs.enabled.filter(h => h !== host) : [...prefs.enabled, host];
+    save();
+    if (disable) {
+      try { localStorage.removeItem(sampleKey(host)); }
+      catch { storageError = 'Не удалось удалить сохранённые метрики'; }
+    }
+    configureMonitor();
+  }
+
+  function setLocked(host: string, paused: boolean) {
+    if (locked.has(host) === paused) return;
+    prefs.locked = paused ? [...prefs.locked, host] : prefs.locked.filter(h => h !== host);
+    save();
+    configureMonitor();
+  }
 
   function toggleTheme() {
     light = !light;
@@ -80,86 +122,70 @@
   function addServer() {
     const name = alias.trim();
     if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
-    if (!manual.includes(name)) manual.push(name);
+    if (!prefs.manual.includes(name)) { prefs.manual.push(name); save(); }
     if (!servers.includes(name)) servers = [...servers, name];
     selected = name;
     alias = '';
+    configureMonitor();
   }
 
-  function failure(e: unknown): HostState {
-    if (e && typeof e === 'object' && 'message' in e && 'state' in e) {
-      const state = e.state === 'locked' || e.state === 'offline' ? e.state : 'unknown';
-      return { state, message: String(e.message) };
+  function chooseKey(host: string) {
+    monitor?.request(host, async () => {
+      const previous = info(host);
+      states.set(host, { ...previous, busy: true });
+      try {
+        const choices = await invoke<string[]>('ssh_unlock_keys', { host });
+        if (!monitor) return;
+        keys = choices;
+        key = choices[0];
+        keyHost = host;
+        states.set(host, previous);
+      } catch (e) {
+        if (monitor) states.set(host, { ...previous, message: String(e) });
+      }
+    });
+  }
+
+  function unlockKey(host: string) {
+    const identity = key;
+    monitor?.request(host, async () => {
+      states.set(host, { ...info(host), busy: true });
+      keyHost = '';
+      await invoke('ssh_unlock', { host, key: identity });
+      if (!monitor) return;
+      setLocked(host, false);
+      states.set(host, { ...info(host), state: 'ok', busy: false, message: undefined });
+      await collect(host);
+    });
+  }
+
+  async function collect(host: string) {
+    const metrics = await invoke<Metrics>('ssh_metrics', { host });
+    if (!monitor) return;
+    const sample = { metrics, updated: Date.now() };
+    states.set(host, { state: 'ok', ...sample });
+    if (enabled.has(host)) {
+      try { localStorage.setItem(sampleKey(host), JSON.stringify(sample)); }
+      catch { storageError = 'Не удалось сохранить последние метрики'; }
     }
-    return { state: 'unknown', message: String(e) };
+    setLocked(host, false);
   }
 
-  async function chooseKey(host: string) {
-    if (info(host).busy) return;
-    const previous = info(host);
-    states.set(host, { ...previous, busy: true });
-    try {
-      const choices = await invoke<string[]>('ssh_unlock_keys', { host });
-      keys = choices;
-      key = choices[0];
-      keyHost = host;
-      states.set(host, previous);
-    } catch (e) { states.set(host, { ...previous, message: String(e) }); }
+  function refresh(host: string) {
+    monitor?.request(host, () => collect(host));
   }
 
-  async function unlockKey(host: string) {
-    if (info(host).busy) return;
-    const previous = info(host);
-    states.set(host, { ...previous, busy: true });
-    keyHost = '';
-    try {
-      await invoke('ssh_unlock', { host, key });
-    } catch (e) {
-      states.set(host, failure(e));
-      return;
-    }
-    states.set(host, { ...previous, state: 'ok', busy: false, message: undefined });
-    await refresh(host);
-  }
-
-  async function refresh(host: string) {
-    if (info(host).busy) return;
-
-    states.set(host, { ...info(host), busy: true });
-
-    try {
-      const metrics = await invoke<Metrics>(
-        'ssh_metrics', { host }
-      );
-
-      states.set(host, {
-        state: 'ok',
-        metrics,
-        updated: new Date().toLocaleTimeString()
-      });
-    } catch (e) {
-      states.set(host, failure(e));
-    }
-  }
-
-  async function check(host: string) {
-    if (info(host).busy) return;
-    const previous = info(host);
-    states.set(host, { ...info(host), busy: true });
-
-    try {
-      const result = await invoke<string>('ssh_probe', {
-        host, metrics: false
-      });
-      states.set(host, {
-        ...previous,
-        busy: false,
-        state: 'ok',
-        message: result
-      });
-    } catch (e) {
-      states.set(host, failure(e));
-    }
+  function check(host: string) {
+    monitor?.request(host, async () => {
+      states.set(host, { ...info(host), busy: true });
+      await invoke<string>('ssh_probe', { host, metrics: false });
+      if (!monitor) return;
+      states.set(host, { ...info(host), state: 'ok', busy: false, message: undefined });
+      if (locked.has(host)) {
+        setLocked(host, false);
+        if (enabled.has(host)) await collect(host);
+      }
+    });
   }
 
   function openTerminal(host: string) {
@@ -216,6 +242,7 @@
       {/if}
     {/if}
 
+    {#if storageError}<small role="alert">{storageError}</small>{/if}
     <div class="bottom">
       <button onclick={toggleTheme} aria-label="Toggle theme">
         {collapsed ? '◐' : light ? '◐ Тёмная тема' : '◐ Светлая тема'}
@@ -240,6 +267,12 @@
           Закрыть терминал
         </button>
       {:else}
+        <label class="interval">Интервал
+          <select aria-label="Интервал автоматического мониторинга" value={prefs.interval}
+            onchange={e => setIntervalSeconds(Number(e.currentTarget.value))}>
+            {#each intervals as seconds}<option value={seconds}>{seconds} с</option>{/each}
+          </select>
+        </label>
         <button disabled={!selected || info(selected).busy}
           onclick={() => refresh(selected)}>
           ↻ {selected || 'Обновить'}
@@ -277,27 +310,31 @@
               </span>
             </div>
 
-            <small>{h.metrics?.hostname ?? 'OpenSSH host'}</small>
+            <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? 'OpenSSH host'}</small>
 
             <div class="actions">
               <button onclick={() => openTerminal(host)}>Terminal</button>
-              {#if keyHost === host && h.state === 'locked'}
+              <button disabled={h.busy} onclick={() => check(host)}>SSH</button>
+              <button disabled={h.busy} onclick={() => refresh(host)}>↻ Metrics</button>
+            </div>
+            <div class="monitor-controls">
+              <label class="auto">
+                <input type="checkbox" role="switch" checked={enabled.has(host)}
+                  aria-label={`Автомониторинг ${host}`} onchange={() => toggleMonitoring(host)} />
+                Авто
+              </label>
+              <button class="unlock" class:concealed={!locked.has(host)}
+                disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>Разблокировать</button>
+            </div>
+            {#if keyHost === host && locked.has(host)}
+              <div class="actions">
                 <select bind:value={key} aria-label="Локальный SSH-ключ">
                   {#each keys as path}<option value={path}>{path}</option>{/each}
                 </select>
                 <button disabled={h.busy} onclick={() => unlockKey(host)}>Добавить в локальный агент</button>
                 <button onclick={() => keyHost = ''}>Отмена</button>
-              {:else if h.state === 'locked'}
-                <button class="unlock"
-                  disabled={h.busy} onclick={() => chooseKey(host)}>
-                  Разблокировать
-                </button>
-              {/if}
-              <button disabled={h.busy}
-                onclick={() => check(host)}>SSH</button>
-              <button disabled={h.busy}
-                onclick={() => refresh(host)}>↻ Metrics</button>
-            </div>
+              </div>
+            {/if}
 
             {#each [
               ['CPU', h.metrics?.cpu],
@@ -315,16 +352,10 @@
             {/each}
 
             <div class="details">
-              {#if h.metrics}
-                {uptime(h.metrics.uptime)} · {h.metrics.os}
-                <p>Load: {h.metrics.load} · {h.updated}</p>
-              {:else}
-                <p>Метрики не получены</p>
-              {/if}
-
-              {#if h.message && h.state !== 'ok'}
-                <p class:error={h.state === "offline"} class:auth={h.state === "locked"}>{h.message}</p>
-              {/if}
+              <p title={h.metrics?.os}>{h.metrics ? `${uptime(h.metrics.uptime)} · ${h.metrics.os}` : 'Метрики не получены'}</p>
+              <p>{h.metrics ? `Load: ${h.metrics.load}` : ''}</p>
+              <p>{h.updated ? `Обновлено ${new Date(h.updated).toLocaleString()}` : ''}</p>
+              <p title={h.message} class:error={h.state === 'offline'} class:auth={h.state === 'locked'}>{h.message ?? ''}</p>
             </div>
           </article>
         {/each}
@@ -402,7 +433,7 @@
 
   .brand { margin: 4px 0 18px; }
 
-  button, input {
+  button, input, select {
     font: inherit;
     border: 1px solid var(--line);
     background: var(--surface);
@@ -558,4 +589,25 @@
   .auth { color: #d5b66a; }
   .light .auth, .light .unlock { color: #85621c; }
   .actions { flex-wrap: wrap; }
+  .hostname, .card-title strong, .details p {
+    display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .details { display: grid; grid-template-rows: repeat(4, 1.5em); }
+  .details p { margin: 0; }
+  .interval, .auto, .monitor-controls { display: flex; align-items: center; gap: 6px; }
+  .interval, .auto { color: var(--muted); font-size: 11px; }
+  .interval select, .monitor-controls button { font-size: 11px; padding: 4px 8px; border-radius: 12px; }
+  .monitor-controls { justify-content: space-between; }
+  .concealed { visibility: hidden; }
+  .auto { cursor: pointer; }
+  .auto input {
+    appearance: none; width: 26px; height: 16px; padding: 2px; margin: 0;
+    border-radius: 12px; background: var(--track); cursor: pointer;
+  }
+  .auto input::before {
+    content: ''; display: block; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--muted);
+  }
+  .auto input:checked { background: var(--accent); }
+  .auto input:checked::before { transform: translateX(10px); background: var(--panel); }
 </style>
