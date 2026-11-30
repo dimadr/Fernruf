@@ -1,0 +1,155 @@
+<script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
+
+  let servers = $state(['178']);
+  let selected = $state('178');
+  let alias = $state('');
+  let output = $state('');
+  let status = $state('Не подключён');
+  let busy = $state(false);
+  let online = $state(false);
+
+  function addServer() {
+    const name = alias.trim();
+    if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
+    if (!servers.includes(name)) servers = [...servers, name];
+    selectServer(name);
+    alias = '';
+  }
+
+  function selectServer(host: string) {
+    selected = host;
+    online = false;
+    output = '';
+    status = 'Не подключён';
+  }
+
+  async function probe(metrics: boolean) {
+    busy = true;
+    online = false;
+    status = 'Подключение...';
+    try {
+      output = await invoke<string>('ssh_probe', {
+        host: selected,
+        metrics
+      });
+      online = true;
+      status = 'SSH OK';
+    } catch (e) {
+      output = String(e);
+      status = 'Ошибка подключения';
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<div class="app">
+  <aside>
+    <h2>SSH Manager</h2>
+    <small>INFRASTRUCTURE</small>
+
+    {#each servers as host}
+      <button class:active={selected === host}
+        disabled={busy}
+        onclick={() => selectServer(host)}>
+        SSH / {host}
+      </button>
+    {/each}
+
+    <input bind:value={alias} placeholder="SSH-алиас" />
+    <button disabled={busy} onclick={addServer}>
+      + Добавить сервер
+    </button>
+  </aside>
+
+  <main>
+    <header>
+      <div>
+        <small>SERVER</small>
+        <h1>{selected}</h1>
+      </div>
+      <span class:online>{status}</span>
+    </header>
+
+    <div class="actions">
+      <button disabled={busy}
+        onclick={() => probe(false)}>
+        Проверить SSH
+      </button>
+      <button disabled={busy}
+        onclick={() => probe(true)}>
+        Мониторинг
+      </button>
+    </div>
+
+    <section>
+      <h3>Server output</h3>
+      <pre>{output || 'Нет данных'}</pre>
+    </section>
+
+    <footer>OpenSSH · Local only · Zero telemetry</footer>
+  </main>
+</div>
+
+<style>
+  :global(body) {
+    margin: 0;
+    background: #292929;
+    color: #ddd;
+    font-family: system-ui, sans-serif;
+  }
+
+  .app { display: flex; min-height: 100vh; }
+
+  aside {
+    width: 200px;
+    padding: 18px;
+    background: #222;
+    border-right: 1px solid #454545;
+    flex-shrink: 0;
+  }
+
+  aside button, input {
+    display: block;
+    width: 100%;
+    margin-top: 10px;
+    box-sizing: border-box;
+  }
+
+  main { flex: 1; padding: 24px; min-width: 0; }
+  header { display: flex; justify-content: space-between; }
+  h1 { margin-top: 5px; }
+  small { color: #999; letter-spacing: 1px; }
+  .actions { display: flex; gap: 12px; }
+
+  button, input {
+    background: #353535;
+    color: #ddd;
+    border: 1px solid #555;
+    border-radius: 6px;
+    padding: 10px 14px;
+  }
+
+  button { cursor: pointer; }
+  button:hover, button.active { background: #365448; }
+  button:disabled { opacity: .5; cursor: default; }
+
+  section {
+    margin-top: 24px;
+    padding: 18px;
+    background: #353535;
+    border: 1px solid #505050;
+    border-radius: 8px;
+  }
+
+  pre {
+    color: #a8d5b8;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+  }
+
+  .online { color: #81c5a0; }
+  footer { margin-top: 20px; color: #888; font-size: 12px; }
+</style>
