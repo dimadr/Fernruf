@@ -3,6 +3,7 @@ identifier = "ssh-manager-commands"
 description = "SSH Manager commands used by the local main WebView."
 commands.allow = [
   "ssh_aliases", "ssh_probe", "ssh_metrics", "history_series", "history_set_retention", "ssh_unlock_keys", "ssh_unlock",
+  "sftp_open", "sftp_run", "sftp_control",
   "terminal_generation", "terminal_open", "terminal_write", "terminal_ack",
   "terminal_resize", "terminal_close"
 ]

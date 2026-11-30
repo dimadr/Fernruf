@@ -3,6 +3,8 @@ mod history;
 mod host_error;
 mod metrics;
 mod process_group;
+#[cfg(unix)]
+mod sftp;
 mod ssh_config;
 use tauri::Manager;
 mod ssh_runner;
@@ -33,7 +35,10 @@ async fn ssh_probe(host: String, metrics: bool) -> Result<String, host_error::Ho
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(unix)]
+    let builder = builder.manage(sftp::Manager::default());
+    builder
         .setup(|app| {
             app.manage(history::History::new(
                 app.path().app_data_dir().map_err(|e| e.to_string()),
@@ -45,18 +50,28 @@ pub fn run() {
             if webview.label() == "main"
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
             {
+                #[cfg(unix)]
+                webview.state::<sftp::Manager>().invalidate(false);
                 webview.state::<terminal::TerminalState>().invalidate();
                 ssh_runner::stop_requests(false);
             }
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                #[cfg(unix)]
+                window.state::<sftp::Manager>().invalidate(true);
                 window.state::<terminal::TerminalState>().invalidate();
                 ssh_runner::stop_requests(true);
             }
         })
         .invoke_handler(tauri::generate_handler![
             ssh_probe,
+            #[cfg(unix)]
+            sftp::sftp_open,
+            #[cfg(unix)]
+            sftp::sftp_run,
+            #[cfg(unix)]
+            sftp::sftp_control,
             auth::ssh_unlock_keys,
             auth::ssh_unlock,
             ssh_config::ssh_aliases,
@@ -72,8 +87,10 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("Application error")
-        .run(|_, event| {
+        .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(unix)]
+                app.state::<sftp::Manager>().invalidate(true);
                 ssh_runner::stop_requests(true);
             }
         });

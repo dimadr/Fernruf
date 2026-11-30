@@ -1,0 +1,286 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { Channel, invoke } from '@tauri-apps/api/core';
+  import { bytes, join, kinds, ordered, parent, type Entry, type Side, type Sort } from './sftp';
+  let { host }: { host: string } = $props();
+  const sides: Side[] = ['local', 'remote'];
+  const columns: [Sort, string][] = [
+    ['name', 'Имя'], ['size', 'Размер'], ['kind', 'Тип'], ['mode', 'Права'], ['modified', 'Изменён']
+  ];
+  const other = (side: Side): Side => side === 'local' ? 'remote' : 'local';
+
+  type Listing = { path: string; entries: Entry[] };
+  type Pane = Listing & {
+    address: string; selection: string[]; sort: Sort; desc: boolean; hidden: boolean; error: string;
+  };
+  type Action =
+    | { type: 'list' }
+    | { type: 'mkdir'; name: string }
+    | { type: 'rename'; name: string; to: string }
+    | { type: 'copy'; names: string[]; destination: string }
+    | { type: 'delete'; names: string[]; confirmed: true };
+  type Progress = { type: 'progress'; path: string; done: number; total: number; speed: number };
+  type Conflict = { type: 'overwrite'; path: string; ticket: number };
+  type Selection = { side: Side; names: string[] };
+  type Edit = Selection & { type: 'mkdir' | 'rename' | 'delete' };
+
+  function pane(): Pane {
+    return { path: '', address: '', entries: [], selection: [], sort: 'name', desc: false, hidden: false, error: '' };
+  }
+  let panels = $state({ local: pane(), remote: pane() });
+  let id = $state<number>();
+  let op = 0, disposed = false;
+  let busy = $state(true), error = $state(''), status = $state('Подключение…');
+  let progress = $state<Progress>(), conflict = $state<Conflict>();
+  let edit = $state<Edit>(), input = $state(''), dragging = $state<Selection>();
+  let ready = $derived(id !== undefined && !busy && !edit && !conflict);
+
+  function control(control: object) {
+    return invoke<void>('sftp_control', { id, control });
+  }
+
+  onMount(() => {
+    async function start() {
+      try {
+        const session = await invoke<number>('sftp_open', { host });
+        if (disposed) {
+          await invoke('sftp_control', { id: session, control: { type: 'close' } });
+          return;
+        }
+        id = session;
+        await list('local', null);
+        if (!disposed) await list('remote', null);
+      } catch (e) {
+        if (!disposed) error = String(e);
+      } finally {
+        if (!disposed) {
+          busy = false;
+          status = '';
+        }
+      }
+    }
+    void start();
+    return () => {
+      disposed = true;
+      if (id !== undefined) void control({ type: 'close' }).catch(() => {});
+    };
+  });
+
+  async function run(side: Side, path: string | null, action: Action) {
+    if (disposed || id === undefined) throw Error('Панель закрыта');
+    const token = ++op;
+    const updates = new Channel<Progress | Conflict>();
+    updates.onmessage = event => {
+      if (disposed || op !== token) return;
+      if (event.type === 'overwrite') conflict = event;
+      else progress = event;
+    };
+    return invoke<Listing | null>('sftp_run', { id, op: token, request: { side, path, action }, updates });
+  }
+
+  async function list(side: Side, path: string | null) {
+    const panel = panels[side];
+    try {
+      const result = await run(side, path, { type: 'list' });
+      if (disposed || !result) return;
+      Object.assign(panel, result, { address: result.path, selection: [], error: '' });
+    } catch (e) {
+      if (!disposed) {
+        panel.error = String(e);
+        panel.address = panel.path;
+      }
+    }
+  }
+
+  async function navigate(side: Side, path: string | null) {
+    if (!ready) return;
+    busy = true;
+    status = 'Чтение каталога…';
+    error = '';
+    await list(side, path);
+    busy = false;
+    status = '';
+  }
+
+  async function act(side: Side, action: Action) {
+    if (busy || disposed) return;
+    busy = true;
+    progress = undefined;
+    error = '';
+    status = action.type === 'copy' ? 'Передача…' : 'Выполнение…';
+    try {
+      await run(side, panels[side].path, action);
+    } catch (e) {
+      if (!disposed) error = String(e);
+    } finally {
+      conflict = undefined;
+      progress = undefined;
+      if (!disposed) {
+        const changed = action.type === 'copy' ? other(side) : side;
+        status = 'Обновление…';
+        await list(changed, panels[changed].path);
+        status = error ? '' : 'Готово';
+        busy = false;
+      }
+    }
+  }
+
+  function toggle(side: Side, name: string) {
+    const panel = panels[side];
+    panel.selection = panel.selection.includes(name)
+      ? panel.selection.filter(n => n !== name) : [...panel.selection, name];
+  }
+
+  function sort(side: Side, key: Sort) {
+    const panel = panels[side];
+    panel.desc = panel.sort === key && !panel.desc;
+    panel.sort = key;
+  }
+
+  function hidden(side: Side) {
+    const panel = panels[side];
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) panel.selection = panel.selection.filter(n => !n.startsWith('.'));
+  }
+
+  function transfer(side: Side, names = panels[side].selection) {
+    const destination = panels[other(side)].path;
+    if (ready && names.length && destination) void act(side, { type: 'copy', names: [...names], destination });
+  }
+
+  function beginEdit(side: Side, type: Edit['type']) {
+    const names = [...panels[side].selection];
+    input = type === 'rename' ? names[0] : '';
+    edit = { type, side, names };
+  }
+
+  function submit() {
+    if (!edit) return;
+    const { side, type, names } = edit;
+    edit = undefined;
+    if (type === 'delete') void act(side, { type, names, confirmed: true });
+    else if (type === 'mkdir') void act(side, { type, name: input });
+    else void act(side, { type, name: names[0], to: input });
+  }
+
+  function answer(replace: boolean) {
+    if (!conflict) return;
+    const ticket = conflict.ticket;
+    conflict = undefined;
+    void control({ type: 'answer', op, ticket, replace }).catch(e => error = String(e));
+  }
+
+  function drag(event: DragEvent, side: Side, name: string) {
+    if (!ready || !event.dataTransfer) {
+      event.preventDefault();
+      return;
+    }
+    const panel = panels[side];
+    if (!panel.selection.includes(name)) panel.selection = [name];
+    dragging = { side, names: [...panel.selection] };
+    event.dataTransfer.effectAllowed = 'copy';
+    event.dataTransfer.setData('application/x-omny-sftp', side);
+  }
+
+  function drop(event: DragEvent, side: Side) {
+    event.preventDefault();
+    const selection = dragging;
+    dragging = undefined;
+    if (selection && side !== selection.side) transfer(selection.side, selection.names);
+  }
+</script>
+
+<div class="manager">
+  <div class="panes">
+    {#each sides as side (side)}
+      {@const p=panels[side]}
+      {@const visible=ordered(p.entries,p.hidden,p.sort,p.desc)}
+      <section aria-label={side==='local'?'Локальная файловая система':'Удалённая файловая система'}
+        class:target={dragging && dragging.side!==side}
+        ondragover={e=>{if(dragging && dragging.side!==side)e.preventDefault()}} ondrop={e=>drop(e,side)}>
+        <div class="heading"><h2>{side==='local'?'Локально':'Удалённо'}</h2></div>
+        <form class="address" onsubmit={e=>{e.preventDefault();void navigate(side,p.address)}}>
+          <button type="button" aria-label="На уровень выше" title="На уровень выше" disabled={!ready || !p.path || p.path==='/'} onclick={()=>navigate(side,parent(p.path))}>↑</button>
+          <input aria-label="Путь к каталогу" bind:value={p.address} placeholder="/" disabled={!ready} />
+          <button type="button" aria-label="Обновить список" title="Обновить список" disabled={!ready} onclick={()=>navigate(side,p.path||null)}>↻</button>
+        </form>
+        <div class="tools">
+          <button disabled={!ready || !p.path} onclick={()=>beginEdit(side,'mkdir')}>+ Папка</button>
+          <button disabled={!ready || p.selection.length!==1} onclick={()=>beginEdit(side,'rename')}>Переименовать</button>
+          <button disabled={!ready || !p.selection.length} onclick={()=>beginEdit(side,'delete')}>Удалить</button>
+          <label><input type="checkbox" checked={p.hidden} disabled={!ready} onchange={()=>hidden(side)} /> Скрытые</label>
+        </div>
+        {#if p.error}<p class="error" role="alert">{p.error}</p>{/if}
+        <div class="files">
+          <table>
+            <thead><tr><th><input type="checkbox" aria-label="Выделить все видимые объекты" disabled={!ready || !visible.length}
+              checked={visible.length>0 && p.selection.length===visible.length}
+              onchange={e=>p.selection=e.currentTarget.checked?visible.map(f=>f.name):[]} /></th>
+              {#each columns as [key,label]}<th aria-sort={p.sort===key?(p.desc?'descending':'ascending'):'none'}><button onclick={()=>sort(side,key)}>{label}{p.sort===key?(p.desc?' ↓':' ↑'):''}</button></th>{/each}
+            </tr></thead>
+            <tbody>{#each visible as f (f.name)}
+              <tr class:selected={p.selection.includes(f.name)} draggable={ready} ondragstart={e=>drag(e,side,f.name)} ondragend={()=>dragging=undefined}>
+                <td><input type="checkbox" disabled={!ready} aria-label={'Выбрать '+f.name} checked={p.selection.includes(f.name)} onchange={()=>toggle(side,f.name)} /></td>
+                <td><button class="name" disabled={!ready} title={f.name} onclick={()=>f.kind==='directory'?navigate(side,join(p.path,f.name)):toggle(side,f.name)}>
+                  {#if f.kind==='directory'}<span aria-hidden="true">▸ </span>{/if}{f.name}</button></td>
+                <td>{f.kind==='directory'?'—':bytes(f.size)}</td><td>{kinds[f.kind]}</td>
+                <td>{f.mode===null?'—':f.mode.toString(8).padStart(3,'0')}</td>
+                <td>{f.modified===null?'—':new Date(f.modified*1000).toLocaleString()}</td>
+              </tr>
+            {/each}</tbody>
+          </table>
+          {#if p.path && !p.error && !visible.length}<p>Каталог пуст</p>{/if}
+        </div>
+        <div class="foot"><small>Выбрано {p.selection.length} из {visible.length}</small>
+          <button disabled={!ready || !p.selection.length || !panels[other(side)].path} onclick={()=>transfer(side)}>{side==='local'?'Загрузить →':'← Скачать'}</button>
+        </div>
+      </section>
+    {/each}
+  </div>
+  {#if edit}
+    <form class="prompt" onsubmit={e=>{e.preventDefault();submit()}}>
+      {#if edit.type==='delete'}
+        <strong>Удалить {edit.names.length===1?'«'+edit.names[0]+'»':edit.names.length+' объектов'} {edit.side==='local'?'локально':'на сервере'} вместе с содержимым?</strong>
+      {:else}
+        <label>{edit.type==='mkdir'?'Имя новой папки':'Новое имя'} <input bind:value={input} required /></label>
+      {/if}
+      <button type="button" onclick={()=>edit=undefined}>Отмена</button>
+      <button class:danger={edit.type==='delete'} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?'Удалить':edit.type==='mkdir'?'Создать':'Переименовать'}</button>
+    </form>
+  {:else if conflict}
+    <div class="prompt" role="alert"><strong>Заменить существующий файл «{conflict.path}»?</strong><button onclick={()=>answer(false)}>Отмена</button><button onclick={()=>answer(true)}>Заменить</button></div>
+  {:else if status}
+    <div class="progress" role="status">
+      <span>{progress?progress.path:status}</span>
+      {#if progress}<progress max={Math.max(progress.total,1)} value={progress.done}></progress><small>{bytes(progress.done)} / {bytes(progress.total)} · {bytes(progress.speed)}/с</small>{/if}
+      {#if busy && id!==undefined}<button onclick={()=>control({type:'cancel',op}).catch(e=>error=String(e))}>Отмена</button>{/if}
+    </div>
+  {/if}
+  {#if error}<p class="error" role="alert">{error}</p>{/if}
+</div>
+
+<style>
+  .manager,.panes,section,.files{min-height:0;min-width:0}
+  .manager{display:flex;flex-direction:column;flex:1;gap:10px;overflow:auto}
+  .panes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;flex:1}
+  section{display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+  section.target{border-color:var(--accent)}
+  .heading,.address,.tools,.foot,.prompt,.progress{display:flex;align-items:center;gap:6px}
+  .heading,.foot{justify-content:space-between;padding:10px 12px}
+  h2{margin:0;font-size:15px;overflow:hidden;text-overflow:ellipsis}
+  small,p,label,td{font-size:11px}
+  small,p,label{color:var(--muted)}
+  button,input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:4px 7px;min-width:0}
+  button{cursor:pointer;font-size:11px}button:hover{filter:brightness(1.12)}button:disabled{opacity:.5;cursor:default}
+  .address,.tools{margin:0 10px 7px}.address input{flex:1;font-size:12px}.tools,.prompt,.progress{flex-wrap:wrap}
+  label{display:inline-flex;align-items:center;gap:3px}input[type=checkbox],progress{accent-color:var(--accent)}
+  .files{flex:1;overflow:auto;border-block:1px solid var(--line)}
+  table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}
+  th{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--line)}
+  td,th{padding:3px 6px}th button,.name{background:transparent;border:0;padding:2px 0}
+  th button{color:var(--muted)}.name{white-space:pre;max-width:23ch;overflow:hidden;text-overflow:ellipsis;text-align:left}
+  .selected{background:var(--surface)}.foot button{border-radius:15px}
+  .prompt,.progress{border:1px solid var(--line);border-radius:12px;padding:9px;background:var(--panel)}
+  .prompt strong,.progress span{overflow-wrap:anywhere;flex:1;min-width:7em;font-size:12px}
+  .prompt strong{white-space:pre-wrap;unicode-bidi:plaintext}.error,.danger{color:var(--error)}p{margin:7px 10px;overflow-wrap:anywhere}
+</style>

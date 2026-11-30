@@ -3,6 +3,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
   import HistoryPanel from '../lib/HistoryPanel.svelte';
+  import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
@@ -15,6 +16,7 @@
   let light = $state(false);
   let collapsed = $state(false);
   let terminalVisible = $state(false);
+  let sftpHost = $state('');
   let historyVisible = $state(false);
   let historyRevision = $state(0);
   let keyHost = $state('');
@@ -225,7 +227,7 @@
     </div>
 
     <button class="nav active"
-      onclick={() => { terminalVisible = false; historyVisible = false; }}>
+      onclick={() => { terminalVisible = false; historyVisible = false; sftpHost = ''; }}>
       {collapsed ? '▦' : '▦  Dashboard'}
     </button>
 
@@ -238,6 +240,7 @@
           <button class:selected={selected === host}
             onclick={() => {
               selected = host;
+              sftpHost = '';
               if (terminalVisible) terminalVisible = false;
             }}>
             <i class:ok={info(host).state === 'ok'}
@@ -267,13 +270,15 @@
   <main>
     <header>
       <div>
-        <h1>{terminalVisible ? selected : historyVisible ? 'История' : 'Dashboard'}</h1>
+        <h1>{sftpHost ? 'SFTP' : terminalVisible ? selected : historyVisible ? 'История' : 'Dashboard'}</h1>
         <small>
-          {terminalVisible ? 'Interactive SSH session' : historyVisible ? selected : 'Infrastructure'}
+          {sftpHost || (terminalVisible ? 'Interactive SSH session' : historyVisible ? selected : 'Infrastructure')}
         </small>
       </div>
 
-      {#if terminalVisible}
+      {#if sftpHost}
+        <button onclick={() => sftpHost = ''}>Dashboard</button>
+      {:else if terminalVisible}
         <button onclick={() => refresh(selected)}>
           Мониторинг
         </button>
@@ -296,7 +301,9 @@
       {/if}
     </header>
 
-    {#if terminalVisible}
+    {#if sftpHost}
+      {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
+    {:else if terminalVisible}
       <div class="terminal-area">
         {#if info(selected).metrics}
           {@const m = info(selected).metrics!}
@@ -336,6 +343,7 @@
               <button disabled={h.busy} onclick={() => check(host)}>SSH</button>
               <button disabled={h.busy} onclick={() => refresh(host)}>↻ Metrics</button>
               <button onclick={() => openHistory(host)}>История</button>
+              <button onclick={() => { selected = host; sftpHost = host; }}>SFTP</button>
             </div>
             <div class="monitor-controls">
               <label class="auto">
