@@ -1,25 +1,138 @@
-# SSH Manager
+# Fernruf
 
-## Синхронизация
+**Your servers. Your keys. Your infrastructure.**
 
-Необязательная end-to-end синхронизация настроек между устройствами через собственный
-SFTP-сервер описана в [SYNC.md](SYNC.md): архитектура, настройка, модель безопасности,
-формат контейнера, конфликты, резервное копирование и ограничения.
+A lightweight, local-first SSH client and server management application for system administrators, developers and self-hosting enthusiasts.
 
-# Tauri + SvelteKit + TypeScript
+SSH terminals, live server metrics, historical charts and a dual-pane SFTP file manager in a single desktop application. Built around system OpenSSH, not a proprietary connection service.
 
-This template should help get you started developing with Tauri, SvelteKit and TypeScript in Vite.
+[Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-## Recommended IDE Setup
+![Version](https://img.shields.io/badge/version-0.6.1-477a68)
+![Status](https://img.shields.io/badge/status-pre--release-777777)
+![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
+![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-[VS Code](https://code.visualstudio.com/) + [Svelte](https://marketplace.visualstudio.com/items?itemName=svelte.svelte-vscode) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer).
+> **Development status:** v0.6.1 is the current development milestone. The repository has been renamed to Fernruf; the existing application bundle still uses its original internal name. Full rebranding is planned for v0.6.2. Linux release packaging and the final security audit are pending.
 
-## SSH и границы доверия
+## Why Fernruf?
 
-Соединения и проверку ключа хоста выполняет системный OpenSSH с `StrictHostKeyChecking=yes`. Доверяйте источникам пользовательского и системного SSH config, всем включаемым файлам и выбранному агенту. Настройки `Match exec`, `ProxyCommand` и `KnownHostsCommand` могут запускать локальные программы с правами пользователя. Даже вычисление эффективной конфигурации через `ssh -G` для разблокировки может выполнить `Match exec`. Источники доверенных ключей хостов определяет конфигурация OpenSSH.
+- **Local first.** Manage servers directly from your computer, without deploying a management gateway.
+- **Your existing SSH setup.** Reuse OpenSSH aliases, configuration, keys and agent. No separate proprietary credential vault is required.
+- **No mandatory account or vendor cloud.** Optional synchronization uses your own SFTP storage.
+- **No application telemetry.** No developer-operated analytics or synchronization service is part of the application design.
+- **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
+- **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-Список карточек обнаруживает буквальные алиасы в пользовательском config. При импорте учитываются порядок файлов, маски и отрицания Host, а также Match all, host и originalhost. Импорт не выполняет команды. Включения, зависящие от exec, повторного прохода canonical/final, других динамических условий или подстановок в пути, могут потребовать ручного добавления алиаса. При подключении полную конфигурацию интерпретирует OpenSSH. Пределы одного импорта составляют 16 уровней Include, 256 прочитанных файлов, 1 МиБ на файл, 4 МиБ суммарно и 4096 шагов обхода путей.
+## Available in v0.6.1
 
-Разблокировка добавляет только выбранный файловый IdentityFile в локальный агент из SSH_AUTH_SOCK. Интерфейс запрашивает явное подтверждение выбора и соблюдает AddKeysToAgent, включая запрет, срок и подтверждение использования. На macOS секрет вводится в локальном системном диалоге, на Linux нужен локальный ssh-askpass. Только ssh-add получает его через закрытый канал askpass. Другой IdentityAgent, аппаратные ключи и нестандартные подстановки IdentityFile могут потребовать собственного интерфейса агента. После разблокировки приложение отдельно проверяет доступ в BatchMode. Locked означает явный отказ OpenSSH в аутентификации с publickey. Неоднозначная ошибка даёт статус Unknown.
+| Component | Capabilities |
+| --- | --- |
+| Hosts | Discover aliases from OpenSSH configuration; connection status; encrypted key unlocking through the local SSH agent |
+| Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js |
+| Dashboard | Automatic monitoring of supported remote systems, including CPU, memory and disk usage |
+| History | Local SQLite storage and historical metrics charts |
+| SFTP | Dual-pane local/remote browser; sorting, hidden files, multi-selection, drag and drop, file and directory transfers, progress, speed, cancellation, rename, creation and deletion |
+| Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
+| Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
+| Appearance | Light and dark themes |
 
-При закрытии терминала или таймауте приложение может завершить вспомогательные процессы в собственной Unix-группе SSH, пока владеет её исходным процессом. Отделившиеся процессы в других сессиях или группах управляются самостоятельно.
+Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Full group management, favorites and terminal tabs are roadmap items rather than completed features.
+
+## Security and ownership
+
+Fernruf uses the system OpenSSH executable and its trust model. SSH connection parameters remain under the user's control through OpenSSH configuration; the application does not silently trust unknown host keys or require changing remote sshd configuration.
+
+Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Poly1305** authenticated encryption. The server stores an encrypted settings container; it can observe metadata such as file size and update times.
+
+**SSH private keys, public keys, passwords, key passphrases, SSH configuration, known_hosts, terminal contents and monitoring history are excluded from automatic synchronization.**
+
+Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
+
+Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. The application is still under development and has not completed its final independent audit.
+
+## How Fernruf fits among SSH tools
+
+Different products solve different problems. This comparison describes their public positioning, not a security ranking or a claim of feature superiority.
+
+| Project | Main approach | Notable strengths |
+| --- | --- | --- |
+| **Fernruf** | Local desktop application using system OpenSSH | Integrated monitoring/history and dual-pane SFTP; optional encrypted synchronization on user-owned storage |
+| [Termius](https://www.termius.com/pricing) | Cross-platform SSH client with local and subscription-based features | Host organization, SSH/SFTP, cross-device synchronization on eligible plans |
+| [Tabby](https://tabby.sh/about/features) | Extensible cross-platform terminal | SSH, local shells, serial connections, tabs, split panes and plugins |
+| [OmnySSH](https://github.com/timhartmann7/omnyssh) | Rust-based server manager with GUI and TUI | Live monitoring, SSH terminal, dual-pane SFTP and administrative tools |
+| [Termix](https://github.com/Termix-SSH/Termix) | Self-hosted, plugin-based server management platform | SSH, file management, metrics, remote desktop and other management plugins |
+
+Fernruf focuses on a simple combination: existing OpenSSH infrastructure, direct desktop access, local history and optional self-hosted synchronization, without a required central account.
+
+Competitor descriptions are based on their linked official documentation as of 2026-12-01; features and plans may change.
+
+## Architecture
+
+    Desktop UI — SvelteKit / TypeScript / xterm.js
+                 |
+          Tauri IPC boundary
+                 |
+              Rust core
+         /       |        \
+      OpenSSH   SQLite    encrypted sync container
+         |                  |
+    SSH / SFTP          user-owned SFTP storage
+
+- Tauri 2 and Rust — desktop runtime, process lifecycle and backend.
+- SvelteKit, Svelte 5 and TypeScript — interface.
+- xterm.js and portable-pty — interactive terminal.
+- OpenSSH — connection transport and host verification.
+- SQLite — local settings and monitoring history.
+- RustCrypto — authenticated synchronization containers.
+
+## Installation and development
+
+The current tested development target is macOS on Apple Silicon. A local DMG has been produced; public binary distribution, signing/notarization and installation validation are not yet established. Linux packaging is planned for 0.9.
+
+To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
+
+~~~sh
+git clone https://github.com/dimadr/Fernruf.git
+cd Fernruf
+npm ci
+npm run tauri dev
+~~~
+
+Build a macOS disk image:
+
+~~~sh
+npm run tauri build -- --bundles dmg
+~~~
+
+Check the frontend and backend:
+
+~~~sh
+npm run check
+npm run build
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+node --test tests/*.test.mjs
+~~~
+
+The source tree still uses the original ssh-manager application identifiers. Build output paths depend on your Cargo target directory.
+
+## Roadmap
+
+| Version | Milestone | Status |
+| --- | --- | --- |
+| 0.6.1 | Synchronization reliability and security fixes | Completed |
+| 0.6.2 | Offline encrypted export/import; optional explicitly selected SSH keys; passphrase of at least 20 characters; Fernruf rebranding | Planned |
+| 0.7 | Host groups, favorites, SSH tabs | Planned |
+| 0.8 | Workspaces and parallel terminals | Planned |
+| 0.9 | macOS and Linux packages; GitHub Actions | Planned |
+| 1.0 | Final independent security audit and release readiness | Planned |
+
+Offline backup/import is a separate, explicit operation; it will not enable automatic SSH key synchronization.
+
+## License and project status
+
+The project is intended to be free and open source. The package metadata currently declares MIT, but a standalone license text has not yet been committed. The maintainer will finalize the distribution terms before the public release.
+
+Fernruf is pre-release software. Keep independent backups and evaluate it before using it with critical infrastructure.
+
+Maintainer: [dimadr](https://github.com/dimadr).
