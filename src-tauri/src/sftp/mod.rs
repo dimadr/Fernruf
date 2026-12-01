@@ -128,6 +128,29 @@ fn ssh(host: &str) -> Result<Command> {
     if !crate::ssh_runner::valid_alias(host) {
         return Err("Некорректный SSH-алиас".into());
     }
+    subsystem_command(host, 22, None)
+}
+
+// Sync connects to a user-supplied host rather than an alias. Options are passed as separate
+// arguments and `--` terminates option parsing, so no field is ever interpreted as a flag.
+pub(crate) fn subsystem_command(host: &str, port: u16, user: Option<&str>) -> Result<Command> {
+    let valid_host = !host.is_empty()
+        && host.len() <= 255
+        && !host.starts_with('-')
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'%')
+        });
+    let valid_user = user.is_none_or(|user| {
+        !user.is_empty()
+            && user.len() <= 64
+            && !user.starts_with('-')
+            && user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    if !valid_host || !valid_user || port == 0 {
+        return Err("Некорректные параметры SFTP-сервера".into());
+    }
     let mut c = Command::new("/usr/bin/ssh");
     c.args([
         "-T",
@@ -159,11 +182,14 @@ fn ssh(host: &str) -> Result<Command> {
         "ServerAliveInterval=5",
         "-o",
         "ServerAliveCountMax=2",
-        "-s",
-        "--",
-        host,
-        "sftp",
     ]);
+    if port != 22 {
+        c.arg("-p").arg(port.to_string());
+    }
+    if let Some(user) = user {
+        c.arg("-l").arg(user);
+    }
+    c.args(["-s", "--", host, "sftp"]);
     Ok(c)
 }
 async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Result<Option<Listing>> {

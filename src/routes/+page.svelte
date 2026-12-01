@@ -3,6 +3,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
   import HistoryPanel from '../lib/HistoryPanel.svelte';
+  import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
 
@@ -18,17 +19,30 @@
   let terminalVisible = $state(false);
   let sftpHost = $state('');
   let historyVisible = $state(false);
+  let settingsVisible = $state(false);
   let historyRevision = $state(0);
   let keyHost = $state('');
   let keys = $state<string[]>([]);
   let key = $state('');
   let importing = $state(false);
+  let discovered = $state(false);
+  let discoveredHosts = $state<string[]>([]);
   let importError = $state('');
   let prefs = $state(readPreferences(null));
   let storageError = $state('');
   let enabled = $derived(new Set(prefs.enabled));
   let locked = $derived(new Set(prefs.locked));
   let monitor: DashboardMonitor | undefined;
+  let dashboard = $derived({
+    ready: discovered && !importing,
+    profiles: servers.map(alias => ({ alias })),
+    groups: [] as { id?: string; name: string }[],
+    settings: {
+      theme: light ? 'light' : 'dark',
+      monitor_interval: prefs.interval,
+      monitor_enabled: [...prefs.enabled]
+    }
+  });
 
   const states = new SvelteMap<string, HostState>();
 
@@ -51,6 +65,8 @@
     try {
       const hosts = await invoke<string[]>('ssh_aliases');
       if (!monitor) return;
+      discovered = true;
+      discoveredHosts = [...new Set(hosts)];
       servers = [...new Set([...hosts, ...prefs.manual])];
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
@@ -125,12 +141,53 @@
     localStorage.setItem('theme', light ? 'light' : 'dark');
   }
 
+  type SyncedState = {
+    profiles: { alias: string; group?: string }[];
+    groups: { id: string; name: string }[];
+    settings: Record<string, unknown>;
+  };
+
+  function applySynced(state: SyncedState) {
+    const aliases = [...new Set(state.profiles.map(p => p.alias)
+      .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)))];
+    const localAliases = new Set(discoveredHosts);
+    prefs.manual = aliases.filter(name => !localAliases.has(name));
+    const theme = state.settings.theme;
+    if (theme === 'light' || theme === 'dark') {
+      light = theme === 'light';
+      try { localStorage.setItem('theme', theme); }
+      catch { storageError = 'Не удалось сохранить тему'; }
+    }
+    const interval = Number(state.settings.monitor_interval);
+    if (intervals.includes(interval as Interval)) prefs.interval = interval as Interval;
+    const monitored = Array.isArray(state.settings.monitor_enabled)
+      ? state.settings.monitor_enabled : [];
+    const known = new Set(aliases);
+    prefs.enabled = [...new Set(monitored.filter(
+      (name): name is string => typeof name === 'string' && known.has(name)))];
+    servers = [...new Set([...discoveredHosts, ...prefs.manual])];
+    if (!servers.includes(selected)) {
+      selected = servers[0] ?? '';
+      if (!selected) { historyVisible = false; terminalVisible = false; sftpHost = ''; }
+    }
+    save();
+    configureMonitor();
+  }
+
+  function openSettings() {
+    settingsVisible = true;
+    terminalVisible = false;
+    historyVisible = false;
+    sftpHost = '';
+  }
+
   function addServer() {
     const name = alias.trim();
     if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
     if (!prefs.manual.includes(name)) { prefs.manual.push(name); save(); }
     if (!servers.includes(name)) servers = [...servers, name];
     selected = name;
+    settingsVisible = false;
     alias = '';
     configureMonitor();
   }
@@ -201,11 +258,13 @@
 
   function openTerminal(host: string) {
     selected = host;
+    settingsVisible = false;
     terminalVisible = true;
   }
 
   function openHistory(host: string) {
     selected = host;
+    settingsVisible = false;
     historyVisible = true;
   }
 
@@ -227,7 +286,7 @@
     </div>
 
     <button class="nav active"
-      onclick={() => { terminalVisible = false; historyVisible = false; sftpHost = ''; }}>
+      onclick={() => { settingsVisible = false; terminalVisible = false; historyVisible = false; sftpHost = ''; }}>
       {collapsed ? '▦' : '▦  Dashboard'}
     </button>
 
@@ -240,6 +299,7 @@
           <button class:selected={selected === host}
             onclick={() => {
               selected = host;
+              settingsVisible = false;
               sftpHost = '';
               if (terminalVisible) terminalVisible = false;
             }}>
@@ -261,6 +321,9 @@
 
     {#if storageError}<small role="alert">{storageError}</small>{/if}
     <div class="bottom">
+      <button class:active={settingsVisible} onclick={openSettings}>
+        {collapsed ? '⚙' : '⚙ Настройки'}
+      </button>
       <button onclick={toggleTheme} aria-label="Toggle theme">
         {collapsed ? '◐' : light ? '◐ Тёмная тема' : '◐ Светлая тема'}
       </button>
@@ -270,13 +333,15 @@
   <main>
     <header>
       <div>
-        <h1>{sftpHost ? 'SFTP' : terminalVisible ? selected : historyVisible ? 'История' : 'Dashboard'}</h1>
+        <h1>{settingsVisible ? 'Настройки' : sftpHost ? 'SFTP' : terminalVisible ? selected : historyVisible ? 'История' : 'Dashboard'}</h1>
         <small>
-          {sftpHost || (terminalVisible ? 'Interactive SSH session' : historyVisible ? selected : 'Infrastructure')}
+          {settingsVisible ? 'Синхронизация между устройствами' : sftpHost || (terminalVisible ? 'Interactive SSH session' : historyVisible ? selected : 'Infrastructure')}
         </small>
       </div>
 
-      {#if sftpHost}
+      {#if settingsVisible}
+        <button onclick={() => settingsVisible = false}>Dashboard</button>
+      {:else if sftpHost}
         <button onclick={() => sftpHost = ''}>Dashboard</button>
       {:else if terminalVisible}
         <button onclick={() => refresh(selected)}>
@@ -301,7 +366,9 @@
       {/if}
     </header>
 
-    {#if sftpHost}
+    {#if settingsVisible}
+      <SettingsPanel {dashboard} apply={applySynced} />
+    {:else if sftpHost}
       {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
     {:else if terminalVisible}
       <div class="terminal-area">
@@ -343,7 +410,7 @@
               <button disabled={h.busy} onclick={() => check(host)}>SSH</button>
               <button disabled={h.busy} onclick={() => refresh(host)}>↻ Metrics</button>
               <button onclick={() => openHistory(host)}>История</button>
-              <button onclick={() => { selected = host; sftpHost = host; }}>SFTP</button>
+              <button onclick={() => { selected = host; settingsVisible = false; sftpHost = host; }}>SFTP</button>
             </div>
             <div class="monitor-controls">
               <label class="auto">

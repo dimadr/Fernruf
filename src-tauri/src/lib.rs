@@ -1,11 +1,14 @@
 mod auth;
 mod history;
 mod host_error;
+mod local;
 mod metrics;
 mod process_group;
 #[cfg(unix)]
 mod sftp;
 mod ssh_config;
+#[cfg(unix)]
+mod sync;
 use tauri::Manager;
 mod ssh_runner;
 mod terminal;
@@ -40,9 +43,10 @@ pub fn run() {
     let builder = builder.manage(sftp::Manager::default());
     builder
         .setup(|app| {
-            app.manage(history::History::new(
-                app.path().app_data_dir().map_err(|e| e.to_string()),
-            ));
+            let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
+            app.manage(history::History::new(data_dir.clone()));
+            #[cfg(unix)]
+            app.manage(sync::Service::at(data_dir));
             Ok(())
         })
         .manage(terminal::TerminalState::default())
@@ -53,6 +57,8 @@ pub fn run() {
                 #[cfg(unix)]
                 webview.state::<sftp::Manager>().invalidate(false);
                 webview.state::<terminal::TerminalState>().invalidate();
+                #[cfg(unix)]
+                webview.state::<sync::Service>().clear_passphrase();
                 ssh_runner::stop_requests(false);
             }
         })
@@ -61,6 +67,8 @@ pub fn run() {
                 #[cfg(unix)]
                 window.state::<sftp::Manager>().invalidate(true);
                 window.state::<terminal::TerminalState>().invalidate();
+                #[cfg(unix)]
+                window.state::<sync::Service>().clear_passphrase();
                 ssh_runner::stop_requests(true);
             }
         })
@@ -78,6 +86,18 @@ pub fn run() {
             metrics::ssh_metrics,
             history::history_series,
             history::history_set_retention,
+            #[cfg(unix)]
+            sync::sync_status,
+            #[cfg(unix)]
+            sync::sync_save_config,
+            #[cfg(unix)]
+            sync::sync_forget_passphrase,
+            #[cfg(unix)]
+            sync::sync_test_connection,
+            #[cfg(unix)]
+            sync::sync_now,
+            #[cfg(unix)]
+            sync::sync_resolve_conflict,
             terminal::terminal_generation,
             terminal::terminal_ack,
             terminal::terminal_open,
@@ -91,6 +111,8 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 #[cfg(unix)]
                 app.state::<sftp::Manager>().invalidate(true);
+                #[cfg(unix)]
+                app.state::<sync::Service>().clear_passphrase();
                 ssh_runner::stop_requests(true);
             }
         });

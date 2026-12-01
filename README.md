@@ -1,3 +1,11 @@
+# SSH Manager
+
+## Синхронизация
+
+Необязательная end-to-end синхронизация настроек между устройствами через собственный
+SFTP-сервер описана в [SYNC.md](SYNC.md): архитектура, настройка, модель безопасности,
+формат контейнера, конфликты, резервное копирование и ограничения.
+
 # Tauri + SvelteKit + TypeScript
 
 This template should help get you started developing with Tauri, SvelteKit and TypeScript in Vite.

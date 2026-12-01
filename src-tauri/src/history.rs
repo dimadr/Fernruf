@@ -1,7 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,6 +9,17 @@ use tokio::sync::Mutex;
 
 const DAY: i64 = 86_400;
 const BINS: i64 = 360;
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), days INTEGER NOT NULL CHECK(days IN (7,30,90)));
+    INSERT OR IGNORE INTO settings VALUES(1,30);
+    CREATE TABLE IF NOT EXISTS samples(
+        alias TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL, ram REAL, disk REAL, rx REAL, tx REAL,
+        gap INTEGER NOT NULL, net_gap INTEGER NOT NULL, PRIMARY KEY(alias, at)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS samples_expiry ON samples(at);
+    CREATE INDEX IF NOT EXISTS samples_valid ON samples(alias, at) WHERE cpu IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS samples_gaps ON samples(alias, at) WHERE gap=1;
+    CREATE INDEX IF NOT EXISTS samples_net_gaps ON samples(alias, at) WHERE net_gap=1;";
 type Db = Arc<Mutex<Connection>>;
 pub struct History(Result<Db, String>);
 
@@ -48,95 +58,13 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
-fn outside_repo(path: &Path, home: Option<&Path>) -> Result<(), String> {
-    for root in path.ancestors() {
-        if root
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
-        {
-            return Err("Каталог истории находится внутри .git".into());
-        }
-        if !root.join(".git").try_exists().map_err(|e| e.to_string())? {
-            continue;
-        }
-        // A home-directory dotfiles repo may enclose the system app-data directory.
-        // Keep blocking a checkout rooted at home if it contains the Tauri project.
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
-        if Some(root.as_path()) != home
-            || root
-                .join("src-tauri/tauri.conf.json")
-                .try_exists()
-                .map_err(|e| e.to_string())?
-        {
-            return Err("Каталог истории находится в рабочем дереве Git".into());
-        }
-    }
-    Ok(())
-}
-
 fn database_path(dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
-    if !dir.is_absolute() || dir.components().any(|p| p == Component::ParentDir) {
-        return Err("Некорректный каталог истории".into());
-    }
-    let existing = dir
-        .ancestors()
-        .find(|p| p.exists())
-        .ok_or("Каталог данных недоступен")?;
-    outside_repo(dir, home)?;
-    outside_repo(&existing.canonicalize().map_err(|e| e.to_string())?, home)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir).map_err(|e| e.to_string())?;
-    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-    outside_repo(&dir, home)?;
-    for file in [
-        "metrics.sqlite3",
-        "metrics.sqlite3-wal",
-        "metrics.sqlite3-shm",
-        "metrics.sqlite3-journal",
-    ] {
-        match fs::symlink_metadata(dir.join(file)) {
-            #[cfg(unix)]
-            Ok(m) if std::os::unix::fs::MetadataExt::nlink(&m) != 1 => {
-                return Err("Файл истории имеет дополнительные ссылки".into());
-            }
-            Ok(m) if !m.is_file() => return Err("Недопустимый файл истории".into()),
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-            _ => {}
-        }
-    }
-    Ok(dir.join("metrics.sqlite3"))
+    crate::local::database_path(dir, "metrics.sqlite3", home)
 }
 
 fn open(dir: &Path) -> Result<Connection, String> {
-    let flags = rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let home = std::env::home_dir().and_then(|p| p.canonicalize().ok());
-    let conn = Connection::open_with_flags(database_path(dir, home.as_deref())?, flags)
-        .map_err(|e| e.to_string())?;
-    conn.busy_timeout(Duration::from_secs(3))
-        .map_err(|e| e.to_string())?;
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err("WAL недоступен".into());
-    }
-    conn.execute_batch("PRAGMA synchronous=NORMAL;
-        CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), days INTEGER NOT NULL CHECK(days IN (7,30,90)));
-        INSERT OR IGNORE INTO settings VALUES(1,30);
-        CREATE TABLE IF NOT EXISTS samples(
-            alias TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL, ram REAL, disk REAL, rx REAL, tx REAL,
-            gap INTEGER NOT NULL, net_gap INTEGER NOT NULL, PRIMARY KEY(alias, at)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS samples_expiry ON samples(at);
-        CREATE INDEX IF NOT EXISTS samples_valid ON samples(alias, at) WHERE cpu IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS samples_gaps ON samples(alias, at) WHERE gap=1;
-        CREATE INDEX IF NOT EXISTS samples_net_gaps ON samples(alias, at) WHERE net_gap=1;").map_err(|e| e.to_string())?;
+    let conn = crate::local::open(&database_path(dir, home.as_deref())?, SCHEMA)?;
     prune(&conn, now()).map_err(|e| e.to_string())?;
     Ok(conn)
 }
@@ -297,7 +225,10 @@ pub async fn history_set_retention(state: State<'_, History>, days: i64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{
+        fs,
+        sync::atomic::{AtomicU32, Ordering},
+    };
 
     struct Temp(PathBuf);
     impl Temp {
