@@ -40,7 +40,7 @@ const SCHEMA: &str = "
 
 type Db = Arc<Mutex<Connection>>;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct SyncConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -71,6 +71,12 @@ impl Default for SyncConfig {
 }
 
 impl SyncConfig {
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.remote_path == other.remote_path
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.host.trim().is_empty() {
             return Err("Укажите SFTP Host".into());
@@ -97,6 +103,7 @@ impl SyncConfig {
 #[derive(Clone)]
 pub struct LocalData {
     pub config: SyncConfig,
+    pub state_token: Option<String>,
     pub records: BTreeMap<String, LocalRecord>,
     pub conflicts: BTreeMap<String, Conflict>,
     pub device_id: String,
@@ -117,6 +124,7 @@ impl LocalData {
 
 pub struct Store {
     db: Db,
+    guard_path: PathBuf,
 }
 
 fn bool_meta(value: Option<String>) -> bool {
@@ -249,11 +257,9 @@ fn load(conn: &Connection) -> Result<LocalData, String> {
     }
     let device_id = meta(conn, "device.id")?
         .filter(|id| valid_id(id))
-        .unwrap_or_else(|| {
-            let _ = set_meta(conn, "device.id", &Uuid::new_v4().to_string());
-            meta(conn, "device.id").ok().flatten().unwrap_or_default()
-        });
+        .ok_or("Повреждён идентификатор устройства")?;
     Ok(LocalData {
+        state_token: meta(conn, "ui.state_token")?,
         config,
         records,
         conflicts,
@@ -273,21 +279,36 @@ impl Store {
 
     pub fn open_path(path: PathBuf) -> Result<Self, String> {
         let conn = crate::local::open(&path, SCHEMA)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('device.id',?1)",
             [Uuid::new_v4().to_string()],
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {
+            guard_path: path.with_extension("sqlite3.guard"),
             db: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    // Separate opens contend even between two instances of the desktop app. The OS
+    // releases flock on process exit; the guard inode must never be unlinked.
+    pub fn operation(&self) -> Result<nix::fcntl::Flock<std::fs::File>, String> {
+        use nix::fcntl::{Flock, FlockArg};
+        let file = crate::local::private_file(&self.guard_path, true).map_err(|e| e.to_string())?;
+        Flock::lock(file, FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, e)| format!("Локальная операция синхронизации занята: {e}"))
     }
 
     pub async fn load(&self) -> Result<LocalData, String> {
         let db = self.db.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let guard = db.blocking_lock();
-            load(&guard)
+            let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+            let data = load(&tx)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(data)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -296,8 +317,30 @@ impl Store {
     pub async fn save_settings(&self, config: SyncConfig) -> Result<(), String> {
         self.with(move |conn| {
             let tx = conn.transaction()?;
+            let previous=read_config(&tx).map_err(|e|rusqlite::Error::InvalidParameterName(e))?;
+            if !previous.same_target(&config) {
+                tx.execute_batch("DELETE FROM records WHERE deleted=1; UPDATE records SET base=NULL; DELETE FROM conflicts;
+                    DELETE FROM meta WHERE key IN ('sync.last_revision','sync.last_success','sync.last_error');")?;
+            }
             write_config(&tx, &config)?;
             tx.commit()
+        })
+        .await
+    }
+
+    pub async fn lock_intent(&self, key: String) -> Result<Option<String>, String> {
+        self.with(move |conn| {
+            conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .optional()
+        })
+        .await
+    }
+    pub async fn set_lock_intent(&self, key: String, token: Option<String>) -> Result<(), String> {
+        self.with(move |conn| match token {
+            Some(token) => set_meta(conn, &key, &token),
+            None => conn
+                .execute("DELETE FROM meta WHERE key=?1", [key])
+                .map(|_| ()),
         })
         .await
     }
@@ -370,6 +413,7 @@ impl Store {
             if let Some(revision) = revision {
                 set_meta(&tx, "sync.last_revision", &revision.to_string())?;
             }
+            set_meta(&tx,"ui.state_token",data.state_token.as_deref().ok_or(rusqlite::Error::InvalidQuery)?)?;
             set_meta(&tx, "sync.last_success", &now.to_string())?;
             tx.execute("DELETE FROM meta WHERE key='sync.last_error'", [])?;
             tx.commit()
@@ -434,6 +478,7 @@ impl Store {
                 )?;
             }
             tx.execute("DELETE FROM conflicts WHERE id=?1", [&id])?;
+            set_meta(&tx, "ui.state_token", &Uuid::new_v4().to_string())?;
             tx.commit()
         })
         .await

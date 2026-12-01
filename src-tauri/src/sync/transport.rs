@@ -3,11 +3,7 @@ use russh_sftp::{
     client::error::Error,
     protocol::{FileAttributes, OpenFlags, StatusCode},
 };
-use std::{
-    process::Stdio,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
@@ -20,7 +16,6 @@ use crate::sftp::subsystem_command;
 const MAX_CONTAINER: u64 = 8 * 1024 * 1024;
 const CHUNK: usize = 32 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const LOCK_STALE: Duration = Duration::from_secs(30 * 60);
 const LOCK_RETRY: Duration = Duration::from_millis(250);
 
 pub struct RemoteConfig<'a> {
@@ -88,7 +83,7 @@ struct Connection {
 
 pub struct SftpRemote {
     connection: Option<Connection>,
-    replace: bool,
+    fsync: bool,
 }
 
 impl SftpRemote {
@@ -145,7 +140,8 @@ impl SftpRemote {
                 String::new(),
             ));
         }
-        let replace = version.extensions.contains_key("posix-rename@openssh.com");
+        let supports = |name| version.extensions.get(name).is_some_and(|v| v == "1");
+        let replace = supports("posix-rename@openssh.com");
         if !replace {
             let detail = Self::reap(&mut child, stderr).await;
             return Err(with_detail(
@@ -160,7 +156,7 @@ impl SftpRemote {
                 wire,
                 stderr,
             }),
-            replace,
+            fsync: supports("fsync@openssh.com"),
         })
     }
 
@@ -169,13 +165,16 @@ impl SftpRemote {
         Self::spawn(command).await
     }
 
-    async fn reap(child: &mut Child, stderr: JoinHandle<Vec<u8>>) -> String {
+    async fn reap(child: &mut Child, mut stderr: JoinHandle<Vec<u8>>) -> String {
         crate::process_group::kill_owned(child.id());
         let _ = child.start_kill();
         let _ = child.wait().await;
-        match tokio::time::timeout(Duration::from_millis(500), stderr).await {
+        match tokio::time::timeout(Duration::from_millis(500), &mut stderr).await {
             Ok(Ok(bytes)) => stderr_line(&bytes),
-            _ => String::new(),
+            _ => {
+                stderr.abort();
+                String::new()
+            }
         }
     }
 
@@ -188,10 +187,7 @@ impl SftpRemote {
     pub async fn close(&mut self) -> Result<(), String> {
         if let Some(mut connection) = self.connection.take() {
             drop(connection.wire);
-            crate::process_group::kill_owned(connection.child.id());
-            let _ = connection.child.start_kill();
-            let _ = connection.child.wait().await;
-            let _ = tokio::time::timeout(Duration::from_millis(500), connection.stderr).await;
+            Self::reap(&mut connection.child, connection.stderr).await;
         }
         Ok(())
     }
@@ -248,8 +244,9 @@ impl SftpRemote {
         loop {
             match wire.read(&handle, offset, CHUNK as u32).await {
                 Ok(packet) => {
-                    if packet.data.is_empty() {
-                        break;
+                    if packet.data.is_empty() || packet.data.len() > CHUNK {
+                        let _ = wire.close(&handle).await;
+                        return Err("Некорректный блок SFTP".into());
                     }
                     offset += packet.data.len() as u64;
                     if offset > limit {
@@ -337,7 +334,7 @@ impl Transport {
         match self {
             Self::Sftp(remote) => {
                 let wire = &remote.connection()?.wire;
-                let attrs = match wire.stat(path.to_string()).await {
+                let attrs = match wire.lstat(path.to_string()).await {
                     Ok(attrs) => attrs.attrs,
                     Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                         return Ok(None);
@@ -351,7 +348,11 @@ impl Transport {
                 if size > MAX_CONTAINER {
                     return Err("Файл синхронизации слишком велик".into());
                 }
-                remote.read_file(path, MAX_CONTAINER).await.map(Some)
+                let bytes = remote.read_file(path, MAX_CONTAINER).await?;
+                if attrs.size.is_some_and(|size| size != bytes.len() as u64) {
+                    return Err("Размер контейнера изменился при чтении".into());
+                }
+                Ok(Some(bytes))
             }
             #[cfg(test)]
             Self::Local(remote) => {
@@ -384,6 +385,14 @@ impl Transport {
                     .await?;
                 let result = async {
                     remote.write_all(&handle, bytes).await?;
+                    if remote.fsync {
+                        remote
+                            .connection()?
+                            .wire
+                            .fsync(&handle)
+                            .await
+                            .map_err(|e| format!("SFTP FSYNC: {e}"))?;
+                    }
                     remote
                         .connection()?
                         .wire
@@ -401,9 +410,6 @@ impl Transport {
                 .await;
                 if result.is_err() {
                     remote.remove_quiet(&temp).await;
-                }
-                if result.is_ok() && !remote.replace {
-                    return Err("Атомарная замена недоступна".into());
                 }
                 result
             }
@@ -440,129 +446,126 @@ impl Transport {
         wait: Duration,
     ) -> Result<(), String> {
         let lock = lock_path(path);
-        let started = std::time::Instant::now();
+        let marker = format!("{lock}/{token}");
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
             match self {
                 Self::Sftp(remote) => {
                     let wire = &remote.connection()?.wire;
                     match wire
-                        .open(
-                            lock.clone(),
-                            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                        .mkdir(
+                            &lock,
                             FileAttributes {
-                                permissions: Some(0o600),
+                                permissions: Some(0o700),
                                 ..Default::default()
                             },
                         )
                         .await
                     {
-                        Ok(file) => {
-                            if let Err(error) =
-                                remote.write_all(&file.handle, token.as_bytes()).await
+                        Ok(_) => {
+                            let handle = match remote
+                                .open(
+                                    &marker,
+                                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                                    Some(0o600),
+                                )
+                                .await
                             {
-                                remote.remove_quiet(&lock).await;
-                                return Err(error);
-                            }
-                            if let Err(error) = wire.close(&file.handle).await {
-                                remote.remove_quiet(&lock).await;
-                                return Err(format!("SFTP CLOSE: {error}"));
+                                Ok(handle) => handle,
+                                Err(e) => {
+                                    let _ = wire.rmdir(&lock).await;
+                                    return Err(e);
+                                }
+                            };
+                            if let Err(e) = wire.close(handle).await {
+                                let _ = wire.remove(&marker).await;
+                                let _ = wire.rmdir(&lock).await;
+                                return Err(format!("SFTP CLOSE LOCK: {e}"));
                             }
                             return Ok(());
                         }
-                        Err(Error::Status(status)) if status.status_code == StatusCode::Failure => {
-                            match wire.stat(lock.clone()).await {
-                                Ok(attrs) => {
-                                    let stale = attrs
-                                        .attrs
-                                        .mtime
-                                        .map(|mtime| {
-                                            SystemTime::now()
-                                                .duration_since(SystemTime::UNIX_EPOCH)
-                                                .map(|now| {
-                                                    now.as_secs().saturating_sub(u64::from(mtime))
-                                                })
-                                                .unwrap_or(0)
-                                                > LOCK_STALE.as_secs()
-                                        })
-                                        .unwrap_or(false);
-                                    if stale {
-                                        let _ = wire.remove(lock.clone()).await;
-                                        continue;
-                                    }
-                                }
-                                Err(Error::Status(status))
-                                    if status.status_code == StatusCode::NoSuchFile =>
-                                {
-                                    continue;
-                                }
-                                Err(error) => return Err(format!("SFTP STAT LOCK: {error}")),
+                        Err(Error::Status(s)) if s.status_code == StatusCode::Failure => {
+                            // v3 uses FAILURE for EEXIST and for filesystem errors.
+                            if let Err(e) = wire.lstat(&lock).await {
+                                return Err(format!("Не удалось получить блокировку SFTP: {e}"));
                             }
                         }
-                        Err(error) => return Err(format!("SFTP LOCK: {error}")),
+                        Err(e) => return Err(format!("SFTP LOCK: {e}")),
                     }
                 }
                 #[cfg(test)]
                 Self::Local(remote) => {
                     remote.touched();
-                    let mut options = std::fs::OpenOptions::new();
-                    options.create_new(true).write(true);
-                    match options.open(&lock) {
-                        Ok(mut file) => {
-                            use std::io::Write;
-                            if let Err(error) = file.write_all(token.as_bytes()) {
-                                drop(file);
-                                let _ = std::fs::remove_file(&lock);
-                                return Err(error.to_string());
+                    match std::fs::create_dir(&lock) {
+                        Ok(()) => {
+                            if let Err(e) = std::fs::File::create_new(&marker) {
+                                let _ = std::fs::remove_dir(&lock);
+                                return Err(e.to_string());
                             }
                             return Ok(());
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let stale = std::fs::metadata(&lock)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|modified| {
-                                    SystemTime::now().duration_since(modified).ok()
-                                })
-                                .is_some_and(|age| age > LOCK_STALE);
-                            if stale {
-                                let _ = std::fs::remove_file(&lock);
-                                continue;
-                            }
-                        }
-                        Err(error) => return Err(error.to_string()),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.to_string()),
                     }
                 }
             }
-            if started.elapsed() >= wait {
-                return Err("Синхронизация уже выполняется другим клиентом".into());
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Каталог синхронизации занят. После сбоя проверьте владельца .lock (см. SYNC.md)".into());
             }
-            tokio::time::sleep(LOCK_RETRY).await;
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + LOCK_RETRY)).await;
         }
     }
 
-    pub async fn release_lock(&mut self, path: &str, token: &str) {
-        let lock = lock_path(path);
-        match self {
+    // Only the device which durably recorded this random marker can recover
+    // its previous operation. Its local process lock is held throughout recovery.
+    pub async fn recover_lock(&mut self, path: &str, token: &str) -> Result<(), String> {
+        if uuid::Uuid::parse_str(token).is_err() {
+            return Err("Повреждён идентификатор блокировки".into());
+        }
+        let marker = format!("{}/{token}", lock_path(path));
+        let present = match self {
             Self::Sftp(remote) => {
-                if let Ok(connection) = remote.connection() {
-                    if let Ok(attrs) = connection.wire.stat(lock.clone()).await {
-                        if attrs.attrs.size.unwrap_or(0) <= token.len() as u64 + 2 {
-                            if let Ok(bytes) = remote.read_file(&lock, 4096).await {
-                                if bytes == token.as_bytes() {
-                                    let _ = connection.wire.remove(lock).await;
-                                }
-                            }
-                        }
-                    }
+                let wire = &remote.connection()?.wire;
+                match wire.lstat(lock_path(path)).await {
+                    Ok(a) if a.attrs.is_dir() => match wire.lstat(&marker).await {
+                        Ok(a) => a.attrs.is_regular(),
+                        Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => false,
+                        Err(e) => return Err(e.to_string()),
+                    },
+                    Ok(_) => false,
+                    Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => false,
+                    Err(e) => return Err(e.to_string()),
                 }
             }
             #[cfg(test)]
+            Self::Local(_) => std::path::Path::new(&marker).is_file(),
+        };
+        if present {
+            self.release_lock(path, token).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn release_lock(&mut self, path: &str, token: &str) -> Result<(), String> {
+        let lock = lock_path(path);
+        let marker = format!("{lock}/{token}");
+        match self {
+            Self::Sftp(remote) => {
+                let wire = &remote.connection()?.wire;
+                wire.remove(&marker)
+                    .await
+                    .map_err(|e| format!("SFTP UNLOCK: {e}"))?;
+                wire.rmdir(&lock)
+                    .await
+                    .map_err(|e| format!("SFTP UNLOCK: {e}"))?;
+            }
+            #[cfg(test)]
             Self::Local(_) => {
-                if std::fs::read(&lock).is_ok_and(|bytes| bytes == token.as_bytes()) {
-                    let _ = std::fs::remove_file(lock);
-                }
+                std::fs::remove_file(marker).map_err(|e| e.to_string())?;
+                std::fs::remove_dir(lock).map_err(|e| e.to_string())?;
             }
         }
+        Ok(())
     }
 
     pub async fn test(&mut self, path: &str) -> Result<RemoteInfo, String> {
@@ -587,10 +590,13 @@ impl Transport {
                     )
                     .await
                     .map_err(|e| format!("Нет доступа на запись: {e}"))?;
-                remote.write_all(&file, b"ssh-manager-test").await?;
-                wire.close(&file).await.map_err(|e| e.to_string())?;
-                wire.remove(probe).await.map_err(|e| e.to_string())?;
-                let info = match wire.stat(path.to_string()).await {
+                let written = remote.write_all(&file, b"ssh-manager-test").await;
+                let closed = wire.close(&file).await;
+                let removed = wire.remove(probe).await;
+                written?;
+                closed.map_err(|e| e.to_string())?;
+                removed.map_err(|e| e.to_string())?;
+                let info = match wire.lstat(path.to_string()).await {
                     Ok(attrs) if attrs.attrs.is_regular() => RemoteInfo {
                         container_size: attrs.attrs.size,
                     },

@@ -183,7 +183,7 @@ pub(crate) fn subsystem_command(host: &str, port: u16, user: Option<&str>) -> Re
         "-o",
         "ServerAliveCountMax=2",
     ]);
-    if port != 22 {
+    if user.is_some() || port != 22 {
         c.arg("-p").arg(port.to_string());
     }
     if let Some(user) = user {

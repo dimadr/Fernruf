@@ -1,7 +1,7 @@
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload as AeadPayload, rand_core::RngCore},
+    aead::{Aead, KeyInit, OsRng, Payload as AeadPayload, rand_core::RngCore},
 };
 use zeroize::Zeroizing;
 
@@ -44,10 +44,11 @@ fn derive(
     }
     let params = Params::new(m_cost, t_cost, p_cost, Some(KEY))
         .map_err(|_| "Неподдерживаемые параметры шифрования".to_string())?;
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; KEY]);
     argon
-        .hash_password_into(passphrase, salt, &mut key[..])
+        .hash_password_into_with_memory(passphrase, salt, &mut key[..], &mut memory[..])
         .map_err(|_| fail())?;
     Ok(key)
 }
@@ -62,8 +63,11 @@ pub fn seal(passphrase: &[u8], payload: &Payload) -> Result<Vec<u8>, String> {
     }
     let mut rng = OsRng;
     let mut salt = [0u8; SALT];
-    rng.fill_bytes(&mut salt);
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut rng);
+    let mut nonce = [0u8; NONCE];
+    for buffer in [&mut salt[..], &mut nonce[..]] {
+        rng.try_fill_bytes(buffer)
+            .map_err(|_| "Системный генератор случайных чисел недоступен")?;
+    }
 
     let mut header = Vec::with_capacity(HEADER);
     header.extend_from_slice(MAGIC);
@@ -94,7 +98,7 @@ pub fn seal(passphrase: &[u8], payload: &Payload) -> Result<Vec<u8>, String> {
 }
 
 pub fn open(passphrase: &[u8], container: &[u8]) -> Result<Payload, String> {
-    if container.len() > MAX_CONTAINER {
+    if container.len() > MAX_CONTAINER.min(HEADER + MAX_PAYLOAD_BYTES + 16) {
         return Err("Контейнер синхронизации слишком велик".into());
     }
     if container.len() < HEADER + 16 || &container[..MAGIC.len()] != MAGIC {
@@ -166,7 +170,7 @@ mod tests {
             generated_at: 100,
             writer: uuid::Uuid::new_v4().to_string(),
             records: vec![Record {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: super::super::model::stable_id("profile", secret),
                 kind: "profile".into(),
                 version: 1,
                 updated_at: 100,

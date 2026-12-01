@@ -1,4 +1,6 @@
 <script lang="ts">
+  import type { Choice } from './sync-view';
+  import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
 
   type Profile = { id: string; alias: string; group?: string };
@@ -9,6 +11,7 @@
     local_deleted: boolean; remote_deleted: boolean; detected_at: number;
   };
   type SyncStatus = {
+    state_token: string | null;
     enabled: boolean; configured: boolean; host: string; port: number; username: string;
     remote_path: string; device_id: string; passphrase_cached: boolean;
     last_success: number | null; last_revision: number | null; last_error: string | null;
@@ -18,17 +21,18 @@
   type LocalInput = {
     authoritative: boolean;
     profiles: { alias: string; group?: string }[];
-    groups: { id?: string; name: string }[];
+    discovered: string[];
     settings: Record<string, unknown>;
   };
   type Dashboard = {
     ready: boolean;
+    stateToken: string | null;
     profiles: { alias: string; group?: string }[];
-    groups: { id?: string; name: string }[];
+    discovered: string[];
     settings: Record<string, unknown>;
   };
 
-  let { dashboard, apply }: { dashboard: Dashboard; apply: (state: SyncedState) => void } = $props();
+  let { dashboard, apply, busy = $bindable(false) }: { dashboard: Dashboard; apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean; busy?:boolean } = $props();
 
   let enabled = $state(false);
   let host = $state('');
@@ -37,10 +41,10 @@
   let remotePath = $state('');
   let passphrase = $state('');
   let status = $state<SyncStatus>();
-  let busy = $state(false);
   let message = $state('');
   let error = $state('');
-  let loaded = false;
+  let loaded = $state(false);
+  let viewConflict = $state(false);
 
   function config() {
     return { enabled, host, port: Number(port) || 0, username, remote_path: remotePath.trim() };
@@ -50,7 +54,7 @@
     return {
       authoritative: dashboard.ready,
       profiles: dashboard.profiles,
-      groups: dashboard.groups,
+      discovered: dashboard.discovered,
       settings: dashboard.settings
     };
   }
@@ -63,24 +67,42 @@
     remotePath = next.remote_path;
   }
 
+  function saved(value: SyncStatus) {
+    const {enabled,host,port,username,remote_path}=value;
+    return {enabled,host,port,username,remote_path};
+  }
+
+  let dirty = $derived(!status || JSON.stringify(config()) !== JSON.stringify(saved(status)));
+  function restore(value: SyncStatus, choice?: Choice) {
+    if (dashboard.ready && value.state_token && value.state_token !== dashboard.stateToken) {
+      viewConflict = !apply(value.state, value.state_token, true, choice);
+    }
+  }
+
   async function reload(initial = false) {
     try {
       const next = await invoke<SyncStatus>('sync_status');
       status = next;
-      if (initial || !loaded) { fill(next); loaded = true; }
+      if (initial || !loaded || dirty) fill(next);
+      loaded = true;
+      restore(next);
       if (next.last_error && !error) error = next.last_error;
     } catch (e) {
       error = String(e);
     }
   }
 
-  void reload(true);
+  onMount(() => {
+    busy = true;
+    void reload(true).finally(() => busy = false);
+  });
 
   async function save() {
     busy = true; error = ''; message = '';
     try {
-      status = await invoke<SyncStatus>('sync_save_config', { config: config() });
+      status = await invoke<SyncStatus>('sync_save_config', { config: config(), expected: saved(status!) });
       fill(status);
+      passphrase = '';
       message = status.enabled ? 'Синхронизация включена' : 'Настройки сохранены';
     } catch (e) { error = String(e); }
     finally { busy = false; }
@@ -101,42 +123,40 @@
   async function syncNow() {
     busy = true; error = ''; message = '';
     try {
-      const outcome = await invoke<SyncOutcome>('sync_now', {
-        local: local(),
-        passphrase: passphrase || null
-      });
-      status = outcome.status;
-      apply(outcome.status.state);
-      message = outcome.published
-        ? 'Изменения опубликованы на SFTP-сервере'
-        : 'Локальные данные уже актуальны';
-      if (outcome.status.conflicts.length) {
-        message += `. Конфликтов: ${outcome.status.conflicts.length}`;
+      if (!status || dirty || !dashboard.ready) return;
+      if (status.state_token !== dashboard.stateToken && status.state_token) {
+        restore(status);
+        if (!viewConflict) message = 'Восстановлено локальное состояние. Повторите синхронизацию.';
+        return;
       }
+      await publish(status);
     } catch (e) {
       error = String(e);
       await reload();
     } finally { busy = false; }
   }
 
+  async function publish(previous: SyncStatus) {
+    const args = {local: local(), passphrase: passphrase || null,
+      config: saved(previous), stateToken: previous.state_token};
+    passphrase = '';
+    const outcome = await invoke<SyncOutcome>('sync_now', args);
+    status = outcome.status;
+    apply(status.state, status.state_token);
+    message = outcome.published ? 'Изменения опубликованы на SFTP-сервере' : 'Обмен завершён без публикации';
+    if (status.conflicts.length) message += `. Конфликтов: ${status.conflicts.length}`;
+  }
+
   async function resolve(conflict: Conflict, useRemote: boolean) {
     busy = true; error = ''; message = '';
     try {
       const next = await invoke<SyncStatus>('sync_resolve_conflict', {
-        id: conflict.id, useRemote
+        id: conflict.id, useRemote, config: saved(status!), stateToken: dashboard.stateToken
       });
       status = next;
-      if (useRemote) {
-        apply(next.state);
-        message = 'Принята версия с сервера';
-      } else {
-        const outcome = await invoke<SyncOutcome>('sync_now', {
-          local: local(), passphrase: passphrase || null
-        });
-        status = outcome.status;
-        apply(outcome.status.state);
-        message = 'Локальная версия опубликована';
-      }
+      apply(next.state, next.state_token);
+      if (useRemote) message = 'Принята версия с сервера';
+      else await publish(next);
     } catch (e) { error = String(e); await reload(); }
     finally { busy = false; }
   }
@@ -158,7 +178,7 @@
     if (deleted) return 'Удалено';
     if (value === null || value === undefined) return '—';
     const object = value as Record<string, unknown>;
-    if (typeof object.alias === 'string') return object.alias;
+    if (typeof object.alias === 'string') return typeof object.group === 'string' ? object.alias + ' · ' + object.group : object.alias;
     if (typeof object.name === 'string') return object.name;
     if (typeof object.key === 'string') return `${object.key}: ${JSON.stringify(object.value)}`;
     return JSON.stringify(value);
@@ -180,25 +200,25 @@
     <div class="grid">
       <label class="wide">
         <span class="check">
-          <input type="checkbox" bind:checked={enabled} />
+          <input disabled={busy} type="checkbox" bind:checked={enabled} />
           Включить синхронизацию
         </span>
       </label>
       <label>SFTP Host
-        <input bind:value={host} placeholder="sftp.example.com" autocomplete="off" spellcheck="false" />
+        <input disabled={busy} bind:value={host} placeholder="sftp.example.com" autocomplete="off" spellcheck="false" />
       </label>
       <label>Port
-        <input type="number" min="1" max="65535" bind:value={port} />
+        <input disabled={busy} type="number" min="1" max="65535" bind:value={port} />
       </label>
       <label>Username
-        <input bind:value={username} autocomplete="off" spellcheck="false" />
+        <input disabled={busy} bind:value={username} autocomplete="off" spellcheck="false" />
       </label>
       <label class="wide">Remote Path
-        <input bind:value={remotePath} placeholder="/home/user/.ssh-manager/sync.bin"
+        <input disabled={busy} bind:value={remotePath} placeholder="/home/user/.ssh-manager/sync.bin"
           autocomplete="off" spellcheck="false" />
       </label>
       <label class="wide">Encryption Passphrase
-        <input type="password" bind:value={passphrase} autocomplete="new-password" spellcheck="false"
+        <input disabled={busy} type="password" bind:value={passphrase} autocomplete="new-password" spellcheck="false"
           placeholder={status?.passphrase_cached ? 'Парольная фраза уже в памяти' : 'Введите парольную фразу'} />
       </label>
     </div>
@@ -214,8 +234,8 @@
 
     <div class="actions">
       <button disabled={busy || !host || !username || !remotePath} onclick={test}>Проверить соединение</button>
-      <button disabled={busy} onclick={save}>Сохранить</button>
-      <button class="primary" disabled={busy || !status?.enabled || !dashboard.ready} onclick={syncNow}>
+      <button disabled={busy || !loaded} onclick={save}>Сохранить</button>
+      <button class="primary" disabled={busy || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
         {busy ? 'Выполняется…' : 'Синхронизировать сейчас'}
       </button>
       {#if status?.passphrase_cached}
@@ -223,6 +243,13 @@
       {/if}
     </div>
 
+    {#if viewConflict && status}
+      <p class="warning" role="alert">Интервал или тема изменены одновременно в двух окнах. Какие значения сохранить для спорных настроек?</p>
+      <div class="actions">
+        <button disabled={busy} onclick={() => restore(status!, 'local')}>Из этого окна</button>
+        <button disabled={busy} onclick={() => restore(status!, 'saved')}>Из локальной базы</button>
+      </div>
+    {/if}
     {#if message}<p class="ok" role="status">{message}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
@@ -257,8 +284,8 @@
               <div><small>На сервере</small><p>{describe(conflict.remote, conflict.remote_deleted)}</p></div>
             </div>
             <div class="actions">
-              <button disabled={busy} onclick={() => resolve(conflict, false)}>Оставить локальную</button>
-              <button disabled={busy} onclick={() => resolve(conflict, true)}>Принять серверную</button>
+              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>Оставить локальную</button>
+              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>Принять серверную</button>
             </div>
           </div>
         {/each}

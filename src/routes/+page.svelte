@@ -3,6 +3,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
   import HistoryPanel from '../lib/HistoryPanel.svelte';
+  import { readView, replay, type Choice, type View } from '../lib/sync-view';
   import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
@@ -20,6 +21,11 @@
   let sftpHost = $state('');
   let historyVisible = $state(false);
   let settingsVisible = $state(false);
+  let settingsBusy = $state(false);
+  let stateToken = $state<string | null>(null);
+  let localSettingsReady = $state(false);
+  let recoverOnImport = true;
+  let syncBase: View | undefined;
   let historyRevision = $state(0);
   let keyHost = $state('');
   let keys = $state<string[]>([]);
@@ -34,9 +40,10 @@
   let locked = $derived(new Set(prefs.locked));
   let monitor: DashboardMonitor | undefined;
   let dashboard = $derived({
-    ready: discovered && !importing,
+    ready: discovered && !importing && localSettingsReady,
+    stateToken,
+    discovered: discoveredHosts.filter(h => !prefs.manual.includes(h)),
     profiles: servers.map(alias => ({ alias })),
-    groups: [] as { id?: string; name: string }[],
     settings: {
       theme: light ? 'light' : 'dark',
       monitor_interval: prefs.interval,
@@ -60,6 +67,8 @@
   }
 
   async function importServers() {
+    if (importing) return;
+    discovered = false;
     importing = true;
     importError = '';
     try {
@@ -68,6 +77,15 @@
       discovered = true;
       discoveredHosts = [...new Set(hosts)];
       servers = [...new Set([...hosts, ...prefs.manual])];
+      if (recoverOnImport && localSettingsReady) {
+        recoverOnImport = false;
+        try {
+          const saved = await invoke<{state_token: string | null; state: SyncedState}>('sync_status');
+          if (monitor && saved.state_token && saved.state_token !== stateToken) {
+            if (!applySynced(saved.state, saved.state_token, true)) storageError = 'Два окна изменили настройки. Откройте настройки синхронизации.';
+          }
+        } catch { /* Settings retries local recovery before it can submit another snapshot. */ }
+      }
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
         if (!selected) historyVisible = false;
@@ -82,8 +100,13 @@
 
   onMount(() => {
     try {
-      prefs = readPreferences(localStorage.getItem(settingsKey));
+      const stored = localStorage.getItem(settingsKey);
+      prefs = readPreferences(stored);
+      const receipt = stored ? JSON.parse(stored) : null;
+      stateToken = receipt?.syncToken ?? null;
+      syncBase = readView(receipt?.syncBase);
       light = localStorage.getItem('theme') === 'light';
+      localSettingsReady = true;
       for (const host of prefs.enabled) {
         const sample = readSample(localStorage.getItem(sampleKey(host)));
         if (sample) states.set(host, { ...info(host), ...sample });
@@ -106,9 +129,14 @@
     monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h)), prefs.interval);
   }
 
-  function save() {
-    try { localStorage.setItem(settingsKey, JSON.stringify(prefs)); storageError = ''; }
-    catch { storageError = 'Не удалось сохранить настройки мониторинга'; }
+  function save(token = stateToken, base = syncBase) {
+    try {
+      localStorage.setItem(settingsKey, JSON.stringify({ ...prefs, syncToken: token, syncBase: base }));
+      stateToken = token;
+      syncBase = base;
+      storageError = '';
+      return true;
+    } catch { storageError = 'Не удалось сохранить настройки мониторинга'; return false; }
   }
 
   function setIntervalSeconds(value: number) {
@@ -147,31 +175,36 @@
     settings: Record<string, unknown>;
   };
 
-  function applySynced(state: SyncedState) {
+  function applySynced(state: SyncedState, token: string | null, recovering = false, choice?: Choice) {
     const aliases = [...new Set(state.profiles.map(p => p.alias)
       .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)))];
     const localAliases = new Set(discoveredHosts);
-    prefs.manual = aliases.filter(name => !localAliases.has(name));
-    const theme = state.settings.theme;
-    if (theme === 'light' || theme === 'dark') {
-      light = theme === 'light';
-      try { localStorage.setItem('theme', theme); }
-      catch { storageError = 'Не удалось сохранить тему'; }
-    }
-    const interval = Number(state.settings.monitor_interval);
-    if (intervals.includes(interval as Interval)) prefs.interval = interval as Interval;
-    const monitored = Array.isArray(state.settings.monitor_enabled)
-      ? state.settings.monitor_enabled : [];
     const known = new Set(aliases);
-    prefs.enabled = [...new Set(monitored.filter(
-      (name): name is string => typeof name === 'string' && known.has(name)))];
+    const current: View = { manual: [...prefs.manual], enabled: [...prefs.enabled],
+      interval: prefs.interval, theme: light ? 'light' : 'dark' };
+    const { theme, monitor_interval, monitor_enabled } = state.settings;
+    const saved: View = {
+      manual: aliases.filter(name => !localAliases.has(name)),
+      enabled: Array.isArray(monitor_enabled) ? monitor_enabled.filter((n): n is string => typeof n === 'string' && known.has(n)) : current.enabled,
+      interval: intervals.includes(monitor_interval as Interval) ? Number(monitor_interval) : current.interval,
+      theme: theme === 'light' || theme === 'dark' ? theme : current.theme
+    };
+    const view = recovering ? replay(syncBase, current, saved, choice) : saved;
+    if (!view) return false;
+    localStorage.setItem('theme', view.theme);
+    light = view.theme === 'light';
+    prefs.manual = view.manual;
+    prefs.interval = view.interval as Interval;
     servers = [...new Set([...discoveredHosts, ...prefs.manual])];
+    const available = new Set(servers);
+    prefs.enabled = view.enabled.filter(n => available.has(n));
     if (!servers.includes(selected)) {
       selected = servers[0] ?? '';
       if (!selected) { historyVisible = false; terminalVisible = false; sftpHost = ''; }
     }
-    save();
+    if (!save(token, saved)) throw Error(storageError);
     configureMonitor();
+    return true;
   }
 
   function openSettings() {
@@ -276,7 +309,7 @@
 </script>
 
 <div class="app" class:light class:collapsed>
-  <aside>
+  <aside inert={settingsBusy}>
     <div class="brand">
       {#if !collapsed}<strong>SSH Manager</strong>{/if}
       <button onclick={() => collapsed = !collapsed}
@@ -340,7 +373,7 @@
       </div>
 
       {#if settingsVisible}
-        <button onclick={() => settingsVisible = false}>Dashboard</button>
+        <button disabled={settingsBusy} onclick={() => settingsVisible = false}>Dashboard</button>
       {:else if sftpHost}
         <button onclick={() => sftpHost = ''}>Dashboard</button>
       {:else if terminalVisible}
@@ -367,7 +400,7 @@
     </header>
 
     {#if settingsVisible}
-      <SettingsPanel {dashboard} apply={applySynced} />
+      <SettingsPanel {dashboard} apply={applySynced} bind:busy={settingsBusy} />
     {:else if sftpHost}
       {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
     {:else if terminalVisible}

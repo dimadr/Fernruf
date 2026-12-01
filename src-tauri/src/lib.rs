@@ -58,7 +58,7 @@ pub fn run() {
                 webview.state::<sftp::Manager>().invalidate(false);
                 webview.state::<terminal::TerminalState>().invalidate();
                 #[cfg(unix)]
-                webview.state::<sync::Service>().clear_passphrase();
+                webview.state::<sync::Service>().invalidate(false);
                 ssh_runner::stop_requests(false);
             }
         })
@@ -68,7 +68,7 @@ pub fn run() {
                 window.state::<sftp::Manager>().invalidate(true);
                 window.state::<terminal::TerminalState>().invalidate();
                 #[cfg(unix)]
-                window.state::<sync::Service>().clear_passphrase();
+                window.state::<sync::Service>().invalidate(true);
                 ssh_runner::stop_requests(true);
             }
         })
@@ -112,7 +112,7 @@ pub fn run() {
                 #[cfg(unix)]
                 app.state::<sftp::Manager>().invalidate(true);
                 #[cfg(unix)]
-                app.state::<sync::Service>().clear_passphrase();
+                app.state::<sync::Service>().invalidate(true);
                 ssh_runner::stop_requests(true);
             }
         });

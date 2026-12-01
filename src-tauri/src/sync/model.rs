@@ -57,7 +57,9 @@ pub struct LocalStateInput {
     #[serde(default)]
     pub profiles: Vec<ProfileInput>,
     #[serde(default)]
-    pub groups: Vec<GroupInput>,
+    pub groups: Option<Vec<GroupInput>>,
+    #[serde(default)]
+    pub discovered: BTreeSet<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
 }
@@ -145,6 +147,57 @@ pub fn canonical(record: &Record) -> String {
     .expect("JSON object serialization is infallible")
 }
 
+fn valid_record_data(r: &Record) -> bool {
+    if !matches!(r.kind.as_str(), "profile" | "group" | "setting") {
+        return false;
+    }
+    if r.deleted {
+        return r.data.is_none();
+    }
+    let Some(data) = r.data.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    let text = |key| data.get(key).and_then(Value::as_str);
+    match r.kind.as_str() {
+        "profile" => {
+            text("alias").is_some_and(|alias| {
+                crate::ssh_runner::valid_alias(alias) && stable_id("profile", alias) == r.id
+            }) && data.keys().all(|k| matches!(k.as_str(), "alias" | "group"))
+                && data
+                    .get("group")
+                    .is_none_or(|v| v.as_str().is_some_and(|g| valid_text(g, 128)))
+        }
+        "group" => data.len() == 1 && text("name").is_some_and(|s| valid_text(s, 128)),
+        "setting" => {
+            data.len() == 2
+                && text("key").is_some_and(|key| {
+                    let Some(v) = data.get("value") else {
+                        return false;
+                    };
+                    stable_id("setting", key) == r.id
+                        && match key {
+                            "theme" => matches!(v.as_str(), Some("light" | "dark")),
+                            "monitor_interval" => matches!(v.as_u64(), Some(15 | 30 | 60 | 120)),
+                            "monitor_enabled" => v.as_array().is_some_and(|a| {
+                                a.len() <= 2048
+                                    && a.iter().all(|s| {
+                                        s.as_str().is_some_and(crate::ssh_runner::valid_alias)
+                                    })
+                            }),
+                            _ => false,
+                        }
+                })
+        }
+        _ => false,
+    }
+}
+
+fn next_version(version: u64) -> Result<u64, String> {
+    (version < i64::MAX as u64)
+        .then(|| version + 1)
+        .ok_or_else(|| "Исчерпан номер версии".into())
+}
+
 fn record_bytes(record: &Record) -> Result<usize, String> {
     serde_json::to_vec(record)
         .map(|bytes| bytes.len())
@@ -176,7 +229,7 @@ impl Payload {
                 self.schema_version
             ));
         }
-        if self.revision == 0 || !valid_id(&self.writer) {
+        if self.revision == 0 || self.revision > i64::MAX as u64 || !valid_id(&self.writer) {
             return Err("Повреждённый контейнер синхронизации".into());
         }
         if self.records.len() > MAX_RECORDS {
@@ -187,6 +240,8 @@ impl Payload {
         for record in &self.records {
             if !valid_id(&record.id)
                 || !valid_kind(&record.kind)
+                || !valid_record_data(record)
+                || record.version > i64::MAX as u64
                 || record.version == 0
                 || record.updated_at < 0
                 || (record.deleted && record.data.is_some())
@@ -224,7 +279,7 @@ fn upsert(
     kind: &str,
     data: Value,
     now: i64,
-) {
+) -> Result<(), String> {
     let Some(existing) = records.get_mut(&id) else {
         records.insert(
             id.clone(),
@@ -241,8 +296,11 @@ fn upsert(
                 managed: true,
             },
         );
-        return;
+        return Ok(());
     };
+    if existing.record.kind != kind {
+        return Err("Конфликт идентификаторов разных типов".into());
+    }
     existing.managed = true;
     let changed = existing.record.deleted
         || canonical(&existing.record)
@@ -257,9 +315,10 @@ fn upsert(
     if changed {
         existing.record.deleted = false;
         existing.record.data = Some(data);
-        existing.record.version += 1;
+        existing.record.version = next_version(existing.record.version)?;
         existing.record.updated_at = now;
     }
+    Ok(())
 }
 
 pub fn import_local(
@@ -268,6 +327,10 @@ pub fn import_local(
     now: i64,
 ) -> Result<(), String> {
     let authoritative = input.authoritative;
+    let group_editor = input.groups.is_some();
+    if input.profiles.len() + input.groups.as_ref().map_or(0, Vec::len) > MAX_RECORDS {
+        return Err("Слишком много объектов синхронизации".into());
+    }
     let mut seen = BTreeSet::new();
     for profile in input.profiles {
         let alias = profile.alias.trim();
@@ -281,6 +344,9 @@ pub fn import_local(
         }
         let id = stable_id("profile", alias);
         seen.insert(id.clone());
+        if input.discovered.contains(alias) && records.get(&id).is_some_and(|r| r.record.deleted) {
+            continue;
+        }
         // A remote group assignment is retained when this client has no group editor.
         let group = profile.group.or_else(|| {
             records
@@ -295,9 +361,9 @@ pub fn import_local(
         if let Some(group) = group {
             data.insert("group".into(), Value::String(group));
         }
-        upsert(records, id, "profile", Value::Object(data), now);
+        upsert(records, id, "profile", Value::Object(data), now)?;
     }
-    for group in input.groups {
+    for group in input.groups.unwrap_or_default() {
         let name = group.name.trim();
         if !valid_text(name, 128) {
             return Err("Некорректная группа".into());
@@ -308,7 +374,7 @@ pub fn import_local(
             None => stable_id("group", name),
         };
         seen.insert(id.clone());
-        upsert(records, id, "group", json!({"name": name}), now);
+        upsert(records, id, "group", json!({"name": name}), now)?;
     }
     for (key, value) in input.settings {
         if !ALLOWED_SETTINGS.contains(&key.as_str()) {
@@ -343,20 +409,20 @@ pub fn import_local(
             "setting",
             json!({"key": key, "value": value}),
             now,
-        );
+        )?;
     }
     // Profiles and groups are a complete user-managed set: anything previously supplied by
     // this client and now absent becomes an explicit tombstone. Settings are independent keys.
     for record in records.values_mut() {
         if authoritative
             && record.managed
-            && matches!(record.record.kind.as_str(), "profile" | "group")
+            && (record.record.kind == "profile" || (group_editor && record.record.kind == "group"))
             && !seen.contains(&record.record.id)
             && !record.record.deleted
         {
             record.record.deleted = true;
             record.record.data = None;
-            record.record.version += 1;
+            record.record.version = next_version(record.record.version)?;
             record.record.updated_at = now;
             record.managed = false;
         }
@@ -436,7 +502,7 @@ pub fn merge(
                 LocalRecord {
                     record: record.clone(),
                     base: Some(canonical(record)),
-                    managed: false,
+                    managed: record.kind == "profile" && !record.deleted,
                 },
             );
         }

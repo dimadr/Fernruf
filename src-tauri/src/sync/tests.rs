@@ -72,7 +72,8 @@ fn input(profiles: &[(&str, Option<&str>)], settings: Value) -> LocalStateInput 
                 group: group.map(str::to_owned),
             })
             .collect(),
-        groups: vec![],
+        groups: Some(vec![]),
+        discovered: Default::default(),
         settings: serde_json::from_value(settings).unwrap(),
     }
 }
@@ -85,7 +86,17 @@ async fn sync(
     now: i64,
 ) -> Result<SyncOutcome, String> {
     let data = store.load().await.unwrap();
-    execute(store, remote, data, state, passphrase, now).await
+    let (_tx, mut stop) = tokio::sync::watch::channel(());
+    execute(
+        store,
+        remote,
+        data,
+        state,
+        Arc::new(Zeroizing::new(passphrase.into())),
+        now,
+        &mut stop,
+    )
+    .await
 }
 
 fn local() -> Transport {
@@ -110,7 +121,7 @@ fn two_clients_publish_pull_and_never_store_plaintext() {
                 "monitor_enabled": [marker],
             }),
         );
-        state.groups.push(GroupInput {
+        state.groups.as_mut().unwrap().push(GroupInput {
             id: None,
             name: "Production".into(),
         });
@@ -410,7 +421,7 @@ fn disabled_sync_never_touches_the_network() {
 }
 
 #[test]
-fn locks_exclude_other_clients_and_only_stale_locks_are_recovered() {
+fn locks_exclude_other_clients_even_with_old_timestamps() {
     check(async {
         let temp = Temp::new();
         let path = temp.file("sync.bin");
@@ -420,34 +431,31 @@ fn locks_exclude_other_clients_and_only_stale_locks_are_recovered() {
             .acquire_lock(path, "owner-1", Duration::from_secs(1))
             .await
             .unwrap();
-        assert_eq!(
+        assert!(
             transport
-                .acquire_lock(path, "owner-2", Duration::from_millis(350))
+                .acquire_lock(path, "owner-2", Duration::ZERO)
                 .await
-                .unwrap_err(),
-            "Синхронизация уже выполняется другим клиентом"
+                .is_err()
         );
-        assert_eq!(fs::read(temp.file("sync.bin.lock")).unwrap(), b"owner-1");
-        transport.release_lock(path, "owner-2").await;
-        assert!(temp.file("sync.bin.lock").exists());
-        transport.release_lock(path, "owner-1").await;
-        assert!(!temp.file("sync.bin.lock").exists());
-
-        fs::write(temp.file("sync.bin.lock"), b"stale").unwrap();
+        assert!(transport.release_lock(path, "owner-2").await.is_err());
+        assert!(temp.file("sync.bin.lock/owner-1").is_file());
+        transport.release_lock(path, "owner-1").await.unwrap();
+        fs::write(temp.file("sync.bin.lock"), b"legacy-owner").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::options()
-            .write(true)
-            .open(temp.file("sync.bin.lock"))
+        fs::File::open(temp.file("sync.bin.lock"))
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let mut transport = local();
-        transport
-            .acquire_lock(path, "owner-3", Duration::from_secs(1))
-            .await
-            .unwrap();
-        assert_eq!(fs::read(temp.file("sync.bin.lock")).unwrap(), b"owner-3");
-        transport.release_lock(path, "owner-3").await;
+        assert!(
+            transport
+                .acquire_lock(path, "owner-3", Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(temp.file("sync.bin.lock")).unwrap(),
+            b"legacy-owner"
+        );
     });
 }
 
@@ -484,7 +492,7 @@ fn real_sftp_server_round_trip_and_atomic_replace() {
             .acquire_lock(path, "real-owner", Duration::from_secs(1))
             .await
             .unwrap();
-        transport.release_lock(path, "real-owner").await;
+        transport.release_lock(path, "real-owner").await.unwrap();
         assert!(!temp.file("sync.bin.lock").exists());
         let info = transport.test(path).await.unwrap();
         assert_eq!(info.container_size, Some(6));
@@ -520,4 +528,227 @@ fn ignored_local_fields_and_container_limits_fail_closed() {
         .collect();
     assert!(too_many.validate().is_err());
     assert!(crypto::open(b"pass", &vec![0; 9 * 1024 * 1024]).is_err());
+}
+
+#[test]
+fn old_window_cannot_submit_after_commit_and_local_lock_survives_reopen() {
+    check(async {
+        let temp = Temp::new();
+        let db = temp.dir("state");
+        let a = Store::open(&db).unwrap();
+        let b = Store::open(&db).unwrap();
+        let cfg = config(&temp.file("container"));
+        a.save_settings(cfg.clone()).await.unwrap();
+        let first = a.operation().unwrap();
+        assert!(b.operation().is_err());
+        let initial = a.load().await.unwrap().state_token;
+        let result = sync(
+            &a,
+            &mut local(),
+            input(&[("local", None)], json!({})),
+            "fixture",
+            10,
+        )
+        .await
+        .unwrap();
+        drop(first);
+        let _lock = b.operation().unwrap();
+        let current = b.load().await.unwrap();
+        assert!(check_view(&current, &cfg, &initial).is_err());
+        assert!(check_view(&current, &cfg, &result.status.state_token).is_ok());
+        let mut other = cfg.clone();
+        other.port = 2222;
+        assert!(check_view(&current, &other, &result.status.state_token).is_err());
+        b.save_settings(other).await.unwrap();
+        let changed = b.load().await.unwrap();
+        assert!(changed.records.values().all(|r| r.base.is_none()));
+        assert!(changed.last_revision.is_none());
+        assert_eq!(changed.state().profiles.len(), 1);
+    });
+}
+
+#[test]
+fn recovery_after_owner_crash_only_reclaims_its_own_marker() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        let s = store(&temp, "device", &path).await;
+        let cfg = s.load().await.unwrap().config;
+        let target =
+            serde_json::to_string(&(&cfg.host, cfg.port, &cfg.username, &cfg.remote_path)).unwrap();
+        let intent = format!("sync.lock.{}", model::stable_id("target", &target));
+        let id = Uuid::new_v4().to_string();
+        s.set_lock_intent(intent.clone(), Some(id.clone()))
+            .await
+            .unwrap();
+        let mut transport = local();
+        transport
+            .acquire_lock(path.to_str().unwrap(), &id, Duration::ZERO)
+            .await
+            .unwrap();
+        transport
+            .recover_lock(path.to_str().unwrap(), &Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        assert!(temp.file("sync.bin.lock").join(&id).exists());
+        drop(s);
+        let reopened = Store::open(&temp.file("device")).unwrap();
+        sync(
+            &reopened,
+            &mut transport,
+            input(&[], json!({})),
+            "fixture",
+            12,
+        )
+        .await
+        .unwrap();
+        assert!(path.exists());
+        assert!(!temp.file("sync.bin.lock").exists());
+        assert!(reopened.lock_intent(intent).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn dashboard_without_group_editor_preserves_groups_and_imported_tombstones() {
+    let mut records = std::collections::BTreeMap::new();
+    let mut initial = input(&[("sample", Some("ops"))], json!({}));
+    initial.groups.as_mut().unwrap().push(GroupInput {
+        id: None,
+        name: "ops".into(),
+    });
+    model::import_local(&mut records, initial, 10).unwrap();
+    let profile = model::stable_id("profile", "sample");
+    let group = model::stable_id("group", "ops");
+    let mut removed = input(&[], json!({}));
+    removed.groups = None;
+    model::import_local(&mut records, removed, 11).unwrap();
+    assert!(records[&profile].record.deleted);
+    let mut listing = input(&[("sample", None)], json!({}));
+    listing.groups = None;
+    listing.discovered.insert("sample".into());
+    model::import_local(&mut records, listing, 12).unwrap();
+    assert!(records[&profile].record.deleted);
+    assert!(!records[&group].record.deleted);
+    let mut add = input(&[("sample", None)], json!({}));
+    add.groups = None;
+    model::import_local(&mut records, add, 13).unwrap();
+    assert!(!records[&profile].record.deleted);
+}
+
+#[test]
+fn authenticated_rollback_preserves_newer_local_value_until_resolution() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        let db = store(&temp, "device", &path).await;
+        let mut transport = local();
+        sync(
+            &db,
+            &mut transport,
+            input(&[], json!({"theme":"dark"})),
+            "fixture",
+            10,
+        )
+        .await
+        .unwrap();
+        let old = fs::read(&path).unwrap();
+        sync(
+            &db,
+            &mut transport,
+            input(&[], json!({"theme":"light"})),
+            "fixture",
+            11,
+        )
+        .await
+        .unwrap();
+        fs::write(&path, &old).unwrap();
+        let restored = sync(
+            &db,
+            &mut transport,
+            input(&[], json!({"theme":"light"})),
+            "fixture",
+            12,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.status.conflicts.len(), 1);
+        assert_eq!(restored.status.state.settings["theme"], json!("light"));
+        assert_eq!(fs::read(&path).unwrap(), old);
+        db.resolve(restored.status.conflicts[0].id.clone(), false, 13)
+            .await
+            .unwrap();
+        let published = sync(
+            &db,
+            &mut transport,
+            input(&[], json!({"theme":"light"})),
+            "fixture",
+            14,
+        )
+        .await
+        .unwrap();
+        assert!(published.published && published.status.conflicts.is_empty());
+    });
+}
+
+#[test]
+fn forgotten_secrets_cannot_return_and_cache_is_scoped_to_destination() {
+    let cfg = config(Path::new("/container"));
+    let mut different = cfg.clone();
+    different.port = 2222;
+    let mut cache = Secrets::default();
+    let epoch = cache.generation;
+    let secret = Arc::new(Zeroizing::new("synthetic".to_owned()));
+    cache.remember(epoch, &cfg, secret.clone());
+    assert!(cache.get(&different).is_none());
+    assert!(cache.get(&cfg).is_some());
+    cache.clear();
+    cache.remember(epoch, &cfg, secret);
+    assert!(cache.get(&cfg).is_none());
+}
+
+#[test]
+fn container_validation_catches_malformed_records_before_editing_sqlite() {
+    let mut records = std::collections::BTreeMap::new();
+    model::import_local(&mut records, input(&[("sample", None)], json!({})), 1).unwrap();
+    let payload = Payload::new(
+        1,
+        1,
+        &Uuid::new_v4().to_string(),
+        records.into_values().map(|r| r.record),
+    );
+    assert!(payload.validate().is_ok());
+    let mut broken = payload.clone();
+    broken.records[0].version = u64::MAX;
+    assert!(broken.validate().is_err());
+    let mut broken = payload.clone();
+    broken.records[0].data = Some(json!({"alias":"other"}));
+    assert!(broken.validate().is_err());
+    let mut broken = payload;
+    broken.records[0].data = Some(json!({"alias":"sample","password":"fixture"}));
+    assert!(broken.validate().is_err());
+}
+
+#[test]
+fn sync_files_are_private_and_explicit_default_port_is_honoured() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Temp::new();
+    let filename = tmp.file("sync.sqlite3");
+    fs::write(&filename, []).unwrap();
+    fs::set_permissions(&filename, fs::Permissions::from_mode(0o644)).unwrap();
+    let _db = Store::open_path(filename.clone()).unwrap();
+    for file in [
+        filename,
+        tmp.file("sync.sqlite3-wal"),
+        tmp.file("sync.sqlite3-shm"),
+    ] {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    for (user, expected) in [(Some("tester"), true), (None, false)] {
+        let command = crate::sftp::subsystem_command("fixture", 22, user).unwrap();
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args.windows(2).any(|p| p == ["-p", "22"]), expected);
+    }
 }
