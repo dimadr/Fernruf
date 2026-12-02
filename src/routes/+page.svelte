@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -23,6 +23,7 @@
   let terminalVisible = $state(false);
   let sftpHost = $state('');
   let sessionHost = $state('');
+  let cardsElement: HTMLDivElement | undefined = $state();
   let historyVisible = $state(false);
   let settingsVisible = $state(false);
   let settingsBusy = $state(false);
@@ -456,6 +457,16 @@
   const paneView = { terminal: 'terminal', history: 'history', sftp: 'sftp' } as const satisfies Record<string, PaneView>;
   function choose(host: string, mode: PaneView = 'dashboard') {
     applyPanel(selectServer(panel(), host, servers, mode));
+    void revealCard(host);
+  }
+
+  // Выбранная карточка прокручивается в видимую область Dashboard (Issue #3):
+  // пользователь не должен искать выбранный сервер вручную.
+  async function revealCard(host: string) {
+    await tick();
+    cardsElement
+      ?.querySelector<HTMLElement>(`article[data-host="${CSS.escape(host)}"]`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
   function uptime(seconds: number) {
@@ -576,11 +587,11 @@
     {:else if historyVisible && selected}
       <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
     {:else}
-      <div class="cards">
+      <div class="cards" bind:this={cardsElement}>
         {#each filtered as host (host)}
           {@const h = info(host)}
 
-          <article class:chosen={selected === host}>
+          <article class:chosen={selected === host} data-host={host}>
             <div class="card-title">
               <i class:ok={h.state === 'ok'}
                  class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
