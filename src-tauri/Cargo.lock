@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-manager"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "argon2",
  "chacha20poly1305",

@@ -1,10 +1,11 @@
 [[permission]]
 identifier = "ssh-manager-commands"
-description = "SSH Manager commands used by the local main WebView."
+description = "Fernruf commands used by the local main WebView."
 commands.allow = [
   "ssh_aliases", "ssh_probe", "ssh_metrics", "history_series", "history_set_retention", "ssh_unlock_keys", "ssh_unlock",
   "sftp_open", "sftp_run", "sftp_control",
   "sync_status", "sync_save_config", "sync_forget_passphrase", "sync_test_connection", "sync_now", "sync_resolve_conflict",
+  "backup_key_candidates", "backup_export", "backup_preview", "backup_import",
   "terminal_generation", "terminal_open", "terminal_write", "terminal_ack",
   "terminal_resize", "terminal_close"
 ]

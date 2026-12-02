@@ -18,6 +18,7 @@ struct Import {
     bytes: usize,
     entries: usize,
     candidates: BTreeSet<String>,
+    loaded: Vec<PathBuf>,
     stack: Vec<PathBuf>,
 }
 
@@ -125,6 +126,7 @@ impl Import {
             return Err("SSH config byte limit exceeded".into());
         }
         self.bytes += text.len();
+        self.loaded.push(path.clone());
         self.stack.push(path);
         let mut rules = Vec::new();
         let mut dynamic = false;
@@ -323,6 +325,20 @@ impl Candidate<'_> {
         }
         Ok(())
     }
+}
+
+// Files that OpenSSH would read for the top-level config, bounded by the same
+// Include limits used for alias discovery. Paths are canonical and may repeat.
+pub(crate) fn config_files(home: &Path) -> Result<Vec<PathBuf>, String> {
+    let config = home.join(".ssh/config");
+    if !config.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
+    }
+    let mut import = Import::default();
+    import.load(&config, home)?;
+    import.loaded.sort();
+    import.loaded.dedup();
+    Ok(import.loaded)
 }
 
 fn aliases(home: &Path) -> Result<Vec<String>, String> {

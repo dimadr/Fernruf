@@ -207,6 +207,30 @@
     return true;
   }
 
+  function applyImport(result: { profiles: { alias: string; group?: string }[]; settings: Record<string, unknown> }) {
+    const imported = result.profiles.map(profile => profile.alias)
+      .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name));
+    const manual = new Set(prefs.manual);
+    for (const name of imported) {
+      if (!discoveredHosts.includes(name)) manual.add(name);
+    }
+    prefs.manual = [...manual];
+    servers = [...new Set([...discoveredHosts, ...prefs.manual])];
+    const { theme, monitor_interval, monitor_enabled } = result.settings;
+    if (theme === 'light' || theme === 'dark') {
+      light = theme === 'light';
+      localStorage.setItem('theme', theme);
+    }
+    if (intervals.includes(monitor_interval as Interval)) prefs.interval = monitor_interval as Interval;
+    if (Array.isArray(monitor_enabled)) {
+      const available = new Set(servers);
+      prefs.enabled = monitor_enabled.filter((name): name is string => typeof name === 'string' && available.has(name));
+    }
+    if (!servers.includes(selected)) selected = servers[0] ?? '';
+    save();
+    configureMonitor();
+  }
+
   function openSettings() {
     settingsVisible = true;
     terminalVisible = false;
@@ -311,7 +335,7 @@
 <div class="app" class:light class:collapsed>
   <aside inert={settingsBusy}>
     <div class="brand">
-      {#if !collapsed}<strong>SSH Manager</strong>{/if}
+      {#if !collapsed}<strong>Fernruf</strong>{/if}
       <button onclick={() => collapsed = !collapsed}
         aria-label="Toggle sidebar">
         {collapsed ? '»' : '«'}
@@ -400,7 +424,7 @@
     </header>
 
     {#if settingsVisible}
-      <SettingsPanel {dashboard} apply={applySynced} bind:busy={settingsBusy} />
+      <SettingsPanel {dashboard} apply={applySynced} {applyImport} bind:busy={settingsBusy} />
     {:else if sftpHost}
       {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
     {:else if terminalVisible}

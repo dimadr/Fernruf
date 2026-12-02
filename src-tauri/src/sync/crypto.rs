@@ -10,16 +10,16 @@ use super::model::{MAX_PAYLOAD_BYTES, Payload};
 const MAGIC: &[u8; 10] = b"SSHMGRSYNC";
 const FORMAT_VERSION: u8 = 1;
 const KDF_ARGON2ID: u8 = 1;
-const SALT: usize = 16;
-const NONCE: usize = 24;
+pub(crate) const SALT: usize = 16;
+pub(crate) const NONCE: usize = 24;
 const HEADER: usize = MAGIC.len() + 1 + 1 + 4 + 4 + 4 + SALT + NONCE;
 const MAX_CONTAINER: usize = 8 * 1024 * 1024;
-const KEY: usize = 32;
+pub(crate) const KEY: usize = 32;
 
 // OWASP-recommended Argon2id baseline: 64 MiB, three iterations, one lane.
-const M_COST: u32 = 64 * 1024;
-const T_COST: u32 = 3;
-const P_COST: u32 = 1;
+pub(crate) const M_COST: u32 = 64 * 1024;
+pub(crate) const T_COST: u32 = 3;
+pub(crate) const P_COST: u32 = 1;
 const M_MIN: u32 = 8 * 1024;
 const M_MAX: u32 = 256 * 1024;
 const T_MAX: u32 = 10;
@@ -29,7 +29,7 @@ fn fail() -> String {
     "Неверная парольная фраза или повреждённый контейнер".into()
 }
 
-fn derive(
+pub(crate) fn derive(
     passphrase: &[u8],
     salt: &[u8],
     m_cost: u32,
@@ -53,6 +53,49 @@ fn derive(
     Ok(key)
 }
 
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| "Системный генератор случайных чисел недоступен")?;
+    Ok(bytes)
+}
+
+pub(crate) fn encrypt(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    XChaCha20Poly1305::new(Key::from_slice(key))
+        .encrypt(
+            XNonce::from_slice(nonce),
+            AeadPayload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| "Не удалось зашифровать контейнер".to_string())
+}
+
+pub(crate) fn decrypt(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    XChaCha20Poly1305::new(Key::from_slice(key))
+        .decrypt(
+            XNonce::from_slice(nonce),
+            AeadPayload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| fail())
+}
+
 pub fn seal(passphrase: &[u8], payload: &Payload) -> Result<Vec<u8>, String> {
     payload.validate()?;
     let plaintext = Zeroizing::new(
@@ -61,13 +104,8 @@ pub fn seal(passphrase: &[u8], payload: &Payload) -> Result<Vec<u8>, String> {
     if plaintext.len() > MAX_PAYLOAD_BYTES {
         return Err("Контейнер синхронизации слишком велик".into());
     }
-    let mut rng = OsRng;
-    let mut salt = [0u8; SALT];
-    let mut nonce = [0u8; NONCE];
-    for buffer in [&mut salt[..], &mut nonce[..]] {
-        rng.try_fill_bytes(buffer)
-            .map_err(|_| "Системный генератор случайных чисел недоступен")?;
-    }
+    let salt = random::<SALT>()?;
+    let nonce = random::<NONCE>()?;
 
     let mut header = Vec::with_capacity(HEADER);
     header.extend_from_slice(MAGIC);
@@ -80,16 +118,7 @@ pub fn seal(passphrase: &[u8], payload: &Payload) -> Result<Vec<u8>, String> {
     header.extend_from_slice(&nonce);
 
     let key = derive(passphrase, &salt, M_COST, T_COST, P_COST)?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            AeadPayload {
-                msg: &plaintext,
-                aad: &header,
-            },
-        )
-        .map_err(|_| "Не удалось зашифровать контейнер".to_string())?;
+    let ciphertext = encrypt(&key[..], &nonce, &header, &plaintext)?;
     if ciphertext.len() + HEADER > MAX_CONTAINER {
         return Err("Контейнер синхронизации слишком велик".into());
     }
@@ -137,18 +166,7 @@ pub fn open(passphrase: &[u8], container: &[u8]) -> Result<Payload, String> {
     debug_assert_eq!(offset, HEADER);
     let aad = &container[..HEADER];
     let key = derive(passphrase, salt, m_cost, t_cost, p_cost)?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                AeadPayload {
-                    msg: &container[HEADER..],
-                    aad,
-                },
-            )
-            .map_err(|_| fail())?,
-    );
+    let plaintext = decrypt(&key[..], nonce, aad, &container[HEADER..])?;
     if plaintext.len() > MAX_PAYLOAD_BYTES {
         return Err("Контейнер синхронизации слишком велик".into());
     }

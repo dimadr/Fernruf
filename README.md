@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.6.1-477a68)
+![Version](https://img.shields.io/badge/version-0.6.2-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **Development status:** v0.6.1 is the current development milestone. The repository has been renamed to Fernruf; the existing application bundle still uses its original internal name. Full rebranding is planned for v0.6.2. Linux release packaging and the final security audit are pending.
+> **Development status:** v0.6.2 is the current development milestone. The application, bundle and user interface are now branded Fernruf. The bundle identifier and local data location remain unchanged for compatibility with existing installations. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -24,7 +24,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.6.1
+## Available in v0.6.2
 
 | Component | Capabilities |
 | --- | --- |
@@ -35,6 +35,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | SFTP | Dual-pane local/remote browser; sorting, hidden files, multi-selection, drag and drop, file and directory transfers, progress, speed, cancellation, rename, creation and deletion |
 | Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
+| Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with preview and selective restore |
 | Appearance | Light and dark themes |
 
 Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Full group management, favorites and terminal tabs are roadmap items rather than completed features.
@@ -46,6 +47,8 @@ Fernruf uses the system OpenSSH executable and its trust model. SSH connection p
 Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Poly1305** authenticated encryption. The server stores an encrypted settings container; it can observe metadata such as file size and update times.
 
 **SSH private keys, public keys, passwords, key passphrases, SSH configuration, known_hosts, terminal contents and monitoring history are excluded from automatic synchronization.**
+
+Offline backup is a separate explicit operation. A `.fernbackup` archive uses Argon2id and XChaCha20-Poly1305, may contain SSH config and explicitly selected private keys, and never includes keys unless they are selected. Import shows a preview, requires a separate confirmation before overwriting existing files, rejects unsafe paths and symbolic links, and restores private keys with owner-only permissions. No unencrypted temporary archive is written.
 
 Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
 
@@ -114,20 +117,20 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 node --test tests/*.test.mjs
 ~~~
 
-The source tree still uses the original ssh-manager application identifiers. Build output paths depend on your Cargo target directory.
+The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retained so existing local data and build configuration remain compatible. Build output paths depend on your Cargo target directory.
 
 ## Roadmap
 
 | Version | Milestone | Status |
 | --- | --- | --- |
 | 0.6.1 | Synchronization reliability and security fixes | Completed |
-| 0.6.2 | Offline encrypted export/import; optional explicitly selected SSH keys; passphrase of at least 20 characters; Fernruf rebranding | Planned |
+| 0.6.2 | Offline encrypted export/import; optional explicitly selected SSH keys; passphrase of at least 20 characters; Fernruf rebranding | Completed |
 | 0.7 | Host groups, favorites, SSH tabs | Planned |
 | 0.8 | Workspaces and parallel terminals | Planned |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
 
-Offline backup/import is a separate, explicit operation; it will not enable automatic SSH key synchronization.
+Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.
 
 ## License and project status
 

@@ -1,7 +1,7 @@
 {
-  "name": "ssh-manager",
-  "version": "0.6.1",
-  "description": "",
+  "name": "fernruf",
+  "version": "0.6.2",
+  "description": "Fernruf — local-first SSH client and server manager",
   "type": "module",
   "scripts": {
     "dev": "vite dev",

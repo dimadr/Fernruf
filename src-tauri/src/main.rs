@@ -7,7 +7,7 @@ fn main() {
         use std::os::unix::process::CommandExt;
         // stdout is ssh-add's private askpass pipe. No secret enters Rust or the WebView.
         let _ = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", r#"text returned of (display dialog "Локальная разблокировка SSH-ключа" default answer "" with hidden answer with title "SSH Manager" buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel")"#])
+            .args(["-e", r#"text returned of (display dialog "Локальная разблокировка SSH-ключа" default answer "" with hidden answer with title "Fernruf" buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel")"#])
             .stderr(std::process::Stdio::null()).exec();
         std::process::exit(1);
     }

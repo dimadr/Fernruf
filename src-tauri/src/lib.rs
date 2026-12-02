@@ -1,4 +1,6 @@
 mod auth;
+#[cfg(unix)]
+mod backup;
 mod history;
 mod host_error;
 mod local;
@@ -47,6 +49,8 @@ pub fn run() {
             app.manage(history::History::new(data_dir.clone()));
             #[cfg(unix)]
             app.manage(sync::Service::at(data_dir));
+            #[cfg(unix)]
+            app.manage(backup::Backup::default());
             Ok(())
         })
         .manage(terminal::TerminalState::default())
@@ -59,6 +63,8 @@ pub fn run() {
                 webview.state::<terminal::TerminalState>().invalidate();
                 #[cfg(unix)]
                 webview.state::<sync::Service>().invalidate(false);
+                #[cfg(unix)]
+                webview.state::<backup::Backup>().clear();
                 ssh_runner::stop_requests(false);
             }
         })
@@ -69,6 +75,8 @@ pub fn run() {
                 window.state::<terminal::TerminalState>().invalidate();
                 #[cfg(unix)]
                 window.state::<sync::Service>().invalidate(true);
+                #[cfg(unix)]
+                window.state::<backup::Backup>().clear();
                 ssh_runner::stop_requests(true);
             }
         })
@@ -98,6 +106,14 @@ pub fn run() {
             sync::sync_now,
             #[cfg(unix)]
             sync::sync_resolve_conflict,
+            #[cfg(unix)]
+            backup::backup_key_candidates,
+            #[cfg(unix)]
+            backup::backup_export,
+            #[cfg(unix)]
+            backup::backup_preview,
+            #[cfg(unix)]
+            backup::backup_import,
             terminal::terminal_generation,
             terminal::terminal_ack,
             terminal::terminal_open,

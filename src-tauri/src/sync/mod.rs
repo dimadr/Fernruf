@@ -1,4 +1,4 @@
-mod crypto;
+pub(crate) mod crypto;
 pub(crate) mod model;
 mod store;
 mod transport;

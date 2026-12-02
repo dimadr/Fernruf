@@ -32,7 +32,38 @@
     settings: Record<string, unknown>;
   };
 
-  let { dashboard, apply, busy = $bindable(false) }: { dashboard: Dashboard; apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean; busy?:boolean } = $props();
+  type KeyCandidate = { path: string; bytes: number; has_public: boolean };
+  type PreviewFile = { path: string; bytes: number; exists: boolean; blocked?: string };
+  type PreviewKey = {
+    path: string; bytes: number; has_public: boolean;
+    exists: boolean; public_exists: boolean; blocked?: string;
+  };
+  type BackupPreview = {
+    token: string; created_at: number; app_version: string;
+    profiles: string[]; groups: string[]; settings: string[];
+    config: PreviewFile[]; keys: PreviewKey[];
+  };
+  type BackupExportResult = {
+    path: string; bytes: number; profiles: number; groups: number;
+    settings: number; config_files: number; keys: number;
+  };
+  type BackupImportResult = {
+    profiles: { alias: string; group?: string }[];
+    groups: { name: string }[];
+    settings: Record<string, unknown>;
+    written: string[]; keys_written: string[];
+  };
+  type ImportSelection = {
+    profiles: string[]; groups: string[]; settings: string[];
+    config: string[]; keys: string[];
+  };
+
+  let { dashboard, apply, applyImport, busy = $bindable(false) }: {
+    dashboard: Dashboard;
+    apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean;
+    applyImport: (result: { profiles: { alias: string; group?: string }[]; settings: Record<string, unknown> }) => void;
+    busy?: boolean;
+  } = $props();
 
   let enabled = $state(false);
   let host = $state('');
@@ -183,6 +214,141 @@
     if (typeof object.key === 'string') return `${object.key}: ${JSON.stringify(object.value)}`;
     return JSON.stringify(value);
   }
+
+  function defaultBackupPath() {
+    const now = new Date();
+    const pad = (value: number) => String(value).padStart(2, '0');
+    return `~/fernruf-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.fernbackup`;
+  }
+
+  function bytes(value: number) {
+    return value < 1024 ? `${value} Б` : `${(value / 1024).toFixed(1)} КБ`;
+  }
+
+  function toggle(list: string[], value: string) {
+    return list.includes(value) ? list.filter(item => item !== value) : [...list, value];
+  }
+
+  let backupPath = $state(defaultBackupPath());
+  let includeConfig = $state(true);
+  let includeKeys = $state(false);
+  let keyCandidates = $state<KeyCandidate[]>([]);
+  let keySelection = $state<string[]>([]);
+  let backupPassphrase = $state('');
+  let backupConfirmation = $state('');
+  let backupBusy = $state(false);
+  let exportMessage = $state('');
+  let exportError = $state('');
+  let importPath = $state('');
+  let importPassphrase = $state('');
+  let preview = $state<BackupPreview>();
+  let previewSelection = $state<ImportSelection>({ profiles: [], groups: [], settings: [], config: [], keys: [] });
+  let overwriteConfig = $state(false);
+  let overwriteKeys = $state(false);
+  let importMessage = $state('');
+  let importError = $state('');
+
+  let configConflicts = $derived(preview
+    ? preview.config.filter(file => previewSelection.config.includes(file.path) && file.exists)
+    : []);
+  let keyConflicts = $derived(preview
+    ? preview.keys.filter(key => previewSelection.keys.includes(key.path) && (key.exists || key.public_exists))
+    : []);
+  let selectionCount = $derived(
+    previewSelection.profiles.length + previewSelection.groups.length + previewSelection.settings.length
+    + previewSelection.config.length + previewSelection.keys.length
+  );
+
+  async function loadKeyCandidates() {
+    if (keyCandidates.length || backupBusy) return;
+    backupBusy = true;
+    exportError = '';
+    try {
+      keyCandidates = await invoke<KeyCandidate[]>('backup_key_candidates');
+    } catch (e) {
+      exportError = String(e);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function doExport() {
+    backupBusy = true;
+    exportError = '';
+    exportMessage = '';
+    try {
+      const result = await invoke<BackupExportResult>('backup_export', {
+        request: {
+          path: backupPath.trim(),
+          passphrase: backupPassphrase,
+          confirmation: backupConfirmation,
+          profiles: dashboard.profiles,
+          groups: [],
+          settings: dashboard.settings,
+          include_config: includeConfig,
+          include_keys: includeKeys,
+          keys: keySelection
+        }
+      });
+      exportMessage = `Архив создан: ${result.path} (${bytes(result.bytes)}). Профилей: ${result.profiles}, файлов SSH: ${result.config_files}, ключей: ${result.keys}.`;
+      backupPassphrase = '';
+      backupConfirmation = '';
+    } catch (e) {
+      exportError = String(e);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function inspectArchive() {
+    backupBusy = true;
+    importError = '';
+    importMessage = '';
+    preview = undefined;
+    try {
+      const next = await invoke<BackupPreview>('backup_preview', {
+        path: importPath.trim(), passphrase: importPassphrase
+      });
+      preview = next;
+      previewSelection = {
+        profiles: [...next.profiles],
+        groups: [],
+        settings: [...next.settings],
+        config: next.config.filter(file => !file.blocked).map(file => file.path),
+        keys: next.keys.filter(key => !key.blocked).map(key => key.path)
+      };
+      overwriteConfig = false;
+      overwriteKeys = false;
+      importMessage = `Архив от ${new Date(next.created_at * 1000).toLocaleString()} (версия ${next.app_version}).`;
+    } catch (e) {
+      importError = String(e);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function runImport() {
+    if (!preview) return;
+    backupBusy = true;
+    importError = '';
+    importMessage = '';
+    try {
+      const result = await invoke<BackupImportResult>('backup_import', {
+        token: preview.token,
+        selection: previewSelection,
+        overwriteConfig,
+        overwriteKeys
+      });
+      applyImport({ profiles: result.profiles, settings: result.settings });
+      importMessage = `Импортировано: профилей ${result.profiles.length}, файлов SSH ${result.written.length}, ключей ${result.keys_written.length}.`;
+      preview = undefined;
+      importPassphrase = '';
+    } catch (e) {
+      importError = String(e);
+    } finally {
+      backupBusy = false;
+    }
+  }
 </script>
 
 <section class="settings" aria-label="Настройки синхронизации">
@@ -214,7 +380,7 @@
         <input disabled={busy} bind:value={username} autocomplete="off" spellcheck="false" />
       </label>
       <label class="wide">Remote Path
-        <input disabled={busy} bind:value={remotePath} placeholder="/home/user/.ssh-manager/sync.bin"
+        <input disabled={busy} bind:value={remotePath} placeholder="/home/user/.fernruf/sync.bin"
           autocomplete="off" spellcheck="false" />
       </label>
       <label class="wide">Encryption Passphrase
@@ -294,6 +460,174 @@
       <p class="empty">Конфликтов нет.</p>
     {/if}
   </article>
+
+  <article class="card">
+    <div class="head">
+      <div>
+        <h2>Резервная копия</h2>
+        <small>Один зашифрованный файл .fernbackup: профили, настройки, SSH config и выбранные ключи. По умолчанию ключи не включаются.</small>
+      </div>
+      <span class="badge">Fernruf 0.6.2</span>
+    </div>
+
+    <h3>Экспорт</h3>
+    <div class="grid">
+      <label class="wide">Путь архива
+        <input disabled={backupBusy} bind:value={backupPath} placeholder="~/fernruf-backup.fernbackup"
+          autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="wide">Парольная фраза (не менее 20 символов)
+        <input disabled={backupBusy} type="password" bind:value={backupPassphrase}
+          autocomplete="new-password" spellcheck="false" />
+      </label>
+      <label class="wide">Повторите парольную фразу
+        <input disabled={backupBusy} type="password" bind:value={backupConfirmation}
+          autocomplete="new-password" spellcheck="false" />
+      </label>
+      <label class="wide check">
+        <input disabled={backupBusy} type="checkbox" bind:checked={includeConfig} />
+        Включить SSH config (~/.ssh/config и подключённые Include)
+      </label>
+      <label class="wide check">
+        <input disabled={backupBusy} type="checkbox" bind:checked={includeKeys}
+          onchange={() => void loadKeyCandidates()} />
+        Включить приватные SSH-ключи (явно выбранные)
+      </label>
+    </div>
+
+    {#if includeKeys}
+      <div class="preview-list">
+        {#if keyCandidates.length}
+          {#each keyCandidates as candidate (candidate.path)}
+            <label class="pick">
+              <input disabled={backupBusy} type="checkbox"
+                checked={keySelection.includes(candidate.path)}
+                onchange={() => keySelection = toggle(keySelection, candidate.path)} />
+              <span class="mono">{candidate.path}</span>
+              <small>{bytes(candidate.bytes)}{candidate.has_public ? ' · + .pub' : ''}</small>
+            </label>
+          {/each}
+        {:else}
+          <p class="empty">Ключи не найдены или ещё загружаются.</p>
+        {/if}
+      </div>
+      <p class="warning">Приватные ключи попадут в архив. Храните архив и парольную фразу в безопасном месте.</p>
+    {/if}
+
+    <div class="actions">
+      <button class="primary" disabled={backupBusy || busy || !backupPath.trim() || backupPassphrase.length < 20 || backupPassphrase !== backupConfirmation} onclick={doExport}>
+        {backupBusy ? 'Выполняется…' : 'Экспортировать'}
+      </button>
+    </div>
+    {#if exportMessage}<p class="ok" role="status">{exportMessage}</p>{/if}
+    {#if exportError}<p class="error" role="alert">{exportError}</p>{/if}
+
+    <h3>Импорт</h3>
+    <div class="grid">
+      <label class="wide">Путь к архиву
+        <input disabled={backupBusy} bind:value={importPath} placeholder="~/fernruf-backup.fernbackup"
+          autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="wide">Парольная фраза
+        <input disabled={backupBusy} type="password" bind:value={importPassphrase}
+          autocomplete="current-password" spellcheck="false" />
+      </label>
+    </div>
+    <div class="actions">
+      <button disabled={backupBusy || busy || !importPath.trim() || importPassphrase.length < 20} onclick={inspectArchive}>
+        Проверить архив
+      </button>
+    </div>
+    {#if importMessage}<p class="ok" role="status">{importMessage}</p>{/if}
+    {#if importError}<p class="error" role="alert">{importError}</p>{/if}
+
+    {#if preview}
+      <div class="preview">
+        <p class="note">Выберите, что импортировать. Существующие файлы не перезаписываются без отдельного подтверждения.</p>
+        <div class="preview-grid">
+          <section>
+            <h4>Профили ({preview.profiles.length})</h4>
+            {#if preview.profiles.length}
+              {#each preview.profiles as name (name)}
+                <label class="pick">
+                  <input disabled={backupBusy} type="checkbox"
+                    checked={previewSelection.profiles.includes(name)}
+                    onchange={() => previewSelection.profiles = toggle(previewSelection.profiles, name)} />
+                  <span class="mono">{name}</span>
+                </label>
+              {/each}
+            {:else}<p class="empty">Нет</p>{/if}
+          </section>
+
+          <section>
+            <h4>Настройки ({preview.settings.length})</h4>
+            {#if preview.settings.length}
+              {#each preview.settings as name (name)}
+                <label class="pick">
+                  <input disabled={backupBusy} type="checkbox"
+                    checked={previewSelection.settings.includes(name)}
+                    onchange={() => previewSelection.settings = toggle(previewSelection.settings, name)} />
+                  <span class="mono">{name}</span>
+                </label>
+              {/each}
+            {:else}<p class="empty">Нет</p>{/if}
+          </section>
+
+          <section>
+            <h4>SSH config ({preview.config.length})</h4>
+            {#if preview.config.length}
+              {#each preview.config as file (file.path)}
+                <label class="pick" class:blocked={!!file.blocked}>
+                  <input disabled={backupBusy || !!file.blocked} type="checkbox"
+                    checked={previewSelection.config.includes(file.path)}
+                    onchange={() => previewSelection.config = toggle(previewSelection.config, file.path)} />
+                  <span class="mono">{file.path}</span>
+                  <small>{bytes(file.bytes)}{file.exists ? ' · существует' : ''}{file.blocked ? ` · ${file.blocked}` : ''}</small>
+                </label>
+              {/each}
+            {:else}<p class="empty">Нет</p>{/if}
+          </section>
+
+          <section>
+            <h4>SSH-ключи ({preview.keys.length})</h4>
+            {#if preview.keys.length}
+              {#each preview.keys as key (key.path)}
+                <label class="pick" class:blocked={!!key.blocked}>
+                  <input disabled={backupBusy || !!key.blocked} type="checkbox"
+                    checked={previewSelection.keys.includes(key.path)}
+                    onchange={() => previewSelection.keys = toggle(previewSelection.keys, key.path)} />
+                  <span class="mono">{key.path}</span>
+                  <small>{bytes(key.bytes)}{key.has_public ? ' · + .pub' : ''}{key.exists || key.public_exists ? ' · существует' : ''}{key.blocked ? ` · ${key.blocked}` : ''}</small>
+                </label>
+              {/each}
+            {:else}<p class="empty">Нет</p>{/if}
+          </section>
+        </div>
+
+        {#if configConflicts.length || keyConflicts.length}
+          <p class="warning" role="alert">Совпадающие файлы: {[...configConflicts.map(file => file.path), ...keyConflicts.map(key => key.path)].join(', ')}.</p>
+          {#if configConflicts.length}
+            <label class="check">
+              <input disabled={backupBusy} type="checkbox" bind:checked={overwriteConfig} />
+              Перезаписать существующие файлы SSH config
+            </label>
+          {/if}
+          {#if keyConflicts.length}
+            <label class="check">
+              <input disabled={backupBusy} type="checkbox" bind:checked={overwriteKeys} />
+              Перезаписать существующие SSH-ключи
+            </label>
+          {/if}
+        {/if}
+
+        <div class="actions">
+          <button class="primary" disabled={backupBusy || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
+            {backupBusy ? 'Выполняется…' : 'Импортировать выбранное'}
+          </button>
+        </div>
+      </div>
+    {/if}
+  </article>
 </section>
 
 <style>
@@ -332,4 +666,14 @@
   .sides { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:10px; margin-top:10px; }
   .sides p { margin:3px 0 0; font-size:12px; overflow-wrap:anywhere; }
   .conflict .actions { margin-top:10px; }
+
+  h3 { font-size:13px; margin:22px 0 10px; padding-top:16px; border-top:1px solid var(--line); }
+  h4 { font-size:11px; margin:0 0 7px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .preview { margin-top:18px; padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--surface); }
+  .preview-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:14px; margin:12px 0; }
+  .preview-list { display:grid; gap:4px; margin-top:10px; }
+  .pick { display:flex; align-items:center; gap:7px; padding:2px 0; color:var(--text); font-size:11px; }
+  .pick small { margin-left:auto; color:var(--muted); text-align:right; }
+  .pick.blocked { opacity:.55; }
+  .pick input { accent-color:var(--accent); }
 </style>
