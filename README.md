@@ -30,10 +30,11 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | --- | --- |
 | Hosts | Discover aliases from OpenSSH configuration; connection status; encrypted key unlocking through the local SSH agent |
 | Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js; port forwardings from the user's SSH config are honored, while background probes and SFTP disable them |
-| Dashboard | Automatic monitoring of supported remote systems, including CPU, memory and disk usage |
+| Dashboard | Automatic monitoring of supported remote systems, including CPU, memory and disk usage; selecting a server in the left panel opens it on the right, before and after unlocking App Lock |
 | History | Local SQLite storage and historical metrics charts |
 | SFTP | Dual-pane local/remote browser; sorting, hidden files, multi-selection, drag and drop, file and directory transfers, progress, speed, cancellation, rename, creation and deletion |
 | Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
+| Window | Start size fits four server cards (2×2); the user's window size is restored between launches and capped to the screen work area with scaling applied |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with native file dialogs, remembered last directory, preview, preflight validation, staged writes, a restore journal and rollback on error |
 | App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |

@@ -15,6 +15,7 @@ mod sync;
 use tauri::Manager;
 mod ssh_runner;
 mod terminal;
+mod window_geometry;
 
 #[tauri::command]
 async fn ssh_probe(
@@ -63,6 +64,9 @@ pub fn run() {
             app.manage(backup::Backup::default());
             app.manage(applock::AppLock::new());
             applock::spawn_watcher(app.handle().clone());
+            if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), app.path().app_data_dir()) {
+                window_geometry::restore(&window, &dir);
+            }
             Ok(())
         })
         .manage(terminal::TerminalState::default())
@@ -81,6 +85,11 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let Ok(dir) = window.app_handle().path().app_data_dir() {
+                    window_geometry::remember(window, event, &dir);
+                }
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 #[cfg(unix)]
                 window.state::<sftp::Manager>().invalidate(true);

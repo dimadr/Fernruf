@@ -9,6 +9,7 @@
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
+  import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
     type HostState, type Interval, type Metrics } from '../lib/monitor';
@@ -21,6 +22,7 @@
   let collapsed = $state(false);
   let terminalVisible = $state(false);
   let sftpHost = $state('');
+  let sessionHost = $state('');
   let historyVisible = $state(false);
   let settingsVisible = $state(false);
   let settingsBusy = $state(false);
@@ -290,10 +292,7 @@
   }
 
   function openSettings() {
-    settingsVisible = true;
-    terminalVisible = false;
-    historyVisible = false;
-    sftpHost = '';
+    applyPanel(enterSettings(panel()));
   }
 
   function applyLock(next: LockStatus) {
@@ -437,16 +436,26 @@
     });
   }
 
-  function openTerminal(host: string) {
-    selected = host;
-    settingsVisible = false;
-    terminalVisible = true;
+  function panel(): Panel {
+    return { selected, settings: settingsVisible, terminal: terminalVisible, history: historyVisible, sftp: sftpHost, session: sessionHost };
   }
 
-  function openHistory(host: string) {
-    selected = host;
-    settingsVisible = false;
-    historyVisible = true;
+  function applyPanel(next: Panel) {
+    selected = next.selected;
+    settingsVisible = next.settings;
+    terminalVisible = next.terminal;
+    historyVisible = next.history;
+    sftpHost = next.sftp;
+    sessionHost = next.session;
+    keyHost = '';
+  }
+
+  // Одна точка выбора сервера (Issue #3): левая панель, карточки и кнопки
+  // терминала/истории/SFTP ведут сюда, поэтому правая панель всегда отражает
+  // выбранный сервер — как до, так и после разблокировки App Lock.
+  const paneView = { terminal: 'terminal', history: 'history', sftp: 'sftp' } as const satisfies Record<string, PaneView>;
+  function choose(host: string, mode: PaneView = 'dashboard') {
+    applyPanel(selectServer(panel(), host, servers, mode));
   }
 
   function uptime(seconds: number) {
@@ -457,7 +466,7 @@
 </script>
 
 <div class="app" class:light class:collapsed inert={!!lockState?.locked}>
-  <aside inert={settingsBusy}>
+  <aside>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
       <button onclick={() => collapsed = !collapsed}
@@ -467,7 +476,7 @@
     </div>
 
     <button class="nav active"
-      onclick={() => { settingsVisible = false; terminalVisible = false; historyVisible = false; sftpHost = ''; }}>
+      onclick={() => applyPanel(closeView(panel()))}>
       {collapsed ? '▦' : '▦  Dashboard'}
     </button>
 
@@ -478,12 +487,7 @@
       <div class="hosts">
         {#each filtered as host (host)}
           <button class:selected={selected === host}
-            onclick={() => {
-              selected = host;
-              settingsVisible = false;
-              sftpHost = '';
-              if (terminalVisible) terminalVisible = false;
-            }}>
+            onclick={() => choose(host)}>
             <i class:ok={info(host).state === 'ok'}
                class:locked={info(host).state === 'locked'} class:failed={info(host).state === 'offline'}></i>
             {host}
@@ -519,25 +523,25 @@
   <main>
     <header>
       <div>
-        <h1>{settingsVisible ? 'Настройки' : sftpHost ? 'SFTP' : terminalVisible ? selected : historyVisible ? 'История' : 'Dashboard'}</h1>
+        <h1>{settingsVisible ? 'Настройки' : sftpHost ? 'SFTP' : terminalVisible ? sessionHost : historyVisible ? 'История' : selected || 'Dashboard'}</h1>
         <small>
-          {settingsVisible ? 'Синхронизация между устройствами' : sftpHost || (terminalVisible ? 'Interactive SSH session' : historyVisible ? selected : 'Infrastructure')}
+          {settingsVisible ? 'Синхронизация между устройствами' : sftpHost || (terminalVisible ? (selected === sessionHost ? 'Interactive SSH session' : `SSH-сессия · ${sessionHost} · выбран ${selected}`) : historyVisible ? selected : selected ? 'Infrastructure · выбранный сервер' : 'Infrastructure')}
         </small>
       </div>
 
       {#if settingsVisible}
-        <button disabled={settingsBusy} onclick={() => settingsVisible = false}>Dashboard</button>
+        <button disabled={settingsBusy} onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
       {:else if sftpHost}
-        <button onclick={() => sftpHost = ''}>Dashboard</button>
+        <button onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
       {:else if terminalVisible}
         <button onclick={() => refresh(selected)}>
           Мониторинг
         </button>
-        <button onclick={() => terminalVisible = false}>
+        <button onclick={() => applyPanel(closeView(panel()))}>
           Закрыть терминал
         </button>
       {:else if historyVisible && selected}
-        <button onclick={() => historyVisible = false}>Dashboard</button>
+        <button onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
       {:else}
         <label class="interval">Интервал
           <select aria-label="Интервал автоматического мониторинга" value={prefs.interval}
@@ -565,8 +569,8 @@
           </div>
         {/if}
 
-        {#key selected}
-          <TerminalPane host={selected} locked={!!lockState?.locked} />
+        {#key sessionHost}
+          <TerminalPane host={sessionHost} locked={!!lockState?.locked} />
         {/key}
       </div>
     {:else if historyVisible && selected}
@@ -581,7 +585,7 @@
               <i class:ok={h.state === 'ok'}
                  class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
               <button class="host-title" title={'История ' + host}
-                onclick={() => openHistory(host)}>{host}</button>
+                onclick={() => choose(host, paneView.history)}>{host}</button>
               <span class="status">
                 {h.state === 'ok' ? 'Online' :
                  h.state === 'locked' ? 'Locked' :
@@ -592,11 +596,11 @@
             <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? 'OpenSSH host'}</small>
 
             <div class="actions">
-              <button onclick={() => openTerminal(host)}>Terminal</button>
+              <button onclick={() => choose(host, paneView.terminal)}>Terminal</button>
               <button disabled={h.busy} onclick={() => check(host)}>SSH</button>
               <button disabled={h.busy} onclick={() => refresh(host)}>↻ Metrics</button>
-              <button onclick={() => openHistory(host)}>История</button>
-              <button onclick={() => { selected = host; settingsVisible = false; sftpHost = host; }}>SFTP</button>
+              <button onclick={() => choose(host, paneView.history)}>История</button>
+              <button onclick={() => choose(host, paneView.sftp)}>SFTP</button>
             </div>
             <div class="monitor-controls">
               <label class="auto">
@@ -816,7 +820,11 @@
     min-width: 0;
   }
 
-  article.chosen { border-color: var(--muted); }
+  article.chosen {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  article.chosen .status { color: var(--accent); font-weight: 600; }
   .card-title { justify-content: flex-start; margin-bottom: 7px; }
   .host-title { font-size:16px; font-weight:700; border:0; padding:0; background:transparent; text-align:left; }
   .status { margin-left: auto; color: var(--muted); font-size: 10px; }
