@@ -1527,6 +1527,24 @@ mod tests {
     }
 
     #[test]
+    fn export_accepts_unicode_spaces_and_nested_directories() {
+        let source = Temp::new();
+        let directory = source
+            .path()
+            .join("Внешний диск")
+            .join("Резервные копии с пробелами");
+        fs::create_dir_all(&directory).unwrap();
+        source.write(".ssh/config", "Host alpha\n");
+        source.write(".ssh/id_test", KEY);
+        source.write(".ssh/id_test.pub", "ssh-ed25519 SYNTHETIC\n");
+        let path = directory.join("архив 2026.fernbackup");
+        let result = export(source.path(), request(&path, true, true)).unwrap();
+        assert_eq!(result.bytes, fs::metadata(&path).unwrap().len());
+        assert!(path.is_file());
+        assert!(result.keys == 1 && result.config_files == 1);
+    }
+
+    #[test]
     fn wrong_passphrase_and_corruption_are_rejected() {
         let source = Temp::new();
         sample(&source);

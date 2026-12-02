@@ -35,7 +35,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | SFTP | Dual-pane local/remote browser; sorting, hidden files, multi-selection, drag and drop, file and directory transfers, progress, speed, cancellation, rename, creation and deletion |
 | Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
-| Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with preview, preflight validation, staged writes, a restore journal and rollback on error |
+| Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with native file dialogs, remembered last directory, preview, preflight validation, staged writes, a restore journal and rollback on error |
 | Appearance | Light and dark themes |
 
 Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Full group management, favorites and terminal tabs are roadmap items rather than completed features.
@@ -48,7 +48,7 @@ Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Po
 
 **SSH private keys, public keys, passwords, key passphrases, SSH configuration, known_hosts, terminal contents and monitoring history are excluded from automatic synchronization.**
 
-Offline backup is a separate explicit operation. A `.fernbackup` archive uses Argon2id and XChaCha20-Poly1305, may contain SSH config and explicitly selected private keys, and never includes keys unless they are selected. Import shows a preview, requires a separate confirmation before overwriting existing files, rejects unsafe paths and symbolic links, and restores private keys with owner-only permissions. The selected files are preflighted and staged before any destination is replaced; a restore journal tracks the operation and failures trigger rollback. Existing private keys are held only in memory for rollback, so no unencrypted backup copies of keys are written. No unencrypted temporary archive is produced.
+Offline backup is a separate explicit operation. A `.fernbackup` archive uses Argon2id and XChaCha20-Poly1305, may contain SSH config and explicitly selected private keys, and never includes keys unless they are selected. Import shows a preview, requires a separate confirmation before overwriting existing files, rejects unsafe paths and symbolic links, and restores private keys with owner-only permissions. Import and export use native file dialogs and pass selected paths unchanged, so spaces, Unicode, long components and external-volume paths work without manual path parsing. The last used directory is remembered for later backup operations. The selected files are preflighted and staged before any destination is replaced; a restore journal tracks the operation and failures trigger rollback. Existing private keys are held only in memory for rollback, so no unencrypted backup copies of keys are written. No unencrypted temporary archive is produced.
 
 Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
 

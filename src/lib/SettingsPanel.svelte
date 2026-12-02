@@ -2,6 +2,8 @@
   import type { Choice } from './sync-view';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+  import { joinDirectory, parentDirectory } from './backup-path';
 
   type Profile = { id: string; alias: string; group?: string };
   type Group = { id: string; name: string };
@@ -222,6 +224,72 @@
     return `~/fernruf-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.fernbackup`;
   }
 
+  const LAST_BACKUP_DIRECTORY = 'fernruf.backup.lastDirectory';
+
+  function rememberedDirectory() {
+    try {
+      return localStorage.getItem(LAST_BACKUP_DIRECTORY) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  function rememberDirectory(path: string) {
+    const directory = parentDirectory(path);
+    if (!directory) return;
+    try {
+      localStorage.setItem(LAST_BACKUP_DIRECTORY, directory);
+    } catch {
+      // Storage can be unavailable in restricted webviews.
+    }
+  }
+
+  function suggestedExportPath() {
+    const directory = rememberedDirectory();
+    if (!directory) return undefined;
+    return joinDirectory(directory, defaultBackupPath().split('/').pop()!);
+  }
+
+  async function chooseExportPath() {
+    exportError = '';
+    try {
+      const current = backupPath.trim();
+      const selected = await saveDialog({
+        title: 'Экспорт резервной копии Fernruf',
+        defaultPath: current && !current.startsWith('~/') ? current : suggestedExportPath(),
+        filters: [{ name: 'Резервная копия Fernruf', extensions: ['fernbackup'] }],
+        canCreateDirectories: true
+      });
+      if (selected) {
+        backupPath = selected;
+        rememberDirectory(selected);
+      }
+    } catch (e) {
+      exportError = String(e);
+    }
+  }
+
+  async function chooseImportPath() {
+    importError = '';
+    try {
+      const selected = await openDialog({
+        title: 'Импорт резервной копии Fernruf',
+        multiple: false,
+        directory: false,
+        defaultPath: rememberedDirectory() || undefined,
+        filters: [{ name: 'Резервная копия Fernruf', extensions: ['fernbackup'] }]
+      });
+      if (typeof selected === 'string') {
+        importPath = selected;
+        rememberDirectory(selected);
+        preview = undefined;
+        importMessage = '';
+      }
+    } catch (e) {
+      importError = String(e);
+    }
+  }
+
   function bytes(value: number) {
     return value < 1024 ? `${value} Б` : `${(value / 1024).toFixed(1)} КБ`;
   }
@@ -292,6 +360,7 @@
         }
       });
       exportMessage = `Архив создан: ${result.path} (${bytes(result.bytes)}). Профилей: ${result.profiles}, файлов SSH: ${result.config_files}, ключей: ${result.keys}.`;
+      rememberDirectory(result.path);
       backupPassphrase = '';
       backupConfirmation = '';
     } catch (e) {
@@ -310,6 +379,7 @@
       const next = await invoke<BackupPreview>('backup_preview', {
         path: importPath.trim(), passphrase: importPassphrase
       });
+      rememberDirectory(importPath);
       preview = next;
       previewSelection = {
         profiles: [...next.profiles],
@@ -474,8 +544,11 @@
     <h3>Экспорт</h3>
     <div class="grid">
       <label class="wide">Путь архива
-        <input disabled={backupBusy} bind:value={backupPath} placeholder="~/fernruf-backup.fernbackup"
-          autocomplete="off" spellcheck="false" />
+        <div class="path-row">
+          <input disabled={backupBusy} bind:value={backupPath} placeholder="~/fernruf-backup.fernbackup"
+            autocomplete="off" spellcheck="false" />
+          <button type="button" disabled={backupBusy || busy} onclick={chooseExportPath}>Выбрать…</button>
+        </div>
       </label>
       <label class="wide">Парольная фраза (не менее 20 символов)
         <input disabled={backupBusy} type="password" bind:value={backupPassphrase}
@@ -526,8 +599,11 @@
     <h3>Импорт</h3>
     <div class="grid">
       <label class="wide">Путь к архиву
-        <input disabled={backupBusy} bind:value={importPath} placeholder="~/fernruf-backup.fernbackup"
-          autocomplete="off" spellcheck="false" />
+        <div class="path-row">
+          <input disabled={backupBusy} bind:value={importPath} placeholder="~/fernruf-backup.fernbackup"
+            autocomplete="off" spellcheck="false" />
+          <button type="button" disabled={backupBusy || busy} onclick={chooseImportPath}>Выбрать…</button>
+        </div>
       </label>
       <label class="wide">Парольная фраза
         <input disabled={backupBusy} type="password" bind:value={importPassphrase}
@@ -642,6 +718,9 @@
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
   label { display:flex; flex-direction:column; gap:5px; color:var(--muted); font-size:11px; }
   label.wide { grid-column:1/-1; }
+  .path-row { display:flex; gap:8px; }
+  .path-row input { flex:1; }
+  .path-row button { flex-shrink:0; }
   input:not([type="checkbox"]), button {
     font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line);
     border-radius:12px; padding:7px 10px; min-width:0;

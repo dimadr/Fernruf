@@ -40,7 +40,7 @@ async fn ssh_probe(host: String, metrics: bool) -> Result<String, host_error::Ho
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     #[cfg(unix)]
     let builder = builder.manage(sftp::Manager::default());
     builder

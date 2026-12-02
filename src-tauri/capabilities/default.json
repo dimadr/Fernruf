@@ -4,6 +4,8 @@
   "description": "Capability for the main window",
   "webviews": ["main"],
   "permissions": [
-    "ssh-manager-commands"
+    "ssh-manager-commands",
+    "dialog:allow-open",
+    "dialog:allow-save"
   ]
 }
