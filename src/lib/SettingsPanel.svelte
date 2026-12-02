@@ -4,6 +4,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { joinDirectory, parentDirectory } from './backup-path';
+  import AppLockPanel from './AppLockPanel.svelte';
 
   type Profile = { id: string; alias: string; group?: string };
   type Group = { id: string; name: string };
@@ -423,6 +424,8 @@
 </script>
 
 <section class="settings" aria-label="Настройки синхронизации">
+  <AppLockPanel />
+
   <article class="card">
     <div class="head">
       <div>
@@ -538,7 +541,7 @@
         <h2>Резервная копия</h2>
         <small>Один зашифрованный файл .fernbackup: профили, настройки, SSH config и выбранные ключи. По умолчанию ключи не включаются.</small>
       </div>
-      <span class="badge">Fernruf 0.6.2</span>
+      <span class="badge">Fernruf 0.6.3</span>
     </div>
 
     <h3>Экспорт</h3>

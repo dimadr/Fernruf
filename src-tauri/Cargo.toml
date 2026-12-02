@@ -1,6 +1,6 @@
 [package]
 name = "ssh-manager"
-version = "0.6.2"
+version = "0.6.3"
 description = "Fernruf — local-first SSH client and server manager"
 authors = ["you"]
 edition = "2024"
@@ -32,6 +32,15 @@ chacha20poly1305 = "0.10"
 uuid = { version = "1", features = ["v4", "v5"] }
 zeroize = "1"
 tauri-plugin-dialog = "2"
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+core-foundation = "0.10"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-local-authentication = { version = "0.3", features = ["block2"] }
+security-framework = "3"
 
 
 [target.'cfg(unix)'.dependencies]

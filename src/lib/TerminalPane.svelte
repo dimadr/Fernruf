@@ -4,9 +4,26 @@
   import type { Terminal } from '@xterm/xterm';
   import '@xterm/xterm/css/xterm.css';
 
-  let { host }: { host: string } = $props();
+  let { host, locked = false }: { host: string; locked?: boolean } = $props();
   let viewport: HTMLDivElement;
   let status = $state('Подключение...');
+  let active: Terminal | undefined;
+  let ended = false;
+
+  $effect(() => {
+    const term = active;
+    if (!term) return;
+    if (locked) {
+      term.blur();
+      // Reset also drops the scrollback so no server output remains readable.
+      term.reset();
+      term.options.disableStdin = true;
+      status = 'Заблокировано';
+    } else if (!ended) {
+      term.options.disableStdin = false;
+      status = 'SSH-сессия запущена';
+    }
+  });
 
   type TerminalEvent =
     | { type: 'output'; id: number; sequence: number; data: number[] }
@@ -17,7 +34,6 @@
     let observer: ResizeObserver | undefined;
     let id: number | undefined;
     let disposed = false;
-    let ended = false;
     let queue = Promise.resolve();
 
     const inputLimit = 65536;
@@ -26,7 +42,7 @@
 
     function send(text: string) {
       const target = id;
-      if (target === undefined || disposed || ended) return;
+      if (target === undefined || disposed || ended || locked) return;
 
       if (text.length > inputLimit - queuedInput) {
         status = 'Ввод не отправлен: очередь превышает 64 КиБ';
@@ -40,7 +56,7 @@
       queuedInput += data.length;
       queue = queue.then(async () => {
         for (let offset = 0; offset < data.length; offset += 8192) {
-          if (disposed || ended) return;
+          if (disposed || ended || locked) return;
           await invoke<void>('terminal_write', {
             id: target,
             data: Array.from(data.subarray(offset, offset + 8192))
@@ -73,6 +89,8 @@
       });
 
       terminal = term;
+      active = term;
+      term.options.disableStdin = locked;
 
       const fit = new FitAddon();
       term.loadAddon(fit);
@@ -85,6 +103,12 @@
         if (disposed) return;
 
         if (event.type === 'output') {
+          if (locked) {
+            // Keep the PTY flow moving, but never render or retain output while locked.
+            void invoke('terminal_ack', { id: event.id, sequence: event.sequence })
+              .catch(console.error);
+            return;
+          }
           term.write(new Uint8Array(event.data), () => {
             if (disposed) return;
             void invoke('terminal_ack', { id: event.id, sequence: event.sequence }).catch(e => {
@@ -115,14 +139,17 @@
 
       id = sessionId;
 
-      if (!ended) {
+      if (locked) {
+        status = 'Заблокировано';
+        term.options.disableStdin = true;
+      } else if (!ended) {
         status = 'SSH-сессия запущена';
         term.options.disableStdin = false;
         term.focus();
       }
 
       observer = new ResizeObserver(() => {
-        if (disposed || ended) return;
+        if (disposed || ended || locked) return;
         fit.fit();
 
         invoke('terminal_resize', {
@@ -143,6 +170,7 @@
       disposed = true;
       observer?.disconnect();
       terminal?.dispose();
+      active = undefined;
 
       if (id !== undefined) {
         void invoke('terminal_close', { id }).catch(console.error);

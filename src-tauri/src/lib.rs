@@ -1,3 +1,4 @@
+mod applock;
 mod auth;
 #[cfg(unix)]
 mod backup;
@@ -16,7 +17,16 @@ mod ssh_runner;
 mod terminal;
 
 #[tauri::command]
-async fn ssh_probe(host: String, metrics: bool) -> Result<String, host_error::HostError> {
+async fn ssh_probe(
+    host: String,
+    metrics: bool,
+    lock: tauri::State<'_, applock::AppLock>,
+) -> Result<String, host_error::HostError> {
+    lock.guard(std::time::Instant::now())?;
+    probe(host, metrics).await
+}
+
+async fn probe(host: String, metrics: bool) -> Result<String, host_error::HostError> {
     let remote = if metrics {
         "echo __BEGIN__; hostname; uptime; free -m; df -h /; echo __END__"
     } else {
@@ -51,6 +61,8 @@ pub fn run() {
             app.manage(sync::Service::at(data_dir));
             #[cfg(unix)]
             app.manage(backup::Backup::default());
+            app.manage(applock::AppLock::new());
+            applock::spawn_watcher(app.handle().clone());
             Ok(())
         })
         .manage(terminal::TerminalState::default())
@@ -81,6 +93,14 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            applock::applock_status,
+            applock::applock_touch,
+            applock::applock_setup,
+            applock::applock_unlock,
+            applock::applock_biometric_unlock,
+            applock::applock_update,
+            applock::applock_disable,
+            applock::applock_lock,
             ssh_probe,
             #[cfg(unix)]
             sftp::sftp_open,

@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.6.2-477a68)
+![Version](https://img.shields.io/badge/version-0.6.3-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **Development status:** v0.6.2 is the current development milestone. The application, bundle and user interface are now branded Fernruf. The bundle identifier and local data location remain unchanged for compatibility with existing installations. Linux release packaging and the final security audit are pending.
+> **Development status:** v0.6.3 is the current development milestone. The application, bundle and user interface are now branded Fernruf. The bundle identifier and local data location remain unchanged for compatibility with existing installations. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -24,7 +24,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.6.2
+## Available in v0.6.3
 
 | Component | Capabilities |
 | --- | --- |
@@ -36,6 +36,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with native file dialogs, remembered last directory, preview, preflight validation, staged writes, a restore journal and rollback on error |
+| App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |
 | Appearance | Light and dark themes |
 
 Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Full group management, favorites and terminal tabs are roadmap items rather than completed features.
@@ -51,6 +52,8 @@ Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Po
 Offline backup is a separate explicit operation. A `.fernbackup` archive uses Argon2id and XChaCha20-Poly1305, may contain SSH config and explicitly selected private keys, and never includes keys unless they are selected. Import shows a preview, requires a separate confirmation before overwriting existing files, rejects unsafe paths and symbolic links, and restores private keys with owner-only permissions. Import and export use native file dialogs and pass selected paths unchanged, so spaces, Unicode, long components and external-volume paths work without manual path parsing. The last used directory is remembered for later backup operations. The selected files are preflighted and staged before any destination is replaced; a restore journal tracks the operation and failures trigger rollback. Existing private keys are held only in memory for rollback, so no unencrypted backup copies of keys are written. No unencrypted temporary archive is produced.
 
 Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
+
+App Lock is optional and stored only on this Mac. The Keychain holds a random salt and an Argon2id verifier, never the PIN itself; Touch ID is evaluated through macOS LocalAuthentication. The Rust backend owns the lock state and rejects sensitive commands while locked, including terminal input, new SFTP operations, key unlocking, synchronization and backup. Locking clears cached synchronization and backup secrets but deliberately leaves active SSH sessions, port forwards and in-flight transfers running; the terminal buffer is cleared and new output is discarded until unlock. The PIN verifier is excluded from synchronization and from `.fernbackup` archives. A forgotten PIN cannot be recovered from the application; remove the `com.dimadr.sshmanager.applock` item in Keychain Access to disable the lock.
 
 Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. The application is still under development and has not completed its final independent audit.
 
@@ -128,6 +131,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | --- | --- | --- |
 | 0.6.1 | Synchronization reliability and security fixes | Completed |
 | 0.6.2 | Offline encrypted export/import; optional explicitly selected SSH keys; passphrase of at least 20 characters; Fernruf rebranding | Completed |
+| 0.6.3 | App Lock with six-digit PIN and Touch ID; automatic and manual locking; backend-enforced command guards; sensitive cache clearing | Completed |
 | 0.7 | Host groups, favorites, SSH tabs | Planned |
 | 0.8 | Workspaces and parallel terminals | Planned |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |

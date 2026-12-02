@@ -2,11 +2,13 @@
   import { onMount } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import HistoryPanel from '../lib/HistoryPanel.svelte';
   import { readView, replay, type Choice, type View } from '../lib/sync-view';
   import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
+  import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
     type HostState, type Interval, type Metrics } from '../lib/monitor';
@@ -36,6 +38,17 @@
   let importError = $state('');
   let prefs = $state(readPreferences(null));
   let storageError = $state('');
+  let lockState = $state<LockStatus | null>(null);
+  let unlockPin = $state('');
+  let unlockError = $state('');
+  let unlocking = $state(false);
+  let biometricBusy = $state(false);
+  let clock = $state(Date.now());
+  let lockSyncAt = $state(Date.now());
+  let lastTouch = 0;
+  let retry = $derived(lockState?.locked
+    ? remainingDelay(lockState.retry_after_secs, (clock - lockSyncAt) / 1000)
+    : 0);
   let enabled = $derived(new Set(prefs.enabled));
   let locked = $derived(new Set(prefs.locked));
   let monitor: DashboardMonitor | undefined;
@@ -118,11 +131,56 @@
       states.set(host, next);
       if (next.state === 'locked') setLocked(host, true);
     });
-    void importServers();
+    void refreshLock().then(() => {
+      // Sensitive commands are rejected while locked, so wait for the state first.
+      if (!lockState?.locked) void importServers();
+    });
+    let unlistenLock: (() => void) | undefined;
+    let disposed = false;
+    void listen('applock-locked', () => {
+      unlockPin = '';
+      unlockError = '';
+      void refreshLock();
+    }).then(unlisten => {
+      if (disposed) unlisten();
+      else unlistenLock = unlisten;
+    });
+    function activity() {
+      markActivity();
+    }
+    function onKeydown(event: KeyboardEvent) {
+      if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'l') {
+        event.preventDefault();
+        void lockNow();
+      }
+      markActivity();
+    }
+    function lockSettingsChanged() {
+      void refreshLock();
+    }
+    const clockTimer = setInterval(() => { clock = Date.now(); }, 1000);
+    const lockTimer = setInterval(() => {
+      if (lockState?.locked) void refreshLock();
+    }, 5000);
+    window.addEventListener('keydown', onKeydown);
+    window.addEventListener('pointerdown', activity);
+    window.addEventListener('wheel', activity, { passive: true });
+    window.addEventListener('fernruf-applock-changed', lockSettingsChanged);
     function stop() { monitor?.stop(); monitor = undefined; }
     function pageHide(event: PageTransitionEvent) { if (!event.persisted) stop(); }
     window.addEventListener('pagehide', pageHide);
-    return () => { window.removeEventListener('pagehide', pageHide); stop(); };
+    return () => {
+      disposed = true;
+      unlistenLock?.();
+      window.removeEventListener('pagehide', pageHide);
+      window.removeEventListener('keydown', onKeydown);
+      window.removeEventListener('pointerdown', activity);
+      window.removeEventListener('wheel', activity);
+      window.removeEventListener('fernruf-applock-changed', lockSettingsChanged);
+      clearInterval(clockTimer);
+      clearInterval(lockTimer);
+      stop();
+    };
   });
 
   function configureMonitor() {
@@ -238,6 +296,72 @@
     sftpHost = '';
   }
 
+  function applyLock(next: LockStatus) {
+    lockState = next;
+    lockSyncAt = Date.now();
+  }
+
+  async function refreshLock() {
+    try {
+      applyLock(await invoke<LockStatus>('applock_status'));
+    } catch (e) {
+      storageError = String(e);
+    }
+  }
+
+  async function unlockWithPin() {
+    unlockError = '';
+    if (!validPin(unlockPin)) {
+      unlockError = 'PIN должен состоять из 6 цифр';
+      return;
+    }
+    unlocking = true;
+    try {
+      applyLock(await invoke<LockStatus>('applock_unlock', { pin: unlockPin }));
+      unlockPin = '';
+      if (!discovered) void importServers();
+    } catch (e) {
+      unlockError = String(e);
+      await refreshLock();
+    } finally {
+      unlocking = false;
+    }
+  }
+
+  async function unlockWithBiometric() {
+    unlockError = '';
+    biometricBusy = true;
+    try {
+      applyLock(await invoke<LockStatus>('applock_biometric_unlock'));
+      unlockPin = '';
+      if (!discovered) void importServers();
+    } catch (e) {
+      unlockError = String(e);
+      await refreshLock();
+    } finally {
+      biometricBusy = false;
+    }
+  }
+
+  async function lockNow() {
+    if (!lockState?.configured) return;
+    try {
+      applyLock(await invoke<LockStatus>('applock_lock'));
+      unlockPin = '';
+      unlockError = '';
+    } catch (e) {
+      storageError = String(e);
+    }
+  }
+
+  function markActivity() {
+    if (lockState?.locked) return;
+    const now = Date.now();
+    if (now - lastTouch < 5000) return;
+    lastTouch = now;
+    void invoke('applock_touch').catch(() => {});
+  }
+
   function addServer() {
     const name = alias.trim();
     if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
@@ -332,7 +456,7 @@
   }
 </script>
 
-<div class="app" class:light class:collapsed>
+<div class="app" class:light class:collapsed inert={!!lockState?.locked}>
   <aside inert={settingsBusy}>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
@@ -378,6 +502,11 @@
 
     {#if storageError}<small role="alert">{storageError}</small>{/if}
     <div class="bottom">
+      {#if lockState?.configured}
+        <button disabled={!!lockState?.locked} onclick={lockNow}>
+          {collapsed ? '🔒' : '🔒 Заблокировать'}
+        </button>
+      {/if}
       <button class:active={settingsVisible} onclick={openSettings}>
         {collapsed ? '⚙' : '⚙ Настройки'}
       </button>
@@ -437,7 +566,7 @@
         {/if}
 
         {#key selected}
-          <TerminalPane host={selected} />
+          <TerminalPane host={selected} locked={!!lockState?.locked} />
         {/key}
       </div>
     {:else if historyVisible && selected}
@@ -520,6 +649,32 @@
     </footer>
   </main>
 </div>
+
+{#if lockState?.locked}
+  <div class="lock-screen" class:light role="dialog" aria-modal="true" aria-label="Fernruf заблокирован">
+    <div class="lock-card">
+      <div class="lock-mark" aria-hidden="true">🔒</div>
+      <h2>Fernruf заблокирован</h2>
+      <p>Введите PIN{lockState.biometric && lockState.biometric_available ? ' или используйте Touch ID' : ''}.</p>
+      {#if lockState.error}<p class="lock-error" role="alert">{lockState.error}</p>{/if}
+      <form onsubmit={(event) => { event.preventDefault(); void unlockWithPin(); }}>
+        <input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
+          aria-label="PIN" placeholder="6-значный PIN" bind:value={unlockPin}
+          disabled={unlocking || retry > 0} />
+        <button type="submit" disabled={unlocking || retry > 0 || !validPin(unlockPin)}>
+          {unlocking ? 'Проверка…' : 'Разблокировать'}
+        </button>
+      </form>
+      {#if retry > 0}<small role="status">Повторите через {retry} с</small>{/if}
+      {#if lockState.biometric && lockState.biometric_available}
+        <button class="biometric" disabled={biometricBusy || retry > 0} onclick={unlockWithBiometric}>
+          {biometricBusy ? 'Ожидание Touch ID…' : 'Разблокировать через Touch ID'}
+        </button>
+      {/if}
+      {#if unlockError}<p class="lock-error" role="alert">{unlockError}</p>{/if}
+    </div>
+  </div>
+{/if}
 
 <style>
   :global(body) {
@@ -762,4 +917,63 @@
   }
   .auto input:checked { background: var(--accent); }
   .auto input:checked::before { transform: translateX(10px); background: var(--panel); }
+
+  .lock-screen {
+    --bg: #191919;
+    --panel: #232323;
+    --surface: #2b2b2b;
+    --line: #414141;
+    --text: #e6e6e6;
+    --muted: #9c9c9c;
+    --accent: #85b99a;
+    --error: #d78c8c;
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    box-sizing: border-box;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .lock-screen.light {
+    --bg: #f4f4f4;
+    --panel: #fff;
+    --surface: #ececec;
+    --line: #d8d8d8;
+    --text: #242424;
+    --muted: #686868;
+    --accent: #43835c;
+    --error: #a63e3e;
+  }
+  .lock-card {
+    width: min(380px, 100%);
+    padding: 32px;
+    box-sizing: border-box;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    text-align: center;
+  }
+  .lock-mark { font-size: 34px; margin-bottom: 10px; }
+  .lock-card h2 { margin: 0 0 8px; font-size: 20px; }
+  .lock-card p { color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .lock-card form { display: flex; gap: 8px; margin: 18px 0 10px; }
+  .lock-card input, .lock-card button {
+    font: inherit;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 11px;
+    padding: 9px 12px;
+    min-width: 0;
+  }
+  .lock-card input { flex: 1; letter-spacing: 4px; text-align: center; }
+  .lock-card button { cursor: pointer; }
+  .lock-card button:hover { filter: brightness(1.13); }
+  .lock-card button:disabled { opacity: .5; cursor: default; }
+  .lock-card .biometric { width: 100%; margin-top: 6px; }
+  .lock-card small { color: var(--muted); }
+  .lock-error { color: var(--error) !important; margin: 10px 0 0; }
 </style>

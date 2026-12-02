@@ -132,12 +132,21 @@ async fn plan(host: &str) -> Result<Unlock, String> {
 }
 
 #[tauri::command]
-pub async fn ssh_unlock_keys(host: String) -> Result<Vec<String>, String> {
+pub async fn ssh_unlock_keys(
+    host: String,
+    lock: tauri::State<'_, crate::applock::AppLock>,
+) -> Result<Vec<String>, String> {
+    lock.guard(std::time::Instant::now())?;
     Ok(plan(&host).await?.keys)
 }
 
 #[tauri::command]
-pub async fn ssh_unlock(host: String, key: String) -> Result<(), crate::host_error::HostError> {
+pub async fn ssh_unlock(
+    host: String,
+    key: String,
+    lock: tauri::State<'_, crate::applock::AppLock>,
+) -> Result<(), crate::host_error::HostError> {
+    lock.guard(std::time::Instant::now())?;
     let plan = plan(&host).await?;
     if !plan.keys.contains(&key) {
         return Err("IdentityFile изменился".into());
@@ -173,7 +182,7 @@ pub async fn ssh_unlock(host: String, key: String) -> Result<(), crate::host_err
     if !result.status.success() {
         return Err("Локальная разблокировка отменена или не удалась".into());
     }
-    crate::ssh_probe(host, false).await?;
+    crate::probe(host, false).await?;
     Ok(())
 }
 

@@ -1265,14 +1265,21 @@ impl Backup {
 }
 
 #[tauri::command]
-pub async fn backup_key_candidates() -> Result<Vec<KeyCandidate>, String> {
+pub async fn backup_key_candidates(
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<Vec<KeyCandidate>, String> {
+    lock.guard(Instant::now())?;
     tokio::task::spawn_blocking(|| candidates(&home()?))
         .await
         .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub async fn backup_export(request: ExportRequest) -> Result<ExportResult, String> {
+pub async fn backup_export(
+    request: ExportRequest,
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<ExportResult, String> {
+    lock.guard(Instant::now())?;
     let home = home()?;
     tokio::task::spawn_blocking(move || export(&home, request))
         .await
@@ -1284,7 +1291,9 @@ pub async fn backup_preview(
     state: State<'_, Backup>,
     path: String,
     passphrase: String,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<Preview, String> {
+    lock.guard(Instant::now())?;
     valid_passphrase(&passphrase)?;
     let bytes = {
         let raw = path.trim();
@@ -1338,7 +1347,9 @@ pub async fn backup_import(
     selection: ImportSelection,
     overwrite_config: bool,
     overwrite_keys: bool,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<ImportResult, String> {
+    lock.guard(Instant::now())?;
     let home = home()?;
     let mut pending = state
         .pending

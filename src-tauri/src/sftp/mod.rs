@@ -298,7 +298,12 @@ impl Manager {
     }
 }
 #[tauri::command]
-pub fn sftp_open(host: String, state: State<'_, Manager>) -> std::result::Result<u32, String> {
+pub fn sftp_open(
+    host: String,
+    state: State<'_, Manager>,
+    lock: State<'_, crate::applock::AppLock>,
+) -> std::result::Result<u32, String> {
+    lock.guard(std::time::Instant::now())?;
     if !crate::ssh_runner::valid_alias(&host) {
         return Err("Некорректный SSH-алиас".into());
     }
@@ -349,7 +354,9 @@ pub async fn sftp_run(
     request: Request,
     updates: Channel<Update>,
     state: State<'_, Manager>,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> std::result::Result<Option<Listing>, String> {
+    lock.guard(std::time::Instant::now())?;
     let (permit, host, stop, answers) = {
         let mut p = state.0.lock().unwrap();
         let host = p

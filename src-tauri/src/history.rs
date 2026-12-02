@@ -196,7 +196,9 @@ pub async fn history_series(
     state: State<'_, History>,
     host: String,
     hours: i64,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<Series, String> {
+    lock.guard(std::time::Instant::now())?;
     if !crate::ssh_runner::valid_alias(&host) || !matches!(hours, 1 | 24 | 168 | 720) {
         return Err("Некорректный запрос истории".into());
     }
@@ -213,7 +215,12 @@ fn change_retention(conn: &mut Connection, days: i64, end: i64) -> rusqlite::Res
 }
 
 #[tauri::command]
-pub async fn history_set_retention(state: State<'_, History>, days: i64) -> Result<(), String> {
+pub async fn history_set_retention(
+    state: State<'_, History>,
+    days: i64,
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<(), String> {
+    lock.guard(std::time::Instant::now())?;
     if !matches!(days, 7 | 30 | 90) {
         return Err("Допустимые сроки хранения: 7, 30, 90 дней".into());
     }

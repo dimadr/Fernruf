@@ -166,12 +166,14 @@ fn size(cols: u16, rows: u16) -> PtySize {
 #[tauri::command]
 pub fn terminal_open(
     state: State<'_, TerminalState>,
+    lock: State<'_, crate::applock::AppLock>,
     host: String,
     generation: u32,
     cols: u16,
     rows: u16,
     channel: Channel<TerminalEvent>,
 ) -> Result<u32, String> {
+    lock.guard(std::time::Instant::now())?;
     if !crate::ssh_runner::valid_alias(&host) {
         return Err("Invalid SSH alias".into());
     }
@@ -310,9 +312,11 @@ pub fn terminal_open(
 #[tauri::command]
 pub async fn terminal_write(
     state: State<'_, TerminalState>,
+    lock: State<'_, crate::applock::AppLock>,
     id: u32,
     data: Vec<u8>,
 ) -> Result<(), String> {
+    lock.guard(std::time::Instant::now())?;
     if data.len() > 65536 {
         return Err("Input too large".into());
     }
@@ -341,10 +345,12 @@ pub async fn terminal_write(
 #[tauri::command]
 pub fn terminal_resize(
     state: State<'_, TerminalState>,
+    lock: State<'_, crate::applock::AppLock>,
     id: u32,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    lock.guard(std::time::Instant::now())?;
     let current = state.current.lock().map_err(|e| e.to_string())?;
 
     current

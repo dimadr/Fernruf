@@ -6,6 +6,7 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
+use tauri::State;
 
 const MAX_FILES: usize = 256;
 const FILE_BYTES: usize = 1024 * 1024;
@@ -365,7 +366,8 @@ fn aliases(home: &Path) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub async fn ssh_aliases() -> Result<Vec<String>, String> {
+pub async fn ssh_aliases(lock: State<'_, crate::applock::AppLock>) -> Result<Vec<String>, String> {
+    lock.guard(std::time::Instant::now())?;
     tauri::async_runtime::spawn_blocking(|| {
         aliases(&PathBuf::from(
             std::env::var_os("HOME").ok_or("HOME not set")?,

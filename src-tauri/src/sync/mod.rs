@@ -123,6 +123,10 @@ impl Service {
     fn clear_passphrase(&self) {
         self.secrets.lock().unwrap().clear();
     }
+    /// Drops cached credentials without cancelling a sync already in flight.
+    pub fn clear_cached_secret(&self) {
+        self.clear_passphrase();
+    }
     pub fn invalidate(&self, close: bool) {
         if close {
             self.closing.store(true, Ordering::Release);
@@ -341,7 +345,11 @@ async fn connect(config: &SyncConfig) -> Result<SftpRemote, String> {
 }
 
 #[tauri::command]
-pub async fn sync_status(service: State<'_, Service>) -> Result<SyncStatus, String> {
+pub async fn sync_status(
+    service: State<'_, Service>,
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<SyncStatus, String> {
+    lock.guard(std::time::Instant::now())?;
     let data = service.store()?.load().await?;
     Ok(service.status(&data))
 }
@@ -351,7 +359,9 @@ pub async fn sync_save_config(
     service: State<'_, Service>,
     config: SyncConfig,
     expected: SyncConfig,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncStatus, String> {
+    lock.guard(std::time::Instant::now())?;
     let mut config = config;
     config.host = config.host.trim().to_owned();
     config.username = config.username.trim().to_owned();
@@ -374,7 +384,11 @@ pub async fn sync_save_config(
 }
 
 #[tauri::command]
-pub async fn sync_forget_passphrase(service: State<'_, Service>) -> Result<(), String> {
+pub async fn sync_forget_passphrase(
+    service: State<'_, Service>,
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<(), String> {
+    lock.guard(std::time::Instant::now())?;
     service.clear_passphrase();
     Ok(())
 }
@@ -383,7 +397,9 @@ pub async fn sync_forget_passphrase(service: State<'_, Service>) -> Result<(), S
 pub async fn sync_test_connection(
     service: State<'_, Service>,
     config: SyncConfig,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<TestResult, String> {
+    lock.guard(std::time::Instant::now())?;
     let mut config = config;
     config.host = config.host.trim().to_owned();
     config.username = config.username.trim().to_owned();
@@ -408,7 +424,9 @@ pub async fn sync_now(
     passphrase: Option<String>,
     config: SyncConfig,
     state_token: Option<String>,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncOutcome, String> {
+    lock.guard(std::time::Instant::now())?;
     let supplied = passphrase.map(Zeroizing::new);
     let mut stop = service.lifecycle.subscribe();
     let _operation = service.operation()?;
@@ -477,7 +495,9 @@ pub async fn sync_resolve_conflict(
     use_remote: bool,
     config: SyncConfig,
     state_token: Option<String>,
+    lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncStatus, String> {
+    lock.guard(std::time::Instant::now())?;
     let store = service.store()?;
     let _operation = service.operation()?;
     let before = store.load().await?;

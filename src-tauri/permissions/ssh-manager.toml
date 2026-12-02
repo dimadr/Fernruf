@@ -2,6 +2,8 @@
 identifier = "ssh-manager-commands"
 description = "Fernruf commands used by the local main WebView."
 commands.allow = [
+  "applock_status", "applock_touch", "applock_setup", "applock_unlock", "applock_biometric_unlock",
+  "applock_update", "applock_disable", "applock_lock",
   "ssh_aliases", "ssh_probe", "ssh_metrics", "history_series", "history_set_retention", "ssh_unlock_keys", "ssh_unlock",
   "sftp_open", "sftp_run", "sftp_control",
   "sync_status", "sync_save_config", "sync_forget_passphrase", "sync_test_connection", "sync_now", "sync_resolve_conflict",

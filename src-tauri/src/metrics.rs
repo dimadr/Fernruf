@@ -129,7 +129,9 @@ pub async fn ssh_metrics(
     host: String,
     interval: Option<u32>,
     state: tauri::State<'_, History>,
+    lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<Metrics, HostError> {
+    lock.guard(std::time::Instant::now())?;
     let cadence = interval.unwrap_or(30);
     if !ssh_runner::valid_alias(&host) || !matches!(cadence, 15 | 30 | 60 | 120) {
         return Err("Invalid metrics request".into());
