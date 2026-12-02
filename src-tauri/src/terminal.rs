@@ -124,6 +124,36 @@ pub fn terminal_ack(state: State<'_, TerminalState>, id: u32, sequence: u64) -> 
     Ok(())
 }
 
+// Interactive sessions intentionally leave forwarding options from the user's SSH
+// configuration active. Background probes, metrics and SFTP explicitly disable them.
+fn interactive_args() -> &'static [&'static str] {
+    &[
+        "-tt",
+        "-o",
+        "BatchMode=no",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "EscapeChar=none",
+    ]
+}
+
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         rows: rows.clamp(1, 300),
@@ -167,33 +197,7 @@ pub fn terminal_open(
 
     let mut cmd = CommandBuilder::new("/usr/bin/ssh");
 
-    for arg in [
-        "-tt",
-        "-o",
-        "BatchMode=no",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=2",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ForwardX11=no",
-        "-o",
-        "PermitLocalCommand=no",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "EscapeChar=none",
-    ] {
+    for arg in interactive_args() {
         cmd.arg(arg);
     }
 
@@ -381,6 +385,15 @@ mod tests {
         let worker = std::thread::spawn(move || reader.next());
         flow.close();
         assert_eq!(worker.join().unwrap(), None);
+    }
+    #[test]
+    fn interactive_session_keeps_forwardings_from_ssh_config() {
+        let args = interactive_args();
+        assert!(!args.contains(&"ClearAllForwardings=yes"));
+        assert!(!args.iter().any(|arg| arg.starts_with("LocalForward=")));
+        assert!(!args.iter().any(|arg| arg.starts_with("RemoteForward=")));
+        assert!(args.contains(&"-tt"));
+        assert!(args.contains(&"BatchMode=no"));
     }
     #[test]
     fn document_reload_invalidates_generation() {

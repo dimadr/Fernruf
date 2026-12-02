@@ -799,15 +799,50 @@ pub struct ImportSelection {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ImportJournalEntry {
+    pub path: String,
+    pub action: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ImportResult {
     pub profiles: Vec<ProfileInput>,
     pub groups: Vec<GroupInput>,
     pub settings: BTreeMap<String, Value>,
     pub written: Vec<String>,
     pub keys_written: Vec<String>,
+    pub journal: Vec<ImportJournalEntry>,
 }
 
-fn ensure_parent(home: &Path, relative: &Path) -> Result<(), String> {
+struct StagedFile {
+    path: String,
+    target: PathBuf,
+    temp: PathBuf,
+    original: Option<Zeroizing<Vec<u8>>>,
+    original_mode: u32,
+    committed: bool,
+}
+
+fn read_bytes(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Целевой путь не является обычным файлом".into());
+    }
+    if metadata.len() > limit as u64 {
+        return Err("Целевой файл слишком велик".into());
+    }
+    let file = open_nofollow(path).map_err(|error| error.to_string())?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err("Целевой файл слишком велик".into());
+    }
+    Ok(bytes)
+}
+
+fn ensure_parent(home: &Path, relative: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
     let parent = relative.parent().ok_or("Некорректный путь в архиве")?;
     let mut current = home.to_path_buf();
     for part in parent.components() {
@@ -833,6 +868,7 @@ fn ensure_parent(home: &Path, relative: &Path) -> Result<(), String> {
                 builder
                     .create(&current)
                     .map_err(|error| error.to_string())?;
+                created.push(current.clone());
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -840,35 +876,160 @@ fn ensure_parent(home: &Path, relative: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err("Целевой путь не является обычным файлом".into());
-        }
-    }
+fn temp_path(target: &Path) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or("Некорректный путь в архиве")?;
+    let name = target.file_name().ok_or("Некорректный путь в архиве")?;
+    Ok(parent.join(format!(
+        ".{}.fernruf-import-{}",
+        name.to_string_lossy(),
+        Uuid::new_v4()
+    )))
+}
+
+fn create_temp(path: &Path, mode: u32) -> Result<File, String> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode).custom_flags(nix::libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).map_err(|error| error.to_string())?;
-    file.write_all(data).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
+    let file = options.open(path).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .map_err(|error| error.to_string())?;
     }
+    Ok(file)
+}
+
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = File::open(parent).and_then(|file| file.sync_all());
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    let temp = temp_path(path)?;
+    let result = (|| {
+        let mut file = create_temp(&temp, mode)?;
+        file.write_all(data).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|error| error.to_string())?;
+        sync_parent(path);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn stage_relative(
+    home: &Path,
+    relative: &str,
+    data: &[u8],
+    mode: u32,
+    staged: &mut Vec<StagedFile>,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let relative = safe_relative(relative)?;
+    ensure_parent(home, &relative, created)?;
+    let target = home.join(&relative);
+    let (original, original_mode) = match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("Целевой файл — символическая ссылка".into());
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err("Целевой путь не является обычным файлом".into());
+        }
+        Ok(metadata) => {
+            #[cfg(unix)]
+            let original_mode = {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let original_mode = 0o600;
+            (Some(read_bytes(&target, MAX_PLAIN)?), original_mode)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
+        Err(error) => return Err(error.to_string()),
+    };
+    let temp = temp_path(&target)?;
+    let stage_result = (|| {
+        let mut file = create_temp(&temp, mode)?;
+        file.write_all(data).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = stage_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    staged.push(StagedFile {
+        path: relative.to_string_lossy().replace('\\', "/"),
+        target,
+        temp,
+        original,
+        original_mode,
+        committed: false,
+    });
     Ok(())
 }
 
-fn write_relative(home: &Path, relative: &str, data: &[u8], mode: u32) -> Result<(), String> {
-    let relative = safe_relative(relative)?;
-    ensure_parent(home, &relative)?;
-    write_file(&home.join(relative), data, mode)
+fn commit_staged(staged: &mut [StagedFile], fail_after: Option<usize>) -> Result<(), String> {
+    for (index, entry) in staged.iter_mut().enumerate() {
+        if fail_after == Some(index) {
+            return Err(format!("Не удалось записать {}", entry.path));
+        }
+        if fs::symlink_metadata(&entry.target)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(format!("{}: символическая ссылка", entry.path));
+        }
+        fs::rename(&entry.temp, &entry.target)
+            .map_err(|error| format!("{}: {error}", entry.path))?;
+        entry.committed = true;
+        sync_parent(&entry.target);
+    }
+    Ok(())
+}
+
+fn rollback(staged: &mut [StagedFile], created: &[PathBuf]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for entry in staged.iter_mut().rev() {
+        if entry.committed {
+            let restored = match &entry.original {
+                Some(original) => write_atomic(&entry.target, original, entry.original_mode),
+                None => match fs::remove_file(&entry.target) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                },
+            };
+            match restored {
+                Ok(()) => entry.committed = false,
+                Err(error) => failures.push(format!("{}: {error}", entry.path)),
+            }
+        }
+        let _ = fs::remove_file(&entry.temp);
+    }
+    for directory in created.iter().rev() {
+        let _ = fs::remove_dir(directory);
+    }
+    failures
+}
+
+fn rollback_error(error: String, failures: &[String]) -> String {
+    if failures.is_empty() {
+        format!("{error}. Изменения откатаны")
+    } else {
+        format!("{error}. Откат неполный: {}", failures.join("; "))
+    }
 }
 
 fn import(
@@ -877,6 +1038,24 @@ fn import(
     selection: &ImportSelection,
     overwrite_config: bool,
     overwrite_keys: bool,
+) -> Result<ImportResult, String> {
+    import_inner(
+        home,
+        archive,
+        selection,
+        overwrite_config,
+        overwrite_keys,
+        None,
+    )
+}
+
+fn import_inner(
+    home: &Path,
+    archive: &Archive,
+    selection: &ImportSelection,
+    overwrite_config: bool,
+    overwrite_keys: bool,
+    fail_after: Option<usize>,
 ) -> Result<ImportResult, String> {
     archive.validate()?;
     let home = home.canonicalize().map_err(|error| error.to_string())?;
@@ -955,34 +1134,88 @@ fn import(
         ));
     }
 
-    let mut written = Vec::new();
-    for file in archive
+    let mut staged = Vec::new();
+    let mut created = Vec::new();
+    let stage_result = (|| {
+        for file in archive
+            .config
+            .iter()
+            .filter(|file| selection.config.contains(&file.path))
+        {
+            let mode = if file.mode == 0 || file.mode & 0o022 != 0 {
+                0o600
+            } else {
+                file.mode & 0o777
+            };
+            stage_relative(
+                &home,
+                &file.path,
+                file.data.as_bytes(),
+                mode,
+                &mut staged,
+                &mut created,
+            )?;
+        }
+        for key in archive
+            .keys
+            .iter()
+            .filter(|key| selection.keys.contains(&key.path))
+        {
+            stage_relative(
+                &home,
+                &key.path,
+                key.private.as_bytes(),
+                0o600,
+                &mut staged,
+                &mut created,
+            )?;
+            if let Some(public) = &key.public {
+                let public_path = format!("{}.pub", key.path);
+                stage_relative(
+                    &home,
+                    &public_path,
+                    public.as_bytes(),
+                    0o644,
+                    &mut staged,
+                    &mut created,
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = stage_result {
+        let failures = rollback(&mut staged, &created);
+        return Err(rollback_error(error, &failures));
+    }
+    if let Err(error) = commit_staged(&mut staged, fail_after) {
+        let failures = rollback(&mut staged, &created);
+        return Err(rollback_error(error, &failures));
+    }
+
+    let written = archive
         .config
         .iter()
         .filter(|file| selection.config.contains(&file.path))
-    {
-        let mode = if file.mode == 0 || file.mode & 0o022 != 0 {
-            0o600
-        } else {
-            file.mode & 0o777
-        };
-        write_relative(&home, &file.path, file.data.as_bytes(), mode)?;
-        written.push(file.path.clone());
-    }
+        .map(|file| file.path.clone())
+        .collect();
     let mut keys_written = Vec::new();
     for key in archive
         .keys
         .iter()
         .filter(|key| selection.keys.contains(&key.path))
     {
-        write_relative(&home, &key.path, key.private.as_bytes(), 0o600)?;
         keys_written.push(key.path.clone());
-        if let Some(public) = &key.public {
-            let public_path = format!("{}.pub", key.path);
-            write_relative(&home, &public_path, public.as_bytes(), 0o644)?;
-            keys_written.push(public_path);
+        if key.public.is_some() {
+            keys_written.push(format!("{}.pub", key.path));
         }
     }
+    let journal = staged
+        .iter()
+        .map(|entry| ImportJournalEntry {
+            path: entry.path.clone(),
+            action: "restored",
+        })
+        .collect();
 
     let selected_profiles = archive
         .profiles
@@ -1008,6 +1241,7 @@ fn import(
         settings: selected_settings,
         written,
         keys_written,
+        journal,
     })
 }
 
@@ -1246,6 +1480,14 @@ mod tests {
             imported.keys_written,
             vec![".ssh/id_test", ".ssh/id_test.pub"]
         );
+        assert_eq!(
+            imported
+                .journal
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![".ssh/config", ".ssh/id_test", ".ssh/id_test.pub"]
+        );
         assert_eq!(target.read(".ssh/id_test"), KEY);
         assert_eq!(target.read(".ssh/id_test.pub"), "ssh-ed25519 SYNTHETIC\n");
         assert_eq!(
@@ -1399,6 +1641,45 @@ mod tests {
         let error = import(&home, &archive, &selection, false, true).unwrap_err();
         assert!(error.contains("Символическая ссылка"));
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_all_files_without_plaintext_backups() {
+        let source = Temp::new();
+        sample(&source);
+        let archive = open(
+            PASS,
+            &fs::read(source.path().join("backup.fernbackup")).unwrap(),
+        )
+        .unwrap();
+        let target = Temp::new();
+        let old_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-old\n-----END OPENSSH PRIVATE KEY-----\n";
+        target.write(".ssh/config", "Host existing\n");
+        target.write(".ssh/id_test", old_key);
+        let selection = ImportSelection {
+            profiles: Vec::new(),
+            groups: Vec::new(),
+            settings: Vec::new(),
+            config: vec![".ssh/config".into()],
+            keys: vec![".ssh/id_test".into()],
+        };
+        // Config and the private key commit, then the public key fails.
+        let error =
+            import_inner(target.path(), &archive, &selection, true, true, Some(2)).unwrap_err();
+        assert!(error.contains("Изменения откатаны"));
+        assert_eq!(target.read(".ssh/config"), "Host existing\n");
+        assert_eq!(target.read(".ssh/id_test"), old_key);
+        assert!(!target.path().join(".ssh/id_test.pub").exists());
+        let names: Vec<_> = fs::read_dir(target.path().join(".ssh"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains("fernruf-import") && !name.ends_with(".bak")),
+            "{names:?}"
+        );
     }
 
     #[test]

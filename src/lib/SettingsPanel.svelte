@@ -52,6 +52,7 @@
     groups: { name: string }[];
     settings: Record<string, unknown>;
     written: string[]; keys_written: string[];
+    journal: { path: string; action: string }[];
   };
   type ImportSelection = {
     profiles: string[]; groups: string[]; settings: string[];
@@ -340,7 +341,7 @@
         overwriteKeys
       });
       applyImport({ profiles: result.profiles, settings: result.settings });
-      importMessage = `Импортировано: профилей ${result.profiles.length}, файлов SSH ${result.written.length}, ключей ${result.keys_written.length}.`;
+      importMessage = `Импортировано: профилей ${result.profiles.length}, файлов SSH ${result.written.length}, ключей ${result.keys_written.length}. Журнал: ${result.journal.length} записей.`;
       preview = undefined;
       importPassphrase = '';
     } catch (e) {

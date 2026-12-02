@@ -39,11 +39,7 @@ pub fn valid_alias(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-pub async fn run(host: &str, remote: &str) -> Result<Output, String> {
-    if !valid_alias(host) {
-        return Err("Invalid SSH alias".into());
-    }
-
+fn command(host: &str, remote: &str) -> Command {
     let mut command = Command::new("/usr/bin/ssh");
     command.args([
         "-n",
@@ -77,8 +73,14 @@ pub async fn run(host: &str, remote: &str) -> Result<Output, String> {
         host,
         remote,
     ]);
+    command
+}
 
-    bounded(command, TIME_LIMIT).await
+pub async fn run(host: &str, remote: &str) -> Result<Output, String> {
+    if !valid_alias(host) {
+        return Err("Invalid SSH alias".into());
+    }
+    bounded(command(host, remote), TIME_LIMIT).await
 }
 
 pub async fn bounded(command: Command, timeout: Duration) -> Result<Output, String> {
@@ -220,6 +222,21 @@ mod tests {
         let result = supervise(&mut child, Instant::now() + timeout, CLOSING.subscribe()).await;
         assert!(child.id().is_none(), "supervisor returned before reap");
         result
+    }
+
+    #[test]
+    fn background_commands_never_apply_port_forwardings() {
+        let command = command("sample-host", "true");
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-o", "ClearAllForwardings=yes"])
+        );
+        assert!(args.ends_with(&["sample-host", "true"]));
     }
 
     #[test]

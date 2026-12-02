@@ -29,13 +29,13 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Component | Capabilities |
 | --- | --- |
 | Hosts | Discover aliases from OpenSSH configuration; connection status; encrypted key unlocking through the local SSH agent |
-| Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js |
+| Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js; port forwardings from the user's SSH config are honored, while background probes and SFTP disable them |
 | Dashboard | Automatic monitoring of supported remote systems, including CPU, memory and disk usage |
 | History | Local SQLite storage and historical metrics charts |
 | SFTP | Dual-pane local/remote browser; sorting, hidden files, multi-selection, drag and drop, file and directory transfers, progress, speed, cancellation, rename, creation and deletion |
 | Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
-| Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with preview and selective restore |
+| Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with preview, preflight validation, staged writes, a restore journal and rollback on error |
 | Appearance | Light and dark themes |
 
 Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Full group management, favorites and terminal tabs are roadmap items rather than completed features.
@@ -48,7 +48,7 @@ Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Po
 
 **SSH private keys, public keys, passwords, key passphrases, SSH configuration, known_hosts, terminal contents and monitoring history are excluded from automatic synchronization.**
 
-Offline backup is a separate explicit operation. A `.fernbackup` archive uses Argon2id and XChaCha20-Poly1305, may contain SSH config and explicitly selected private keys, and never includes keys unless they are selected. Import shows a preview, requires a separate confirmation before overwriting existing files, rejects unsafe paths and symbolic links, and restores private keys with owner-only permissions. No unencrypted temporary archive is written.
+Offline backup is a separate explicit operation. A `.fernbackup` archive uses Argon2id and XChaCha20-Poly1305, may contain SSH config and explicitly selected private keys, and never includes keys unless they are selected. Import shows a preview, requires a separate confirmation before overwriting existing files, rejects unsafe paths and symbolic links, and restores private keys with owner-only permissions. The selected files are preflighted and staged before any destination is replaced; a restore journal tracks the operation and failures trigger rollback. Existing private keys are held only in memory for rollback, so no unencrypted backup copies of keys are written. No unencrypted temporary archive is produced.
 
 Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
 
@@ -91,7 +91,7 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The current tested development target is macOS on Apple Silicon. A local DMG has been produced; public binary distribution, signing/notarization and installation validation are not yet established. Linux packaging is planned for 0.9.
+The current tested development target is macOS on Apple Silicon. A local DMG is produced with an ad-hoc signature whose integrity is verified before packaging and after extraction; public Developer ID signing, notarization and installation validation are not yet established. Linux packaging is planned for 0.9.
 
 To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
 
@@ -102,11 +102,14 @@ npm ci
 npm run tauri dev
 ~~~
 
-Build a macOS disk image:
+Build and verify a macOS disk image:
 
 ~~~sh
-npm run tauri build -- --bundles dmg
+npm run tauri build -- --bundles app
+npm run package:macos
 ~~~
+
+The packaging script ad-hoc signs the APP when no Developer ID identity is configured, verifies the code signature with `codesign --verify --deep --strict`, creates the DMG with `hdiutil`, then mounts it and verifies the extracted APP signature again. It does not disable Gatekeeper or require Finder automation.
 
 Check the frontend and backend:
 

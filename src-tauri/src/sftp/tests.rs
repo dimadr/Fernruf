@@ -352,6 +352,7 @@ fn transport_requests_only_the_subsystem_with_agent_and_host_key_checks() {
         "StrictHostKeyChecking=yes",
         "ForwardAgent=no",
         "PermitLocalCommand=no",
+        "ClearAllForwardings=yes",
     ] {
         assert!(args.windows(2).any(|pair| pair == ["-o", option]));
     }
