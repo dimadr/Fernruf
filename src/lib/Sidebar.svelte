@@ -4,6 +4,7 @@
   // in organisation.ts and is covered by tests.
   import { createGroup, deleteGroup, groupPath, isFavourite, moveGroup, moveServer,
     renameGroup, tree, type Group, type Organisation, type TreeNode } from './organisation';
+  import { backend, t } from './i18n/index.svelte';
   import type { HostState } from './monitor';
 
   let { servers, org, filtered, selected, collapsed, info, query, onOrganisation, onSelect,
@@ -44,13 +45,13 @@
   function submitCreate() {
     if (creating === undefined) return;
     const next = createGroup(org, createName, creating);
-    commit(next, 'Не удалось создать группу: имя пустое или длиннее 128 символов');
+    commit(next, t('sidebar.error.create'));
     if (next) creating = undefined;
   }
 
   function submitRename() {
     if (!renaming) return;
-    commit(renameGroup(org, renaming, renameDraft), 'Имя группы не может быть пустым');
+    commit(renameGroup(org, renaming, renameDraft), t('sidebar.error.name'));
     renaming = null;
   }
 
@@ -58,7 +59,7 @@
   // becomes the target's child. Dropping a group on itself or a descendant is refused.
   function dropOn(targetId: string | null) {
     if (dragAlias) onOrganisation(moveServer(org, dragAlias, targetId));
-    else if (dragGroup) commit(moveGroup(org, dragGroup, targetId), 'Нельзя поместить группу в саму себя или её потомка');
+    else if (dragGroup) commit(moveGroup(org, dragGroup, targetId), t('sidebar.error.nest'));
     endDrag();
   }
 
@@ -90,18 +91,18 @@
     ondragover={e => { if (dragAlias) { e.preventDefault(); dropOver = '__fav__'; } }}
     ondragleave={() => { if (dropOver === '__fav__') dropOver = ''; }}
     ondrop={e => { e.preventDefault(); if (dragAlias) onToggleFavourite(dragAlias); endDrag(); }}>
-    ИЗБРАННОЕ · {favourites.length}
+    {t('sidebar.favourites')} · {favourites.length}
   </p>
   <div class="hosts favourites">
     {#each favourites as host (host)}
       {@render server(host, false)}
     {:else}
-      {#if !searching}<small class="hint">Нажмите ☆ у сервера или перетащите его сюда</small>{/if}
+      {#if !searching}<small class="hint">{t('sidebar.favouritesHint')}</small>{/if}
     {/each}
   </div>
 
-  <p class="label">ГРУППЫ · {org.groups.length}</p>
-  <div class="tree" role="tree" aria-label="Группы серверов" tabindex="0" ondragend={endDrag}>
+  <p class="label">{t('sidebar.groups')} · {org.groups.length}</p>
+  <div class="tree" role="tree" aria-label={t('sidebar.groupsLabel')} tabindex="0" ondragend={endDrag}>
     {#if searching}
       <!-- While searching the tree is flattened so every match is visible at once. -->
       {#each filtered as host (host)}
@@ -111,15 +112,15 @@
       {#each view.roots as node (node.group.id)}
         {@render branch(node, 0)}
       {/each}
-      <p class="label ungrouped-label">БЕЗ ГРУППЫ · {view.ungrouped.length}</p>
-      <div class="hosts ungrouped" role="group" aria-label="Без группы"
+      <p class="label ungrouped-label">{t('sidebar.ungrouped')} · {view.ungrouped.length}</p>
+      <div class="hosts ungrouped" role="group" aria-label={t('sidebar.ungrouped')}
         ondragover={e => { if (dragAlias || dragGroup) { e.preventDefault(); dropOver = '__root__'; } }}
         ondragleave={() => { if (dropOver === '__root__') dropOver = ''; }}
         ondrop={e => { e.preventDefault(); dropOn(null); }}>
         {#each view.ungrouped as host (host)}
           {@render server(host, true)}
         {:else}
-          <small class="hint">Перетащите сервер в группу</small>
+          <small class="hint">{t('sidebar.ungroupedHint')}</small>
         {/each}
       </div>
     {/if}
@@ -127,17 +128,17 @@
 
   {#if creating !== undefined}
     <form class="group-form" onsubmit={e => { e.preventDefault(); submitCreate(); }}>
-      <input placeholder={creating === null ? 'Имя новой группы' : 'Имя вложенной группы'} bind:value={createName}
-        maxlength="128" aria-label="Имя новой группы" />
+      <input placeholder={creating === null ? t('sidebar.newGroupName') : t('sidebar.newSubgroupName')} bind:value={createName}
+        maxlength="128" aria-label={t('sidebar.newGroupName')} />
       <div class="row">
-        <button type="submit" disabled={!createName.trim()}>Создать</button>
-        <button type="button" onclick={() => { creating = undefined; error = ''; }}>Отмена</button>
+        <button type="submit" disabled={!createName.trim()}>{t('sidebar.create')}</button>
+        <button type="button" onclick={() => { creating = undefined; error = ''; }}>{t('app.cancel')}</button>
       </div>
     </form>
   {:else}
-    <button class="add-group" onclick={() => { creating = null; createName = ''; error = ''; }}>+ Группа</button>
+    <button class="add-group" onclick={() => { creating = null; createName = ''; error = ''; }}>{t('sidebar.addGroup')}</button>
   {/if}
-  {#if error}<small class="error" role="alert">{error}</small>{/if}
+  {#if error}<small class="error" role="alert">{backend(error)}</small>{/if}
 {/if}
 
 {#snippet server(host: string, draggable: boolean)}
@@ -147,7 +148,7 @@
     <i class:ok={dot(host) === 'ok'} class:locked={dot(host) === 'locked'} class:failed={dot(host) === 'offline'}></i>
     {host}
     <span class="star" class:on={isFavourite(org, host)} role="button" tabindex="0"
-      title={isFavourite(org, host) ? 'Убрать из избранного' : 'В избранное'}
+      title={isFavourite(org, host) ? t('sidebar.favouriteRemove') : t('sidebar.favouriteAdd')}
       onclick={e => { e.stopPropagation(); onToggleFavourite(host); }}
       onkeydown={e => { if (e.key === 'Enter') { e.stopPropagation(); onToggleFavourite(host); } }}>
       {isFavourite(org, host) ? '★' : '☆'}
@@ -166,10 +167,10 @@
       ondragover={e => { if ((dragAlias || dragGroup) && dragGroup !== id) { e.preventDefault(); dropOver = id; } }}
       ondragleave={() => { if (dropOver === id) dropOver = ''; }}
       ondrop={e => { e.preventDefault(); e.stopPropagation(); dropOn(id); }}>
-      <button class="twist" class:open={open} aria-label={open ? 'Свернуть' : 'Развернуть'}
+      <button class="twist" class:open={open} aria-label={open ? t('sidebar.collapse') : t('sidebar.expand')}
         onclick={() => { folded[id] = !folded[id]; }}>▸</button>
       {#if renaming === id}
-        <input class="rename" bind:value={renameDraft} maxlength="128" aria-label="Новое имя группы"
+        <input class="rename" bind:value={renameDraft} maxlength="128" aria-label={t('sidebar.newGroupTitle')}
           onkeydown={e => { if (e.key === 'Enter') { e.preventDefault(); submitRename(); } if (e.key === 'Escape') renaming = null; }}
           onblur={submitRename} />
       {:else}
@@ -178,9 +179,9 @@
           <small>{node.servers.length}</small>
         </button>
         <span class="tools">
-          <button title="Вложенная группа" onclick={() => { creating = id; createName = ''; }}>+</button>
-          <button title="Переименовать" onclick={() => { renaming = id; renameDraft = node.group.name; }}>✎</button>
-          <button title="Удалить группу (серверы останутся)" onclick={() => commit(deleteGroup(org, id), '')}>×</button>
+          <button title={t('sidebar.nestedGroup')} onclick={() => { creating = id; createName = ''; }}>+</button>
+          <button title={t('sidebar.rename')} onclick={() => { renaming = id; renameDraft = node.group.name; }}>✎</button>
+          <button title={t('sidebar.deleteGroup')} onclick={() => commit(deleteGroup(org, id), '')}>×</button>
         </span>
       {/if}
     </div>

@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.7.0-477a68)
+![Version](https://img.shields.io/badge/version-0.7.1-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **Development status:** v0.7.0 is the current development milestone. The application, bundle and user interface are now branded Fernruf. The bundle identifier and local data location remain unchanged for compatibility with existing installations. Linux release packaging and the final security audit are pending.
+> **Development status:** v0.7.1 is the current development milestone. The application, bundle and user interface are now branded Fernruf. The bundle identifier and local data location remain unchanged for compatibility with existing installations. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -24,12 +24,13 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.7.0
+## Available in v0.7.1
 
 | Component | Capabilities |
 | --- | --- |
 | Hosts | Discover aliases from OpenSSH configuration; connection status; encrypted key unlocking through the local SSH agent |
-| Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js; port forwardings from the user's SSH config are honored, while background probes and SFTP disable them |
+| Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js; port forwardings from the user's SSH config are honored, while background probes and SFTP disable them; closing a tab never blocks the window and leaves other sessions running |
+| Local terminal | `+ Terminal` opens the user's login shell without a server; local and SSH tabs share one strip and the App Lock behaviour |
 | Dashboard | Automatic monitoring of supported remote systems, including CPU, memory and disk usage; selecting a server in the left panel opens it on the right, before and after unlocking App Lock |
 | Groups | Nested groups with create, rename, delete and drag-and-drop; deleting a group keeps its servers and SSH configuration; the structure is restored between launches |
 | Favourites and search | Favourites section in the left panel; search by alias, address, user and group without changing the source data |
@@ -41,9 +42,21 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with native file dialogs, remembered last directory, preview, preflight validation, staged writes, a restore journal and rollback on error |
 | App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |
-| Appearance | Light and dark themes |
+| Appearance | Light and dark themes; Russian, English, German and Simplified Chinese interface; custom sidebar colour with readable text contrast |
+| New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key or a new Ed25519 key from the system `ssh-keygen`; config preview, backup before appending and a connection test |
+| Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
 
-Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Full group management, favorites and terminal tabs are roadmap items rather than completed features.
+Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Terminal splitting and workspaces are planned for 0.8.
+
+### Changes in 0.7.1
+
+- **Terminal stability.** Closing a tab, including one with unread output, no longer blocks the window: the session is terminated on a background thread, pending output is drained and the child process is stopped without grace delays. Input to a shell that stopped reading times out instead of hanging. Other tabs, including a second session to the same server, keep running; a busy local forwarding port is reported without blocking. The close confirmation is rendered inside the application shell, so it is readable in both themes.
+- **Local terminal.** `+ Terminal` next to `+ SSH` opens the login shell of the current user. While App Lock is locked, local terminals block input and discard output like SSH sessions.
+- **Work area.** Resizing refits xterm.js and the PTY; the connection itself is not touched.
+- **New SSH host.** The optional passphrase of a new key is passed to `ssh-keygen` through a pseudo-terminal and never appears in process arguments, environment variables, logs or synchronization data. Existing keys, an existing alias and a symlinked config are never overwritten; the host key of an unknown server is accepted only after confirmation. Nothing is changed on the remote server.
+- **Interface languages.** The language is chosen in Settings, applies immediately and is stored on this device. Terminal output, server names and file names are never translated.
+- **Sidebar colour.** Any colour by picker or HEX; text shades are derived from the colour to keep a contrast of at least 4.5.
+- **Preparation for 0.8.** Terminal panes and the work area are separate components; splitting will reuse the terminal slot of the work area.
 
 ## Security and ownership
 
@@ -92,6 +105,8 @@ Competitor descriptions are based on their linked official documentation as of 2
 - Tauri 2 and Rust — desktop runtime, process lifecycle and backend.
 - SvelteKit, Svelte 5 and TypeScript — interface.
 - xterm.js and portable-pty — interactive terminal.
+- Interface strings — one catalogue (`src/lib/i18n/messages.ts`) with a key per text and four languages; messages from the backend are mapped by exact text or by template.
+- Shared UI — one `Dialog` component rendered inside the application shell; `TerminalArea` owns the split between monitoring and terminals, `TerminalPane` knows nothing about tabs or layout. The component layer planned for 0.7.2 builds on these files.
 - OpenSSH — connection transport and host verification.
 - SQLite — local settings and monitoring history.
 - RustCrypto — authenticated synchronization containers.
@@ -137,6 +152,8 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.6.2 | Offline encrypted export/import; optional explicitly selected SSH keys; passphrase of at least 20 characters; Fernruf rebranding | Completed |
 | 0.6.3 | App Lock with six-digit PIN and Touch ID; automatic and manual locking; backend-enforced command guards; sensitive cache clearing | Completed |
 | 0.7.0 | Nested host groups with drag-and-drop, favourites and search, independent SSH tabs, groups and favourites in synchronization and backups | Completed |
+| 0.7.1 | Terminal stability, local terminal tabs, resizable work area, New SSH host dialog, interface languages, sidebar colour | Completed |
+| 0.7.2 | Unified component layer (shadcn-svelte) on top of the shared dialogs, styles and translations | Planned |
 | 0.8 | Workspaces and parallel terminals | Planned |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |

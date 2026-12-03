@@ -5,6 +5,8 @@
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { joinDirectory, parentDirectory } from './backup-path';
   import AppLockPanel from './AppLockPanel.svelte';
+  import AppearanceSettings from './AppearanceSettings.svelte';
+  import { backend, t } from './i18n/index.svelte';
 
   type Profile = { id: string; alias: string; group?: string };
   type Group = { id: string; name: string; parent?: string | null };
@@ -67,13 +69,16 @@
     config: string[]; keys: string[];
   };
 
-  let { dashboard, apply, applyImport, busy = $bindable(false) }: {
+  let { dashboard, apply, applyImport, sidebarColor, onColor, busy = $bindable(false) }: {
     dashboard: Dashboard;
     apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean;
     applyImport: (result: { profiles: { alias: string; group?: string }[];
       groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
       settings: Record<string, unknown> }) => void;
     busy?: boolean;
+    // Цвет левой панели — локальная настройка; хранит страница, чтобы применить его сразу.
+    sidebarColor: string | null;
+    onColor: (next: string | null) => void;
   } = $props();
 
   let enabled = $state(false);
@@ -140,6 +145,8 @@
     busy = true;
     void reload(true).finally(() => busy = false);
   });
+  // Версия берётся из package.json на сборке, чтобы badge не отставал от релиза.
+  const version = __APP_VERSION__;
 
   async function save() {
     busy = true; error = ''; message = '';
@@ -147,7 +154,7 @@
       status = await invoke<SyncStatus>('sync_save_config', { config: config(), expected: saved(status!) });
       fill(status);
       passphrase = '';
-      message = status.enabled ? 'Синхронизация включена' : 'Настройки сохранены';
+      message = t(status.enabled ? 'settings.syncEnabled' : 'settings.saved');
     } catch (e) { error = String(e); }
     finally { busy = false; }
   }
@@ -158,8 +165,8 @@
       const result = await invoke<{ container_size: number | null; container_exists: boolean }>(
         'sync_test_connection', { config: config() });
       message = result.container_exists
-        ? `Соединение установлено. Контейнер найден (${result.container_size ?? 0} байт).`
-        : 'Соединение установлено. Удалённый контейнер ещё не создан.';
+        ? t('settings.testFound', { bytes: result.container_size ?? 0 })
+        : t('settings.testMissing');
     } catch (e) { error = String(e); }
     finally { busy = false; }
   }
@@ -170,7 +177,7 @@
       if (!status || dirty || !dashboard.ready) return;
       if (status.state_token !== dashboard.stateToken && status.state_token) {
         restore(status);
-        if (!viewConflict) message = 'Восстановлено локальное состояние. Повторите синхронизацию.';
+        if (!viewConflict) message = t('settings.restored');
         return;
       }
       await publish(status);
@@ -187,8 +194,8 @@
     const outcome = await invoke<SyncOutcome>('sync_now', args);
     status = outcome.status;
     apply(status.state, status.state_token);
-    message = outcome.published ? 'Изменения опубликованы на SFTP-сервере' : 'Обмен завершён без публикации';
-    if (status.conflicts.length) message += `. Конфликтов: ${status.conflicts.length}`;
+    message = t(outcome.published ? 'settings.published' : 'settings.notPublished');
+    if (status.conflicts.length) message += '. ' + t('settings.conflictsCount', { count: status.conflicts.length });
   }
 
   async function resolve(conflict: Conflict, useRemote: boolean) {
@@ -199,7 +206,7 @@
       });
       status = next;
       apply(next.state, next.state_token);
-      if (useRemote) message = 'Принята версия с сервера';
+      if (useRemote) message = t('settings.tookRemote');
       else await publish(next);
     } catch (e) { error = String(e); await reload(); }
     finally { busy = false; }
@@ -210,7 +217,7 @@
       await invoke('sync_forget_passphrase');
       passphrase = '';
       if (status) status = { ...status, passphrase_cached: false };
-      message = 'Парольная фраза удалена из памяти';
+      message = t('settings.forgotten');
     } catch (e) { error = String(e); }
   }
 
@@ -219,11 +226,11 @@
   }
 
   function describe(value: unknown, deleted: boolean) {
-    if (deleted) return 'Удалено';
+    if (deleted) return t('app.deleted');
     if (value === null || value === undefined) return '—';
     const object = value as Record<string, unknown>;
-    if (typeof object.alias === 'string') return typeof object.group === 'string' ? object.alias + ' · группа' : object.alias;
-    if (typeof object.name === 'string') return typeof object.parent === 'string' ? object.name + ' → вложенная' : object.name;
+    if (typeof object.alias === 'string') return typeof object.group === 'string' ? object.alias + ' · ' + t('settings.inGroup') : object.alias;
+    if (typeof object.name === 'string') return typeof object.parent === 'string' ? object.name + ' → ' + t('settings.nested') : object.name;
     if (typeof object.key === 'string') return `${object.key}: ${JSON.stringify(object.value)}`;
     return JSON.stringify(value);
   }
@@ -265,9 +272,9 @@
     try {
       const current = backupPath.trim();
       const selected = await saveDialog({
-        title: 'Экспорт резервной копии Fernruf',
+        title: t('settings.exportTitle'),
         defaultPath: current && !current.startsWith('~/') ? current : suggestedExportPath(),
-        filters: [{ name: 'Резервная копия Fernruf', extensions: ['fernbackup'] }],
+        filters: [{ name: t('settings.backupFilter'), extensions: ['fernbackup'] }],
         canCreateDirectories: true
       });
       if (selected) {
@@ -283,11 +290,11 @@
     importError = '';
     try {
       const selected = await openDialog({
-        title: 'Импорт резервной копии Fernruf',
+        title: t('settings.importTitle'),
         multiple: false,
         directory: false,
         defaultPath: rememberedDirectory() || undefined,
-        filters: [{ name: 'Резервная копия Fernruf', extensions: ['fernbackup'] }]
+        filters: [{ name: t('settings.backupFilter'), extensions: ['fernbackup'] }]
       });
       if (typeof selected === 'string') {
         importPath = selected;
@@ -301,7 +308,7 @@
   }
 
   function bytes(value: number) {
-    return value < 1024 ? `${value} Б` : `${(value / 1024).toFixed(1)} КБ`;
+    return t(value < 1024 ? 'settings.bytes' : 'settings.kib', { n: value < 1024 ? value : (value / 1024).toFixed(1) });
   }
 
   function toggle(list: string[], value: string) {
@@ -370,7 +377,7 @@
           keys: keySelection
         }
       });
-      exportMessage = `Архив создан: ${result.path} (${bytes(result.bytes)}). Профилей: ${result.profiles}, файлов SSH: ${result.config_files}, ключей: ${result.keys}.`;
+      exportMessage = t('settings.archiveCreated', { path: result.path, bytes: bytes(result.bytes), profiles: result.profiles, files: result.config_files, keys: result.keys });
       rememberDirectory(result.path);
       backupPassphrase = '';
       backupConfirmation = '';
@@ -401,7 +408,7 @@
       };
       overwriteConfig = false;
       overwriteKeys = false;
-      importMessage = `Архив от ${new Date(next.created_at * 1000).toLocaleString()} (версия ${next.app_version}).`;
+      importMessage = t('settings.archiveOf', { when: new Date(next.created_at * 1000).toLocaleString(), version: next.app_version });
     } catch (e) {
       importError = String(e);
     } finally {
@@ -422,7 +429,7 @@
         overwriteKeys
       });
       applyImport({ profiles: result.profiles, groups: result.groups, favourites: result.favourites, settings: result.settings });
-      importMessage = `Импортировано: профилей ${result.profiles.length}, групп ${result.groups.length}, файлов SSH ${result.written.length}, ключей ${result.keys_written.length}. Журнал: ${result.journal.length} записей.`;
+      importMessage = t('settings.imported', { profiles: result.profiles.length, groups: result.groups.length, files: result.written.length, keys: result.keys_written.length, journal: result.journal.length });
       preview = undefined;
       importPassphrase = '';
     } catch (e) {
@@ -433,17 +440,19 @@
   }
 </script>
 
-<section class="settings" aria-label="Настройки синхронизации">
+<section class="settings" aria-label={t('settings.title')}>
+  <AppearanceSettings color={sidebarColor} onChange={onColor} />
+
   <AppLockPanel />
 
   <article class="card">
     <div class="head">
       <div>
-        <h2>Синхронизация</h2>
-        <small>Зашифрованный контейнер на вашем SFTP-сервере. По умолчанию отключена.</small>
+        <h2>{t('settings.sync')}</h2>
+        <small>{t('settings.syncHint')}</small>
       </div>
       <span class="badge" class:on={status?.enabled}>
-        {status?.enabled ? 'Включена' : 'Отключена'}
+        {status?.enabled ? t('settings.enabled') : t('settings.disabled')}
       </span>
     </div>
 
@@ -451,64 +460,63 @@
       <label class="wide">
         <span class="check">
           <input disabled={busy} type="checkbox" bind:checked={enabled} />
-          Включить синхронизацию
+          {t('settings.syncEnable')}
         </span>
       </label>
-      <label>SFTP Host
+      <label>{t('settings.sftpHost')}
         <input disabled={busy} bind:value={host} placeholder="sftp.example.com" autocomplete="off" spellcheck="false" />
       </label>
-      <label>Port
+      <label>{t('settings.port')}
         <input disabled={busy} type="number" min="1" max="65535" bind:value={port} />
       </label>
-      <label>Username
+      <label>{t('settings.username')}
         <input disabled={busy} bind:value={username} autocomplete="off" spellcheck="false" />
       </label>
-      <label class="wide">Remote Path
+      <label class="wide">{t('settings.remotePath')}
         <input disabled={busy} bind:value={remotePath} placeholder="/home/user/.fernruf/sync.bin"
           autocomplete="off" spellcheck="false" />
       </label>
-      <label class="wide">Encryption Passphrase
+      <label class="wide">{t('settings.passphrase')}
         <input disabled={busy} type="password" bind:value={passphrase} autocomplete="new-password" spellcheck="false"
-          placeholder={status?.passphrase_cached ? 'Парольная фраза уже в памяти' : 'Введите парольную фразу'} />
+          placeholder={status?.passphrase_cached ? t('settings.passphraseCached') : t('settings.passphraseEnter')} />
       </label>
     </div>
 
     <div class="note">
-      Парольная фраза хранится только в памяти приложения и никогда не записывается на диск.
-      Сервер получает только зашифрованный контейнер. SSH-ключи и пароли не синхронизируются.
+      {t('settings.note')}
     </div>
 
     {#if !dashboard.ready}
-      <p class="warning" role="status">Дождитесь загрузки списка серверов, чтобы синхронизация не приняла неполный список за удаления.</p>
+      <p class="warning" role="status">{t('settings.waitList')}</p>
     {/if}
 
     <div class="actions">
-      <button disabled={busy || !host || !username || !remotePath} onclick={test}>Проверить соединение</button>
-      <button disabled={busy || !loaded} onclick={save}>Сохранить</button>
+      <button disabled={busy || !host || !username || !remotePath} onclick={test}>{t('settings.test')}</button>
+      <button disabled={busy || !loaded} onclick={save}>{t('app.save')}</button>
       <button class="primary" disabled={busy || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
-        {busy ? 'Выполняется…' : 'Синхронизировать сейчас'}
+        {busy ? t('app.working') : t('settings.syncNow')}
       </button>
       {#if status?.passphrase_cached}
-        <button disabled={busy} onclick={forget}>Забыть парольную фразу</button>
+        <button disabled={busy} onclick={forget}>{t('settings.forget')}</button>
       {/if}
     </div>
 
     {#if viewConflict && status}
-      <p class="warning" role="alert">Интервал или тема изменены одновременно в двух окнах. Какие значения сохранить для спорных настроек?</p>
+      <p class="warning" role="alert">{t('settings.conflictPrompt')}</p>
       <div class="actions">
-        <button disabled={busy} onclick={() => restore(status!, 'local')}>Из этого окна</button>
-        <button disabled={busy} onclick={() => restore(status!, 'saved')}>Из локальной базы</button>
+        <button disabled={busy} onclick={() => restore(status!, 'local')}>{t('settings.fromWindow')}</button>
+        <button disabled={busy} onclick={() => restore(status!, 'saved')}>{t('settings.fromSaved')}</button>
       </div>
     {/if}
     {#if message}<p class="ok" role="status">{message}</p>{/if}
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if error}<p class="error" role="alert">{backend(error)}</p>{/if}
 
     <dl class="summary">
-      <dt>Последняя успешная синхронизация</dt><dd>{when(status?.last_success)}</dd>
-      <dt>Последняя версия контейнера</dt><dd>{status?.last_revision ?? '—'}</dd>
-      <dt>Это устройство</dt><dd class="mono">{status?.device_id ?? '—'}</dd>
+      <dt>{t('settings.lastSync')}</dt><dd>{when(status?.last_success)}</dd>
+      <dt>{t('settings.lastRevision')}</dt><dd>{status?.last_revision ?? '—'}</dd>
+      <dt>{t('settings.device')}</dt><dd class="mono">{status?.device_id ?? '—'}</dd>
       {#if status?.last_error}
-        <dt>Последняя ошибка</dt><dd class="error">{status.last_error}</dd>
+        <dt>{t('settings.lastError')}</dt><dd class="error">{backend(status.last_error)}</dd>
       {/if}
     </dl>
   </article>
@@ -516,8 +524,8 @@
   <article class="card">
     <div class="head">
       <div>
-        <h2>Конфликты</h2>
-        <small>Ни одна сторона не перезаписывается автоматически.</small>
+        <h2>{t('settings.conflicts')}</h2>
+        <small>{t('settings.conflictsHint')}</small>
       </div>
       <span class="badge" class:on={status?.conflicts.length}>{status?.conflicts.length ?? 0}</span>
     </div>
@@ -530,55 +538,55 @@
               <small>{conflict.kind} · {when(conflict.detected_at)}</small>
             </div>
             <div class="sides">
-              <div><small>Локально</small><p>{describe(conflict.local, conflict.local_deleted)}</p></div>
-              <div><small>На сервере</small><p>{describe(conflict.remote, conflict.remote_deleted)}</p></div>
+              <div><small>{t('app.local')}</small><p>{describe(conflict.local, conflict.local_deleted)}</p></div>
+              <div><small>{t('app.onServer')}</small><p>{describe(conflict.remote, conflict.remote_deleted)}</p></div>
             </div>
             <div class="actions">
-              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>Оставить локальную</button>
-              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>Принять серверную</button>
+              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>{t('settings.keepLocal')}</button>
+              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>{t('settings.takeRemote')}</button>
             </div>
           </div>
         {/each}
       </div>
     {:else}
-      <p class="empty">Конфликтов нет.</p>
+      <p class="empty">{t('settings.noConflicts')}</p>
     {/if}
   </article>
 
   <article class="card">
     <div class="head">
       <div>
-        <h2>Резервная копия</h2>
-        <small>Один зашифрованный файл .fernbackup: профили, настройки, SSH config и выбранные ключи. По умолчанию ключи не включаются.</small>
+        <h2>{t('settings.backup')}</h2>
+        <small>{t('settings.backupHint')}</small>
       </div>
-      <span class="badge">Fernruf 0.6.3</span>
+      <span class="badge">Fernruf {version}</span>
     </div>
 
-    <h3>Экспорт</h3>
+    <h3>{t('settings.export')}</h3>
     <div class="grid">
-      <label class="wide">Путь архива
+      <label class="wide">{t('settings.archivePath')}
         <div class="path-row">
           <input disabled={backupBusy} bind:value={backupPath} placeholder="~/fernruf-backup.fernbackup"
             autocomplete="off" spellcheck="false" />
-          <button type="button" disabled={backupBusy || busy} onclick={chooseExportPath}>Выбрать…</button>
+          <button type="button" disabled={backupBusy || busy} onclick={chooseExportPath}>{t('settings.choose')}</button>
         </div>
       </label>
-      <label class="wide">Парольная фраза (не менее 20 символов)
+      <label class="wide">{t('settings.backupPassphrase')}
         <input disabled={backupBusy} type="password" bind:value={backupPassphrase}
           autocomplete="new-password" spellcheck="false" />
       </label>
-      <label class="wide">Повторите парольную фразу
+      <label class="wide">{t('settings.repeatPassphrase')}
         <input disabled={backupBusy} type="password" bind:value={backupConfirmation}
           autocomplete="new-password" spellcheck="false" />
       </label>
       <label class="wide check">
         <input disabled={backupBusy} type="checkbox" bind:checked={includeConfig} />
-        Включить SSH config (~/.ssh/config и подключённые Include)
+        {t('settings.includeConfig')}
       </label>
       <label class="wide check">
         <input disabled={backupBusy} type="checkbox" bind:checked={includeKeys}
           onchange={() => void loadKeyCandidates()} />
-        Включить приватные SSH-ключи (явно выбранные)
+        {t('settings.includeKeys')}
       </label>
     </div>
 
@@ -595,48 +603,48 @@
             </label>
           {/each}
         {:else}
-          <p class="empty">Ключи не найдены или ещё загружаются.</p>
+          <p class="empty">{t('settings.keysMissing')}</p>
         {/if}
       </div>
-      <p class="warning">Приватные ключи попадут в архив. Храните архив и парольную фразу в безопасном месте.</p>
+      <p class="warning">{t('settings.keysWarning')}</p>
     {/if}
 
     <div class="actions">
       <button class="primary" disabled={backupBusy || busy || !backupPath.trim() || backupPassphrase.length < 20 || backupPassphrase !== backupConfirmation} onclick={doExport}>
-        {backupBusy ? 'Выполняется…' : 'Экспортировать'}
+        {backupBusy ? t('app.working') : t('settings.exportAction')}
       </button>
     </div>
     {#if exportMessage}<p class="ok" role="status">{exportMessage}</p>{/if}
-    {#if exportError}<p class="error" role="alert">{exportError}</p>{/if}
+    {#if exportError}<p class="error" role="alert">{backend(exportError)}</p>{/if}
 
-    <h3>Импорт</h3>
+    <h3>{t('settings.import')}</h3>
     <div class="grid">
-      <label class="wide">Путь к архиву
+      <label class="wide">{t('settings.archiveInput')}
         <div class="path-row">
           <input disabled={backupBusy} bind:value={importPath} placeholder="~/fernruf-backup.fernbackup"
             autocomplete="off" spellcheck="false" />
-          <button type="button" disabled={backupBusy || busy} onclick={chooseImportPath}>Выбрать…</button>
+          <button type="button" disabled={backupBusy || busy} onclick={chooseImportPath}>{t('settings.choose')}</button>
         </div>
       </label>
-      <label class="wide">Парольная фраза
+      <label class="wide">{t('settings.passphrase')}
         <input disabled={backupBusy} type="password" bind:value={importPassphrase}
           autocomplete="current-password" spellcheck="false" />
       </label>
     </div>
     <div class="actions">
       <button disabled={backupBusy || busy || !importPath.trim() || importPassphrase.length < 20} onclick={inspectArchive}>
-        Проверить архив
+        {t('settings.checkArchive')}
       </button>
     </div>
     {#if importMessage}<p class="ok" role="status">{importMessage}</p>{/if}
-    {#if importError}<p class="error" role="alert">{importError}</p>{/if}
+    {#if importError}<p class="error" role="alert">{backend(importError)}</p>{/if}
 
     {#if preview}
       <div class="preview">
-        <p class="note">Выберите, что импортировать. Существующие файлы не перезаписываются без отдельного подтверждения.</p>
+        <p class="note">{t('settings.importPick')}</p>
         <div class="preview-grid">
           <section>
-            <h4>Профили ({preview.profiles.length})</h4>
+            <h4>{t('settings.profiles', { count: preview.profiles.length })}</h4>
             {#if preview.profiles.length}
               {#each preview.profiles as name (name)}
                 <label class="pick">
@@ -646,11 +654,11 @@
                   <span class="mono">{name}</span>
                 </label>
               {/each}
-            {:else}<p class="empty">Нет</p>{/if}
+            {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
 
           <section>
-            <h4>Настройки ({preview.settings.length})</h4>
+            <h4>{t('settings.settingsCount', { count: preview.settings.length })}</h4>
             {#if preview.settings.length}
               {#each preview.settings as name (name)}
                 <label class="pick">
@@ -660,7 +668,7 @@
                   <span class="mono">{name}</span>
                 </label>
               {/each}
-            {:else}<p class="empty">Нет</p>{/if}
+            {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
 
           <section>
@@ -672,14 +680,14 @@
                     checked={previewSelection.config.includes(file.path)}
                     onchange={() => previewSelection.config = toggle(previewSelection.config, file.path)} />
                   <span class="mono">{file.path}</span>
-                  <small>{bytes(file.bytes)}{file.exists ? ' · существует' : ''}{file.blocked ? ` · ${file.blocked}` : ''}</small>
+                  <small>{bytes(file.bytes)}{file.exists ? ' · ' + t('app.exists') : ''}{file.blocked ? ` · ${file.blocked}` : ''}</small>
                 </label>
               {/each}
-            {:else}<p class="empty">Нет</p>{/if}
+            {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
 
           <section>
-            <h4>SSH-ключи ({preview.keys.length})</h4>
+            <h4>{t('settings.sshKeys', { count: preview.keys.length })}</h4>
             {#if preview.keys.length}
               {#each preview.keys as key (key.path)}
                 <label class="pick" class:blocked={!!key.blocked}>
@@ -687,32 +695,32 @@
                     checked={previewSelection.keys.includes(key.path)}
                     onchange={() => previewSelection.keys = toggle(previewSelection.keys, key.path)} />
                   <span class="mono">{key.path}</span>
-                  <small>{bytes(key.bytes)}{key.has_public ? ' · + .pub' : ''}{key.exists || key.public_exists ? ' · существует' : ''}{key.blocked ? ` · ${key.blocked}` : ''}</small>
+                  <small>{bytes(key.bytes)}{key.has_public ? ' · + .pub' : ''}{key.exists || key.public_exists ? ' · ' + t('app.exists') : ''}{key.blocked ? ` · ${key.blocked}` : ''}</small>
                 </label>
               {/each}
-            {:else}<p class="empty">Нет</p>{/if}
+            {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
         </div>
 
         {#if configConflicts.length || keyConflicts.length}
-          <p class="warning" role="alert">Совпадающие файлы: {[...configConflicts.map(file => file.path), ...keyConflicts.map(key => key.path)].join(', ')}.</p>
+          <p class="warning" role="alert">{t('settings.matchingFiles', { files: [...configConflicts.map(file => file.path), ...keyConflicts.map(key => key.path)].join(', ') })}</p>
           {#if configConflicts.length}
             <label class="check">
               <input disabled={backupBusy} type="checkbox" bind:checked={overwriteConfig} />
-              Перезаписать существующие файлы SSH config
+              {t('settings.overwriteConfig')}
             </label>
           {/if}
           {#if keyConflicts.length}
             <label class="check">
               <input disabled={backupBusy} type="checkbox" bind:checked={overwriteKeys} />
-              Перезаписать существующие SSH-ключи
+              {t('settings.overwriteKeys')}
             </label>
           {/if}
         {/if}
 
         <div class="actions">
           <button class="primary" disabled={backupBusy || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
-            {backupBusy ? 'Выполняется…' : 'Импортировать выбранное'}
+            {backupBusy ? t('app.working') : t('settings.importSelected')}
           </button>
         </div>
       </div>

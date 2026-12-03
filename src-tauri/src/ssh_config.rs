@@ -8,6 +8,7 @@ use std::{
 };
 use serde::Serialize;
 use tauri::State;
+use std::time::Instant;
 
 const MAX_FILES: usize = 256;
 const FILE_BYTES: usize = 1024 * 1024;
@@ -420,7 +421,7 @@ fn parse_details(alias: &str, output: &str) -> HostDetails {
 }
 
 /// `ssh -G` prints the effective configuration without connecting.
-fn details(alias: &str) -> Result<HostDetails, String> {
+pub(crate) fn details(alias: &str) -> Result<HostDetails, String> {
     if !valid_alias(alias) {
         return Err("Invalid SSH alias".into());
     }
@@ -501,12 +502,16 @@ pub(crate) fn forwarding_conflicts(details: &HostDetails) -> Vec<ForwardingConfl
 /// Forwardings of `alias` whose local port is already taken. The session still opens:
 /// OpenSSH reports the failed forwarding in the terminal and keeps the shell.
 #[tauri::command]
-pub fn terminal_forwardings(
+pub async fn terminal_forwardings(
     lock: State<'_, crate::applock::AppLock>,
     alias: String,
 ) -> Result<Vec<ForwardingConflict>, String> {
-    lock.guard(std::time::Instant::now())?;
-    Ok(forwarding_conflicts(&details(&alias)?))
+    lock.guard(Instant::now())?;
+    // `ssh -G` and the test binds run off the UI thread: a conflict can only be
+    // reported, never felt as a frozen window.
+    tauri::async_runtime::spawn_blocking(move || Ok::<_, String>(forwarding_conflicts(&details(&alias)?)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Effective host details for many aliases (search). An unreadable alias never hides

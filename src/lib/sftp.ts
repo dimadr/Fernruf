@@ -16,8 +16,9 @@ export function ordered(entries: Entry[], hidden: boolean, key: Sort, descending
 }
 export function parent(path: string) { return path.slice(0, path.lastIndexOf('/')) || '/'; }
 export function join(path: string, name: string) { return (path === '/' ? '' : path) + '/' + name; }
-export function bytes(n: number | null) {
+// Подписи единиц можно передать на языке интерфейса; по умолчанию — русские.
+export function bytes(n: number | null, units: readonly string[] = ['Б','КиБ','МиБ','ГиБ','ТиБ']) {
   if (n === null) return '—';
   const unit = Math.min(4, Math.floor(Math.log(Math.max(1,n)) / Math.log(1024)));
-  return (n / 1024 ** unit).toLocaleString(undefined, { maximumFractionDigits: unit ? 1 : 0 }) + ' ' + ['Б','КиБ','МиБ','ГиБ','ТиБ'][unit];
+  return (n / 1024 ** unit).toLocaleString(undefined, { maximumFractionDigits: unit ? 1 : 0 }) + ' ' + units[unit];
 }

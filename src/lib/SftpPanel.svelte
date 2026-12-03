@@ -1,12 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Channel, invoke } from '@tauri-apps/api/core';
-  import { bytes, join, kinds, ordered, parent, type Entry, type Side, type Sort } from './sftp';
+  import { bytes, join, ordered, parent, type Entry, type Side, type Sort } from './sftp';
+  import { backend, t } from './i18n/index.svelte';
   let { host }: { host: string } = $props();
   const sides: Side[] = ['local', 'remote'];
-  const columns: [Sort, string][] = [
-    ['name', 'Имя'], ['size', 'Размер'], ['kind', 'Тип'], ['mode', 'Права'], ['modified', 'Изменён']
-  ];
+  // Подписи таблицы и единиц зависят от языка интерфейса.
+  const columns = $derived<[Sort, string][]>([
+    ['name', t('sftp.name')], ['size', t('sftp.size')], ['kind', t('sftp.kind')], ['mode', t('sftp.mode')], ['modified', t('sftp.modified')]
+  ]);
+  const kindLabels = $derived({ directory: t('sftp.kindDir'), file: t('sftp.kindFile'), link: t('sftp.kindLink'), other: t('sftp.kindOther') });
+  const byteUnits = $derived(t('unit.bytes').split('|'));
   const other = (side: Side): Side => side === 'local' ? 'remote' : 'local';
 
   type Listing = { path: string; entries: Entry[] };
@@ -30,7 +34,7 @@
   let panels = $state({ local: pane(), remote: pane() });
   let id = $state<number>();
   let op = 0, disposed = false;
-  let busy = $state(true), error = $state(''), status = $state('Подключение…');
+  let busy = $state(true), error = $state(''), status = $state(t('sftp.connecting'));
   let progress = $state<Progress>(), conflict = $state<Conflict>();
   let edit = $state<Edit>(), input = $state(''), dragging = $state<Selection>();
   let ready = $derived(id !== undefined && !busy && !edit && !conflict);
@@ -67,7 +71,7 @@
   });
 
   async function run(side: Side, path: string | null, action: Action) {
-    if (disposed || id === undefined) throw Error('Панель закрыта');
+    if (disposed || id === undefined) throw Error(t('sftp.panelClosed'));
     const token = ++op;
     const updates = new Channel<Progress | Conflict>();
     updates.onmessage = event => {
@@ -95,7 +99,7 @@
   async function navigate(side: Side, path: string | null) {
     if (!ready) return;
     busy = true;
-    status = 'Чтение каталога…';
+    status = t('sftp.reading');
     error = '';
     await list(side, path);
     busy = false;
@@ -107,7 +111,7 @@
     busy = true;
     progress = undefined;
     error = '';
-    status = action.type === 'copy' ? 'Передача…' : 'Выполнение…';
+    status = action.type === 'copy' ? t('sftp.transferring') : t('sftp.running');
     try {
       await run(side, panels[side].path, action);
     } catch (e) {
@@ -117,9 +121,9 @@
       progress = undefined;
       if (!disposed) {
         const changed = action.type === 'copy' ? other(side) : side;
-        status = 'Обновление…';
+        status = t('sftp.refreshing');
         await list(changed, panels[changed].path);
-        status = error ? '' : 'Готово';
+        status = error ? '' : t('sftp.done');
         busy = false;
       }
     }
@@ -195,44 +199,44 @@
     {#each sides as side (side)}
       {@const p=panels[side]}
       {@const visible=ordered(p.entries,p.hidden,p.sort,p.desc)}
-      <section aria-label={side==='local'?'Локальная файловая система':'Удалённая файловая система'}
+      <section aria-label={side==='local'?t('sftp.localFs'):t('sftp.remoteFs')}
         class:target={dragging && dragging.side!==side}
         ondragover={e=>{if(dragging && dragging.side!==side)e.preventDefault()}} ondrop={e=>drop(e,side)}>
-        <div class="heading"><h2>{side==='local'?'Локально':'Удалённо'}</h2></div>
+        <div class="heading"><h2>{side==='local'?t('sftp.local'):t('sftp.remote')}</h2></div>
         <form class="address" onsubmit={e=>{e.preventDefault();void navigate(side,p.address)}}>
-          <button type="button" aria-label="На уровень выше" title="На уровень выше" disabled={!ready || !p.path || p.path==='/'} onclick={()=>navigate(side,parent(p.path))}>↑</button>
-          <input aria-label="Путь к каталогу" bind:value={p.address} placeholder="/" disabled={!ready} />
-          <button type="button" aria-label="Обновить список" title="Обновить список" disabled={!ready} onclick={()=>navigate(side,p.path||null)}>↻</button>
+          <button type="button" aria-label={t('sftp.up')} title={t('sftp.up')} disabled={!ready || !p.path || p.path==='/'} onclick={()=>navigate(side,parent(p.path))}>↑</button>
+          <input aria-label={t('sftp.address')} bind:value={p.address} placeholder="/" disabled={!ready} />
+          <button type="button" aria-label={t('sftp.refresh')} title={t('sftp.refresh')} disabled={!ready} onclick={()=>navigate(side,p.path||null)}>↻</button>
         </form>
         <div class="tools">
-          <button disabled={!ready || !p.path} onclick={()=>beginEdit(side,'mkdir')}>+ Папка</button>
-          <button disabled={!ready || p.selection.length!==1} onclick={()=>beginEdit(side,'rename')}>Переименовать</button>
-          <button disabled={!ready || !p.selection.length} onclick={()=>beginEdit(side,'delete')}>Удалить</button>
-          <label><input type="checkbox" checked={p.hidden} disabled={!ready} onchange={()=>hidden(side)} /> Скрытые</label>
+          <button disabled={!ready || !p.path} onclick={()=>beginEdit(side,'mkdir')}>{t('sftp.mkdir')}</button>
+          <button disabled={!ready || p.selection.length!==1} onclick={()=>beginEdit(side,'rename')}>{t('sftp.rename')}</button>
+          <button disabled={!ready || !p.selection.length} onclick={()=>beginEdit(side,'delete')}>{t('sftp.delete')}</button>
+          <label><input type="checkbox" checked={p.hidden} disabled={!ready} onchange={()=>hidden(side)} /> {t('sftp.hidden')}</label>
         </div>
-        {#if p.error}<p class="error" role="alert">{p.error}</p>{/if}
+        {#if p.error}<p class="error" role="alert">{backend(p.error)}</p>{/if}
         <div class="files">
           <table>
-            <thead><tr><th><input type="checkbox" aria-label="Выделить все видимые объекты" disabled={!ready || !visible.length}
+            <thead><tr><th><input type="checkbox" aria-label={t('sftp.selectAll')} disabled={!ready || !visible.length}
               checked={visible.length>0 && p.selection.length===visible.length}
               onchange={e=>p.selection=e.currentTarget.checked?visible.map(f=>f.name):[]} /></th>
               {#each columns as [key,label]}<th aria-sort={p.sort===key?(p.desc?'descending':'ascending'):'none'}><button onclick={()=>sort(side,key)}>{label}{p.sort===key?(p.desc?' ↓':' ↑'):''}</button></th>{/each}
             </tr></thead>
             <tbody>{#each visible as f (f.name)}
               <tr class:selected={p.selection.includes(f.name)} draggable={ready} ondragstart={e=>drag(e,side,f.name)} ondragend={()=>dragging=undefined}>
-                <td><input type="checkbox" disabled={!ready} aria-label={'Выбрать '+f.name} checked={p.selection.includes(f.name)} onchange={()=>toggle(side,f.name)} /></td>
+                <td><input type="checkbox" disabled={!ready} aria-label={t('sftp.select', { name: f.name })} checked={p.selection.includes(f.name)} onchange={()=>toggle(side,f.name)} /></td>
                 <td><button class="name" disabled={!ready} title={f.name} onclick={()=>f.kind==='directory'?navigate(side,join(p.path,f.name)):toggle(side,f.name)}>
                   {#if f.kind==='directory'}<span aria-hidden="true">▸ </span>{/if}{f.name}</button></td>
-                <td>{f.kind==='directory'?'—':bytes(f.size)}</td><td>{kinds[f.kind]}</td>
+                <td>{f.kind==='directory'?'—':bytes(f.size, byteUnits)}</td><td>{kindLabels[f.kind]}</td>
                 <td>{f.mode===null?'—':f.mode.toString(8).padStart(3,'0')}</td>
                 <td>{f.modified===null?'—':new Date(f.modified*1000).toLocaleString()}</td>
               </tr>
             {/each}</tbody>
           </table>
-          {#if p.path && !p.error && !visible.length}<p>Каталог пуст</p>{/if}
+          {#if p.path && !p.error && !visible.length}<p>{t('sftp.emptyDir')}</p>{/if}
         </div>
-        <div class="foot"><small>Выбрано {p.selection.length} из {visible.length}</small>
-          <button disabled={!ready || !p.selection.length || !panels[other(side)].path} onclick={()=>transfer(side)}>{side==='local'?'Загрузить →':'← Скачать'}</button>
+        <div class="foot"><small>{t('sftp.selected', { selected: p.selection.length, total: visible.length })}</small>
+          <button disabled={!ready || !p.selection.length || !panels[other(side)].path} onclick={()=>transfer(side)}>{side==='local'?t('sftp.upload'):t('sftp.download')}</button>
         </div>
       </section>
     {/each}
@@ -240,23 +244,25 @@
   {#if edit}
     <form class="prompt" onsubmit={e=>{e.preventDefault();submit()}}>
       {#if edit.type==='delete'}
-        <strong>Удалить {edit.names.length===1?'«'+edit.names[0]+'»':edit.names.length+' объектов'} {edit.side==='local'?'локально':'на сервере'} вместе с содержимым?</strong>
+        <strong>{edit.names.length===1
+          ? t('sftp.deleteOne', { name: edit.names[0], where: edit.side==='local'?t('sftp.here'):t('sftp.there') })
+          : t('sftp.deleteMany', { count: edit.names.length, where: edit.side==='local'?t('sftp.here'):t('sftp.there') })}</strong>
       {:else}
-        <label>{edit.type==='mkdir'?'Имя новой папки':'Новое имя'} <input bind:value={input} required /></label>
+        <label>{edit.type==='mkdir'?t('sftp.newFolder'):t('sftp.newName')} <input bind:value={input} required /></label>
       {/if}
-      <button type="button" onclick={()=>edit=undefined}>Отмена</button>
-      <button class:danger={edit.type==='delete'} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?'Удалить':edit.type==='mkdir'?'Создать':'Переименовать'}</button>
+      <button type="button" onclick={()=>edit=undefined}>{t('app.cancel')}</button>
+      <button class:danger={edit.type==='delete'} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?t('sftp.delete'):edit.type==='mkdir'?t('sftp.create'):t('sftp.rename')}</button>
     </form>
   {:else if conflict}
-    <div class="prompt" role="alert"><strong>Заменить существующий файл «{conflict.path}»?</strong><button onclick={()=>answer(false)}>Отмена</button><button onclick={()=>answer(true)}>Заменить</button></div>
+    <div class="prompt" role="alert"><strong>{t('sftp.replace', { name: conflict.path })}</strong><button onclick={()=>answer(false)}>{t('app.cancel')}</button><button onclick={()=>answer(true)}>{t('sftp.replaceYes')}</button></div>
   {:else if status}
     <div class="progress" role="status">
       <span>{progress?progress.path:status}</span>
-      {#if progress}<progress max={Math.max(progress.total,1)} value={progress.done}></progress><small>{bytes(progress.done)} / {bytes(progress.total)} · {bytes(progress.speed)}/с</small>{/if}
-      {#if busy && id!==undefined}<button onclick={()=>control({type:'cancel',op}).catch(e=>error=String(e))}>Отмена</button>{/if}
+      {#if progress}<progress max={Math.max(progress.total,1)} value={progress.done}></progress><small>{bytes(progress.done, byteUnits)} / {bytes(progress.total, byteUnits)} · {bytes(progress.speed, byteUnits)}{t('sftp.perSecond')}</small>{/if}
+      {#if busy && id!==undefined}<button onclick={()=>control({type:'cancel',op}).catch(e=>error=String(e))}>{t('app.cancel')}</button>{/if}
     </div>
   {/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if error}<p class="error" role="alert">{backend(error)}</p>{/if}
 </div>
 
 <style>

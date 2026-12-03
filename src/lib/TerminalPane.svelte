@@ -1,13 +1,17 @@
 <script lang="ts">
-  // One SSH tab. The pane is never unmounted while its tab is open, so xterm keeps the
-  // session's scrollback in memory; hidden tabs are hidden with `display:none`.
+  // Одна вкладка терминала: SSH-сессия или локальная оболочка. Компонент ничего не знает
+  // о вкладках и раскладке — в 0.8 разделение покажет несколько таких панелей рядом.
+  // Панель не размонтируется, пока открыта вкладка: xterm хранит буфер прокрутки,
+  // скрытые вкладки скрываются через `display:none`.
   import { onMount } from 'svelte';
   import { invoke, Channel } from '@tauri-apps/api/core';
   import type { Terminal } from '@xterm/xterm';
+  import { backend, failure, t } from './i18n/index.svelte';
   import '@xterm/xterm/css/xterm.css';
 
-  let { tabId, host, locked = false, visible = false, onState }: {
+  let { tabId, kind = 'ssh', host, locked = false, visible = false, onState }: {
     tabId: number;
+    kind?: 'ssh' | 'local';
     host: string;
     locked?: boolean;
     visible?: boolean;
@@ -15,14 +19,28 @@
   } = $props();
 
   let viewport: HTMLDivElement;
-  let status = $state('Подключение...');
+  let phase = $state<'connecting' | 'running' | 'locked' | 'exited'>('connecting');
+  let exitCode = $state<number | null>(null);
+  // Текст от OpenSSH или бэкенда, который пока не удалось отправить ввод.
+  let notice = $state('');
   let warning = $state('');
   let activeTerminal: Terminal | undefined;
-  let ended = false;
   let fitAddon: { fit(): void } | undefined;
   let terminal: Terminal | undefined;
   let sessionId: number | undefined;
   let disposed = false;
+  let ended = false;
+  let fitTimer: number | undefined;
+  // Размер, о котором знает PTY: повторные запросы не отправляются.
+  let sent = { cols: 0, rows: 0 };
+
+  const title = $derived(kind === 'local' ? t('tabs.terminal') : t('term.sshTitle', { host }));
+  const status = $derived(
+    phase === 'connecting' ? t('term.connecting')
+      : phase === 'locked' ? t('term.locked')
+      : phase === 'exited' ? t('term.exited', { code: exitCode ?? 255 })
+      : t('term.running')
+  );
 
   const emit = (state: 'connected' | 'exited', code: number | null) => onState?.(tabId, state, code);
 
@@ -34,21 +52,39 @@
       // Reset also drops the scrollback so no server output remains readable.
       term.reset();
       term.options.disableStdin = true;
-      status = 'Заблокировано';
-    } else if (!ended) {
+      if (!ended) phase = 'locked';
+    } else if (!ended && sessionId !== undefined) {
       term.options.disableStdin = false;
-      status = 'SSH-сессия запущена';
+      phase = 'running';
     }
   });
 
-  // A hidden tab has no measurable size; fit it when it is shown.
+  // Подгонка xterm и PTY: скрытая вкладка не имеет размера, поэтому её не трогаем —
+  // иначе удалённая оболочка получит терминал в одну строку.
   async function refit() {
-    if (disposed || ended || locked || !fitAddon || sessionId === undefined || !terminal) return;
+    if (disposed || ended || locked || !visible || !fitAddon || sessionId === undefined || !terminal) return;
     fitAddon.fit();
-    await invoke('terminal_resize', { id: sessionId, cols: terminal.cols, rows: terminal.rows }).catch(console.error);
+    if (terminal.cols === sent.cols && terminal.rows === sent.rows) return;
+    sent = { cols: terminal.cols, rows: terminal.rows };
+    await invoke('terminal_resize', { id: sessionId, cols: terminal.cols, rows: terminal.rows }).catch(() => {});
   }
+
+  // Перетаскивание разделителя и изменение окна дают десятки событий: PTY меняет
+  // размер не чаще, чем xterm успевает пересчитать, и соединение не страдает.
+  function scheduleFit() {
+    if (fitTimer !== undefined) return;
+    fitTimer = window.setTimeout(() => {
+      fitTimer = undefined;
+      void refit();
+    }, 40);
+  }
+
+  // Показанная вкладка получает фокус: ввод продолжается без лишнего клика.
   $effect(() => {
-    if (visible && activeTerminal && !ended && !locked) void refit();
+    if (visible && activeTerminal && !locked && !ended) {
+      void refit();
+      activeTerminal.focus();
+    }
   });
 
   type TerminalEvent =
@@ -57,24 +93,23 @@
 
   onMount(() => {
     let observer: ResizeObserver | undefined;
-    let id: number | undefined;
     let queue = Promise.resolve();
 
     const inputLimit = 65536;
     let queuedInput = 0;
     const encoder = new TextEncoder();
 
-      function send(text: string) {
-      const target = id;
+    function send(text: string) {
+      const target = sessionId;
       if (target === undefined || disposed || ended || locked) return;
 
       if (text.length > inputLimit - queuedInput) {
-        status = 'Ввод не отправлен: очередь превышает 64 КиБ';
+        notice = t('term.inputDropped');
         return;
       }
       const data = encoder.encode(text);
       if (data.length > inputLimit - queuedInput) {
-        status = 'Ввод не отправлен: очередь превышает 64 КиБ';
+        notice = t('term.inputDropped');
         return;
       }
       queuedInput += data.length;
@@ -87,7 +122,7 @@
           });
         }
       }).catch(e => {
-        if (!disposed && !ended) status = String(e);
+        if (!disposed && !ended) notice = backend(String(e));
       }).finally(() => { queuedInput -= data.length; });
     }
 
@@ -137,14 +172,15 @@
           term.write(new Uint8Array(event.data), () => {
             if (disposed) return;
             void invoke('terminal_ack', { id: event.id, sequence: event.sequence }).catch(e => {
-              status = String(e);
+              notice = backend(String(e));
               void invoke('terminal_close', { id: event.id }).catch(console.error);
             });
           });
         } else {
           ended = true;
+          exitCode = event.code;
           term.options.disableStdin = true;
-          status = `Сессия завершена (${event.code})`;
+          phase = 'exited';
           emit('exited', event.code);
         }
       };
@@ -152,7 +188,7 @@
       term.onData(send);
 
       const opened = await invoke<number>('terminal_open', {
-        host, generation,
+        kind, host, generation,
         cols: term.cols,
         rows: term.rows,
         channel
@@ -163,32 +199,33 @@
         return;
       }
 
-      id = opened;
       sessionId = opened;
+      sent = { cols: term.cols, rows: term.rows };
 
       if (locked) {
-        status = 'Заблокировано';
+        phase = 'locked';
         term.options.disableStdin = true;
       } else if (!ended) {
-        status = 'SSH-сессия запущена';
         term.options.disableStdin = false;
+        phase = 'running';
         if (visible) term.focus();
         emit('connected', null);
       }
 
-      observer = new ResizeObserver(() => { void refit(); });
+      observer = new ResizeObserver(scheduleFit);
       observer.observe(viewport);
     }
 
     start().catch(e => {
       if (!disposed) {
-        status = String(e);
+        notice = failure(e);
         emit('exited', null);
       }
     });
 
     return () => {
       disposed = true;
+      if (fitTimer !== undefined) window.clearTimeout(fitTimer);
       observer?.disconnect();
       terminal?.dispose();
       activeTerminal = undefined;
@@ -199,17 +236,20 @@
     };
   });
 
-  // Local forwarding conflicts are reported before the session opens; the session
-  // itself still starts and OpenSSH prints its own message in the terminal.
+  // Конфликт локальных портов проверяется до открытия сессии: сама сессия всё равно
+  // стартует, а OpenSSH печатает своё сообщение в терминале.
   $effect(() => {
-    if (!host) return;
+    if (!host || kind !== 'ssh') return;
     let cancelled = false;
     void invoke<Array<{ rule: string; bind: string; port: number }>>('terminal_forwardings', { alias: host })
       .then(conflicts => {
-        if (cancelled || !conflicts.length) return;
-        const ports = [...new Set(conflicts.map(c => c.port))].join(', ');
-        warning = `Локальный порт ${ports} уже занят — проброс не запустится: ` +
-          conflicts.map(c => c.rule).join('; ');
+        if (cancelled) return;
+        warning = conflicts.length
+          ? t('term.portBusy', {
+              ports: [...new Set(conflicts.map(c => c.port))].join(', '),
+              rules: conflicts.map(c => c.rule).join('; ')
+            })
+          : '';
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -218,8 +258,8 @@
 
 <div class="terminal-panel" class:hidden-tab={!visible}>
   <div class="terminal-header">
-    <strong>SSH / {host}</strong>
-    <span class:warning={!!warning}>{warning || status}</span>
+    <strong>{title}</strong>
+    <span class:warning={!!(warning || notice)}>{notice || status}</span>
   </div>
   {#if warning}
     <div class="forwarding-note" role="status">{warning}</div>
@@ -232,8 +272,7 @@
     display: flex;
     flex-direction: column;
     flex: 1 1 0;
-    min-height: 180px;
-    margin-top: 20px;
+    min-height: 120px;
     background: #202020;
     border: 1px solid #454545;
     border-radius: 16px;
@@ -247,19 +286,24 @@
     display: flex;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px 16px;
+    padding: 8px 16px;
     background: #303030;
     font-size: 12px;
     color: #bcbcbc;
   }
-  .terminal-header .warning { color: #d5b66a; }
+  .terminal-header span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .terminal-header .warning { color: #e3c57a; }
 
   .forwarding-note {
     flex-shrink: 0;
     padding: 8px 16px;
     background: #2a251c;
     border-bottom: 1px solid #454545;
-    color: #d5b66a;
+    color: #e3c57a;
     font-size: 11px;
     line-height: 1.45;
   }

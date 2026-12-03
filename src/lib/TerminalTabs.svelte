@@ -1,16 +1,19 @@
 <script lang="ts">
-  // The tab strip is always visible above the right panel: SSH sessions outlive any
-  // navigation between servers, Dashboard, SFTP and Settings.
-  import type { Tab } from './terminal-tabs';
+  // Полоса вкладок над правой панелью: SSH-сессии и локальные терминалы живут здесь
+  // дольше любой навигации между серверами, Dashboard, SFTP и настройками.
+  import { t } from './i18n/index.svelte';
+  import { customTitle, type Tab } from './terminal-tabs';
 
-  let { tabs, activeId, canOpen, onClose, onActivate, onRename, onOpen }: {
+  let { tabs, activeId, canOpen, canOpenLocal = canOpen, onClose, onActivate, onRename, onOpen, onOpenLocal }: {
     tabs: Tab[];
     activeId: number | null;
     canOpen: boolean;
+    canOpenLocal?: boolean;
     onClose: (id: number) => void;
     onActivate: (id: number) => void;
     onRename: (id: number, title: string) => void;
     onOpen: () => void;
+    onOpenLocal: () => void;
   } = $props();
 
   let editing = $state<number | null>(null);
@@ -18,7 +21,7 @@
 
   function beginRename(tab: Tab) {
     editing = tab.id;
-    draft = tab.title;
+    draft = customTitle(tab) ?? '';
   }
 
   function commitRename(tab: Tab) {
@@ -28,39 +31,45 @@
 
   const indicator = (tab: Tab): string =>
     tab.state === 'connected' ? '●' : tab.state === 'exited' ? '○' : '◌';
+  // Локальная оболочка называется в интерфейсе; пользовательское имя важнее.
+  const title = (tab: Tab): string =>
+    customTitle(tab) ?? t('tabs.localTitle', { shell: tab.host });
+  const stateLabel = (tab: Tab): string =>
+    tab.state === 'connected' ? t('tabs.active') : tab.state === 'exited' ? t('tabs.exited') : t('tabs.connecting');
 </script>
 
 {#if tabs.length}
-  <div class="tabs" role="tablist" aria-label="SSH-сессии">
+  <div class="tabs" role="tablist" aria-label={t('tabs.list')}>
     {#each tabs as tab (tab.id)}
-      <div class="tab" class:active={tab.id === activeId} class:exited={tab.state === 'exited'}
+      <div class="tab" class:local={tab.kind === 'local'} class:active={tab.id === activeId} class:exited={tab.state === 'exited'}
         role="tab" aria-selected={tab.id === activeId} tabindex="0"
         onkeydown={e => { if (e.key === 'Enter') onActivate(tab.id); }}>
         <span class="dot" class:connected={tab.state === 'connected'}
-          class:exited={tab.state === 'exited'} title={tab.state === 'connected' ? 'Сессия активна' : tab.state === 'exited' ? 'Сессия завершена' : 'Подключение'}
+          class:exited={tab.state === 'exited'} title={stateLabel(tab)}
           aria-hidden="true">{indicator(tab)}</span>
         {#if editing === tab.id}
-          <input class="rename" bind:value={draft} maxlength="64" aria-label="Имя вкладки"
+          <input class="rename" bind:value={draft} maxlength="64" aria-label={t('tabs.renameLabel')}
             onkeydown={e => {
               if (e.key === 'Enter') { e.preventDefault(); commitRename(tab); }
               if (e.key === 'Escape') { editing = null; }
             }}
             onblur={() => commitRename(tab)} />
         {:else}
-          <button class="title" title={`${tab.host} · двойной клик — переименовать`}
+          <button class="title" title={t('tabs.renameHint', { host: tab.host })}
             onclick={() => onActivate(tab.id)} ondblclick={() => beginRename(tab)}>
-            {tab.title}
+            {title(tab)}
           </button>
         {/if}
-        <button class="close" title="Закрыть вкладку" aria-label={`Закрыть ${tab.title}`}
+        <button class="close" title={t('tabs.close')} aria-label={t('tabs.closeNamed', { title: title(tab) })}
           onclick={e => { e.stopPropagation(); onClose(tab.id); }}>×</button>
       </div>
     {/each}
   </div>
 {/if}
-<button class="new" onclick={onOpen} title="Открыть SSH-вкладку для выбранного сервера" disabled={!canOpen}>
-  + SSH
-</button>
+<div class="open">
+  <button class="new" onclick={onOpen} title={t('tabs.openSsh')} disabled={!canOpen}>{t('tabs.openSshShort')}</button>
+  <button class="new" onclick={onOpenLocal} title={t('tabs.openLocal')} disabled={!canOpenLocal}>{t('tabs.openLocalShort')}</button>
+</div>
 
 <style>
   .tabs {
@@ -92,6 +101,8 @@
     border: 0; padding: 0; background: transparent; color: inherit; font: inherit;
     max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .tab.local .dot { color: var(--muted); }
+  .tab.local.active .dot { color: var(--accent); }
   .rename {
     font: inherit; color: var(--text); background: var(--panel);
     border: 1px solid var(--accent); border-radius: 8px; padding: 2px 6px; width: 150px;
@@ -101,9 +112,8 @@
     font-size: 15px; line-height: 1; border-radius: 8px;
   }
   .close:hover { color: var(--error); filter: none; }
+  .open { display: flex; gap: 6px; flex-shrink: 0; margin-bottom: 12px; }
   .new {
-    align-self: flex-start;
-    margin-bottom: 12px;
     font-size: 11px;
     padding: 5px 11px;
     border-radius: 12px;

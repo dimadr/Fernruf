@@ -3,6 +3,8 @@ mod auth;
 #[cfg(unix)]
 mod backup;
 mod history;
+#[cfg(unix)]
+mod host_setup;
 mod host_error;
 mod local;
 mod metrics;
@@ -122,6 +124,20 @@ pub fn run() {
             ssh_config::ssh_aliases,
             ssh_config::ssh_host_details,
             ssh_config::terminal_forwardings,
+            #[cfg(unix)]
+            host_setup::ssh_keys,
+            #[cfg(unix)]
+            host_setup::ssh_key_generate,
+            #[cfg(unix)]
+            host_setup::ssh_public_key,
+            #[cfg(unix)]
+            host_setup::ssh_host_preview,
+            #[cfg(unix)]
+            host_setup::ssh_host_save,
+            #[cfg(unix)]
+            host_setup::ssh_host_test,
+            #[cfg(unix)]
+            host_setup::ssh_host_accept,
             metrics::ssh_metrics,
             history::history_series,
             history::history_set_retention,
@@ -147,6 +163,7 @@ pub fn run() {
             backup::backup_import,
             terminal::terminal_generation,
             terminal::terminal_ack,
+            terminal::terminal_shell,
             terminal::terminal_open,
             terminal::terminal_write,
             terminal::terminal_resize,

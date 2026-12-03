@@ -9,6 +9,7 @@ import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
+import pkg from "./package.json";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
@@ -24,6 +25,8 @@ export default defineConfig(() => ({
   //
   // 1. prevent Vite from obscuring rust errors
   clearScreen: false,
+  // Единственный источник версии для интерфейса (badge в настройках).
+  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
     port: 1420,

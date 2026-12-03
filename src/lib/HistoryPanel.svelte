@@ -1,13 +1,17 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { rate, trace, type Metric, type Series } from './history';
+  import { backend, t } from './i18n/index.svelte';
+  import type { MessageKey } from './i18n/messages';
 
   let { host, revision, warning }: { host: string; revision: number; warning?: string } = $props();
-  const periods = [[1, '1 час'], [24, '24 часа'], [168, '7 дней'], [720, '30 дней']] as const;
-  const charts: { title: string; keys: Metric[] }[] = [
-    { title: 'CPU', keys: ['cpu'] }, { title: 'RAM', keys: ['ram'] },
-    { title: 'Disk', keys: ['disk'] }, { title: 'Network', keys: ['net_rx', 'net_tx'] }
+  // Подписи — ключи переводов: график перерисовывается на языке интерфейса.
+  const periods = [[1, 'history.hour'], [24, 'history.hours24'], [168, 'history.days7'], [720, 'history.days30']] as const;
+  const charts: { title: MessageKey; keys: Metric[] }[] = [
+    { title: 'card.cpu', keys: ['cpu'] }, { title: 'card.ram', keys: ['ram'] },
+    { title: 'card.disk', keys: ['disk'] }, { title: 'history.network', keys: ['net_rx', 'net_tx'] }
   ];
+  const rateUnits = $derived(t('unit.rate').split('|'));
   let hours = $state(1);
   let saved = $state<{host: string; hours: number; data: Series}>();
   let series = $derived(saved?.host === host && saved.hours === hours ? saved.data : undefined);
@@ -46,35 +50,35 @@
   let networkMax = $derived(Math.max(1,...(series?.points.map(p => Math.max(p.net_rx ?? 0, p.net_tx ?? 0)) ?? [])));
 </script>
 
-<section class="history" aria-label={'История мониторинга ' + host}>
+<section class="history" aria-label={t('history.title', { host })}>
   <div class="controls">
-    <div class="periods" aria-label="Период графика">
+    <div class="periods" aria-label={t('history.period')}>
       {#each periods as [value, label]}
-        <button aria-pressed={hours === value} onclick={() => hours = value}>{label}</button>
+        <button aria-pressed={hours === value} onclick={() => hours = value}>{t(label)}</button>
       {/each}
     </div>
-    <label title="Срок хранения для всех серверов. Более старые записи удаляются автоматически.">Хранение
-      <select aria-label="Срок хранения истории" disabled={saving || !series} value={series?.retention}
+    <label title={t('history.retentionHint')}>{t('history.retention')}
+      <select aria-label={t('history.retentionLabel')} disabled={saving || !series} value={series?.retention}
         onchange={e => retain(e.currentTarget)}>
-        {#each [7,30,90] as days}<option value={days}>{days} дней</option>{/each}
+        {#each [7,30,90] as days}<option value={days}>{t('history.days', { n: days })}</option>{/each}
       </select>
     </label>
   </div>
-  {#if error || warning}<p class="error" role="alert">{error || warning}</p>{/if}
+  {#if error || warning}<p class="error" role="alert">{backend(error || warning || '')}</p>{/if}
   {#if series?.points.some(p => p.cpu !== null)}
     <div class="plots">
       {#each charts as chart}
         {@const net = chart.keys.length === 2}
         {@const max = net ? networkMax : 100}
         <article>
-          <div class="caption"><h2>{chart.title}</h2>
+          <div class="caption"><h2>{t(chart.title)}</h2>
             {#if net}<small><i></i>RX <i class="tx"></i>TX</small>{:else}<small>%</small>{/if}
           </div>
           {#if net && !series.points.some(p => p.net_rx !== null || p.net_tx !== null)}
-            <p class="unavailable">Нет сетевых измерений</p>
+            <p class="unavailable">{t('history.noNetwork')}</p>
           {:else}
           <div class="graph">
-            <div class="scale"><span>{net ? rate(max) : '100'}</span><span>0</span></div>
+            <div class="scale"><span>{net ? rate(max, rateUnits) : '100'}</span><span>0</span></div>
             <svg viewBox="0 0 360 86" preserveAspectRatio="none" role="img" aria-label={chart.title + ', ' + host}>
               <path class="grid" d="M0 4H360 M0 43H360 M0 82H360" />
               {#each chart.keys as key}
@@ -83,11 +87,11 @@
             </svg>
           </div>
           {/if}
-          <div class="axis" title="Последнее успешное измерение в каждом интервале"><span>{time(series.start)}</span><span>{time(series.end)}</span></div>
+          <div class="axis" title={t('history.lastOk')}><span>{time(series.start)}</span><span>{time(series.end)}</span></div>
         </article>
       {/each}
     </div>
-  {:else if !error}<p class="empty">{series ? 'За этот период измерений нет' : 'Загрузка истории…'}</p>{/if}
+  {:else if !error}<p class="empty">{series ? t('history.empty') : t('history.loading')}</p>{/if}
 </section>
 
 <style>

@@ -553,7 +553,7 @@ pub struct KeyCandidate {
     pub has_public: bool,
 }
 
-fn candidates(home: &Path) -> Result<Vec<KeyCandidate>, String> {
+pub(crate) fn candidates(home: &Path) -> Result<Vec<KeyCandidate>, String> {
     let home = home.canonicalize().map_err(|error| error.to_string())?;
     let dir = home.join(".ssh");
     let mut result = Vec::new();

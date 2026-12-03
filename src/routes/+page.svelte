@@ -9,10 +9,16 @@
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
   import TerminalTabs from '../lib/TerminalTabs.svelte';
+  import TerminalArea from '../lib/TerminalArea.svelte';
+  import NewHostDialog from '../lib/NewHostDialog.svelte';
   import Sidebar from '../lib/Sidebar.svelte';
+  import Dialog from '../lib/ui/Dialog.svelte';
+  import { backend, t } from '../lib/i18n/index.svelte';
+  import { readSidebarColor, sidebarColorKey, sidebarStyle } from '../lib/appearance';
+  import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
-  import { activateTab, closeTab, emptyTabs, openTab, renameTab, setTabState, TAB_MAX, type Tabs } from '../lib/terminal-tabs';
+  import { activateTab, closeTab, customTitle, emptyTabs, openTab, renameTab, setTabState, TAB_MAX, type Tabs } from '../lib/terminal-tabs';
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
@@ -28,6 +34,15 @@
   let collapsed = $state(false);
   let terminalVisible = $state(false);
   let sftpHost = $state('');
+  // Рабочая область: пропорции мониторинга и терминала, развёрнутый терминал.
+  let layout = $state<TerminalLayout>(defaultLayout());
+  // Цвет левой панели (HEX) или null для стандартного цвета темы.
+  let sidebarColor = $state<string | null>(null);
+  let newHostOpen = $state(false);
+  // Имя системной оболочки для заголовков локальных терминалов.
+  let shell = '';
+  // Алиас, который станет выбранным после перечитывания SSH config.
+  let selectAfterImport = '';
   // SSH tabs are independent of the selected server and of the current view.
   let tabs = $state<Tabs>(emptyTabs());
   let org = $state<Organisation>(emptyOrganisation());
@@ -82,6 +97,23 @@
   const states = new SvelteMap<string, HostState>();
   let tabList = $derived(tabs.order.map(id => tabs.byId[id]));
   let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
+  // Терминал показан только в Dashboard-виде: настройки, SFTP и история его скрывают, сессии живут.
+  let showTerminal = $derived(terminalVisible && !!activeTab && !settingsVisible && !sftpHost && !(historyVisible && selected));
+  let monitorVisible = $derived(monitorShown(layout, enabled.size > 0));
+  const tabTitle = (tab: NonNullable<typeof activeTab>) => customTitle(tab) ?? t('tabs.localTitle', { shell: tab.host });
+  let heading = $derived(
+    settingsVisible ? t('header.settings')
+      : sftpHost ? 'SFTP'
+      : showTerminal && activeTab ? tabTitle(activeTab)
+      : historyVisible ? t('header.history')
+      : selected || t('header.dashboard'));
+  let headingHint = $derived(
+    settingsVisible ? t('header.settingsHint')
+      : sftpHost ? sftpHost
+      : showTerminal && activeTab ? t('header.tabsCount', { host: activeTab.host, count: tabs.order.length })
+      : historyVisible ? selected
+      : selected ? t('header.selectedHint')
+      : t('header.infrastructure'));
 
   // Search never changes the source data: it only narrows what is shown.
   let filtered = $derived(search(servers, hostDetails, org, query));
@@ -114,13 +146,18 @@
         try {
           const saved = await invoke<{state_token: string | null; state: SyncedState}>('sync_status');
           if (monitor && saved.state_token && saved.state_token !== stateToken) {
-            if (!applySynced(saved.state, saved.state_token, true)) storageError = 'Два окна изменили настройки. Откройте настройки синхронизации.';
+            if (!applySynced(saved.state, saved.state_token, true)) storageError = t('page.twoWindows');
           }
         } catch { /* Settings retries local recovery before it can submit another snapshot. */ }
       }
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
         if (!selected) historyVisible = false;
+      }
+      // Сервер, только что сохранённый в SSH config, сразу становится выбранным.
+      if (selectAfterImport && servers.includes(selectAfterImport)) {
+        selected = selectAfterImport;
+        selectAfterImport = '';
       }
     } catch (e) {
       importError = String(e);
@@ -139,12 +176,14 @@
       syncBase = readView(receipt?.syncBase);
       light = localStorage.getItem('theme') === 'light';
       org = readOrganisation(localStorage.getItem(organisationKey));
+      layout = readLayout(localStorage.getItem(layoutKey));
+      sidebarColor = readSidebarColor(localStorage.getItem(sidebarColorKey));
       localSettingsReady = true;
       for (const host of prefs.enabled) {
         const sample = readSample(localStorage.getItem(sampleKey(host)));
         if (sample) states.set(host, { ...info(host), ...sample });
       }
-    } catch { storageError = 'Локальные настройки недоступны'; }
+    } catch { storageError = t('page.storageUnavailable'); }
     servers = [...prefs.manual];
     monitor = new DashboardMonitor(collect, (host, error) => {
       const next = failure(info(host), error);
@@ -211,7 +250,7 @@
     if (!next) return;
     org = next;
     try { localStorage.setItem(organisationKey, JSON.stringify(next)); }
-    catch { storageError = 'Не удалось сохранить группы и избранное'; }
+    catch { storageError = t('page.saveOrganisation'); }
   }
 
   function applySyncedOrganisation(state: SyncedState) {
@@ -236,7 +275,7 @@
       syncBase = base;
       storageError = '';
       return true;
-    } catch { storageError = 'Не удалось сохранить настройки мониторинга'; return false; }
+    } catch { storageError = t('page.saveMonitoring'); return false; }
   }
 
   function setIntervalSeconds(value: number) {
@@ -252,7 +291,7 @@
     save();
     if (disable) {
       try { localStorage.removeItem(sampleKey(host)); }
-      catch { storageError = 'Не удалось удалить сохранённые метрики'; }
+      catch { storageError = t('page.removeSample'); }
     }
     configureMonitor();
   }
@@ -480,7 +519,7 @@
     states.set(host, { state: 'ok', ...sample });
     if (enabled.has(host)) {
       try { localStorage.setItem(sampleKey(host), JSON.stringify(sample)); }
-      catch { storageError = 'Не удалось сохранить последние метрики'; }
+      catch { storageError = t('page.saveSample'); }
     }
     setLocked(host, false);
   }
@@ -530,7 +569,7 @@
   function openTerminal(host: string) {
     if (!servers.includes(host)) return;
     const next = openTab(tabs, host);
-    if (!next) { storageError = `Открыто максимум вкладок (${TAB_MAX}). Закройте одну из них.`; return; }
+    if (!next) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
     storageError = '';
     tabs = next;
     terminalVisible = true;
@@ -559,6 +598,66 @@
     if (wasActive && tabs.order.length === 0) terminalVisible = false;
   }
 
+  // Отмена закрытия возвращает к терминалу, с которым работал пользователь.
+  function cancelClose() {
+    const pending = closingTab === null ? null : tabs.byId[closingTab];
+    closingTab = null;
+    if (pending) tabs = activateTab(tabs, pending.id);
+    terminalVisible = true;
+    settingsVisible = false;
+    sftpHost = '';
+    historyVisible = false;
+  }
+
+  // Локальный терминал: системная оболочка пользователя, без сервера и SSH.
+  async function openLocalTerminal() {
+    if (!shell) {
+      try { shell = await invoke<string>('terminal_shell'); }
+      catch (e) { storageError = backend(String(e)); return; }
+    }
+    const next = openTab(tabs, shell, { kind: 'local' });
+    if (!next) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
+    storageError = '';
+    tabs = next;
+    terminalVisible = true;
+    settingsVisible = false;
+    sftpHost = '';
+    historyVisible = false;
+  }
+
+  // ---- Рабочая область: мониторинг над терминалом ----------------------------
+  function toggleMonitor() {
+    // Развёрнутый терминал сначала возвращается к пропорциям пользователя.
+    layout = { ...layout, size: 'split', monitor: !monitorVisible };
+  }
+  function toggleMaximize() {
+    layout = { ...layout, size: layout.size === 'full' ? 'split' : 'full' };
+  }
+  function collapseTerminal() {
+    applyPanel(closeView(panel()));
+  }
+
+  // Раскладка и цвет панели — локальные настройки: действуют сразу и не синхронизируются.
+  $effect(() => {
+    try { localStorage.setItem(layoutKey, writeLayout(layout)); } catch { /* Storage is optional. */ }
+  });
+  $effect(() => {
+    try {
+      if (sidebarColor) localStorage.setItem(sidebarColorKey, sidebarColor);
+      else localStorage.removeItem(sidebarColorKey);
+    } catch { /* Storage is optional. */ }
+  });
+
+  function setSidebarColor(next: string | null) {
+    sidebarColor = next;
+  }
+
+  // Запись сохранена в SSH config: список серверов перечитывается, новый алиас выбирается.
+  function afterHostSaved(alias: string) {
+    selectAfterImport = alias;
+    void importServers();
+  }
+
   // Выбранная карточка прокручивается в видимую область Dashboard (Issue #3):
   // пользователь не должен искать выбранный сервер вручную.
   async function revealCard(host: string) {
@@ -569,53 +668,52 @@
   }
 
   function uptime(seconds: number) {
-    const days = Math.floor(seconds / 86400);
-    const hours = Math.floor(seconds % 86400 / 3600);
-    return `${days}d ${hours}h`;
+    return { days: Math.floor(seconds / 86400), hours: Math.floor(seconds % 86400 / 3600) };
   }
 </script>
 
 <div class="app" class:light class:collapsed inert={!!lockState?.locked}>
-  <aside>
+  <aside style={sidebarStyle(sidebarColor)}>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
       <button onclick={() => collapsed = !collapsed}
-        aria-label="Toggle sidebar">
+        aria-label={t('nav.toggleSidebar')} title={t('nav.toggleSidebar')}>
         {collapsed ? '»' : '«'}
       </button>
     </div>
 
     <button class="nav active"
       onclick={() => applyPanel(closeView(panel()))}>
-      {collapsed ? '▦' : '▦  Dashboard'}
+      {collapsed ? '▦' : t('nav.dashboard')}
     </button>
 
     {#if !collapsed}
-      <input placeholder="Поиск: имя, адрес, пользователь, группа" bind:value={query} aria-label="Поиск серверов" />
+      <input placeholder={t('nav.search')} bind:value={query} aria-label={t('nav.searchLabel')} />
       <Sidebar {servers} {org} {filtered} {selected} {collapsed} {query} {info}
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} />
 
-      <input placeholder="SSH-алиас" bind:value={alias} />
-      <button onclick={addServer}>+ Добавить</button>
+      <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
+      <button onclick={addServer}>{t('nav.add')}</button>
+      <button onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</button>
       <button disabled={importing || terminalVisible}
-        onclick={importServers}>Обновить список</button>
+        onclick={importServers}>{t('nav.refresh')}</button>
       {#if importError}
-        <small>{importError}</small>
+        <small>{backend(importError)}</small>
       {/if}
     {/if}
 
-    {#if storageError}<small role="alert">{storageError}</small>{/if}
+    {#if storageError}<small role="alert">{backend(storageError)}</small>{/if}
     <div class="bottom">
       {#if lockState?.configured}
         <button disabled={!!lockState?.locked} onclick={lockNow}>
-          {collapsed ? '🔒' : '🔒 Заблокировать'}
+          {collapsed ? '🔒' : t('nav.lock')}
         </button>
       {/if}
       <button class:active={settingsVisible} onclick={openSettings}>
-        {collapsed ? '⚙' : '⚙ Настройки'}
+        {collapsed ? '⚙' : t('nav.settings')}
       </button>
-      <button onclick={toggleTheme} aria-label="Toggle theme">
-        {collapsed ? '◐' : light ? '◐ Тёмная тема' : '◐ Светлая тема'}
+      <button onclick={toggleTheme} aria-label={t('nav.toggleTheme')} title={t('nav.toggleTheme')}>
+        {collapsed ? '◐' : light ? t('nav.themeDark') : t('nav.themeLight')}
       </button>
     </div>
   </aside>
@@ -623,184 +721,190 @@
   <main>
     <header>
       <div>
-        <h1>{settingsVisible ? 'Настройки' : sftpHost ? 'SFTP' : terminalVisible ? (activeTab?.title ?? 'SSH') : historyVisible ? 'История' : selected || 'Dashboard'}</h1>
-        <small>
-          {settingsVisible ? 'Синхронизация между устройствами' : sftpHost || (terminalVisible ? `${activeTab?.host ?? ''} · ${tabs.order.length} вклад.` : historyVisible ? selected : selected ? 'Infrastructure · выбранный сервер' : 'Infrastructure')}
-        </small>
+        <h1>{heading}</h1>
+        <small>{headingHint}</small>
       </div>
 
       {#if settingsVisible}
-        <button disabled={settingsBusy} onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
-      {:else if sftpHost}
-        <button onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
-      {:else if terminalVisible}
-        <button onclick={() => refresh(selected)}>
-          Мониторинг
-        </button>
-        <button onclick={() => applyPanel(closeView(panel()))} title="Сессии остаются открытыми в фоне">
-          Свернуть терминал
-        </button>
-      {:else if historyVisible && selected}
-        <button onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
-      {:else}
-        <label class="interval">Интервал
-          <select aria-label="Интервал автоматического мониторинга" value={prefs.interval}
+        <button disabled={settingsBusy} onclick={() => applyPanel(closeView(panel()))}>{t('header.dashboard')}</button>
+      {:else if sftpHost || (historyVisible && selected)}
+        <button onclick={() => applyPanel(closeView(panel()))}>{t('header.dashboard')}</button>
+      {:else if !showTerminal}
+        <label class="interval">{t('header.interval')}
+          <select aria-label={t('header.intervalLabel')} value={prefs.interval}
             onchange={e => setIntervalSeconds(Number(e.currentTarget.value))}>
-            {#each intervals as seconds}<option value={seconds}>{seconds} с</option>{/each}
+            {#each intervals as seconds}<option value={seconds}>{t('header.seconds', { seconds })}</option>{/each}
           </select>
         </label>
         <button disabled={!selected || info(selected).busy}
           onclick={() => refresh(selected)}>
-          ↻ {selected || 'Обновить'}
+          ↻ {selected || t('header.refresh')}
         </button>
       {/if}
     </header>
 
     <!-- The tab strip is always visible: sessions outlive every navigation. -->
-    <TerminalTabs tabs={tabList} activeId={tabs.active} canOpen={!!selected && !!lockState && !lockState.locked}
-      onClose={requestCloseTab} onActivate={id => { tabs = activateTab(tabs, id); terminalVisible = true; settingsVisible = false; sftpHost = ''; historyVisible = false; }}
-      onRename={(id, title) => { tabs = renameTab(tabs, id, title); }} onOpen={() => openTerminal(selected)} />
+    <TerminalTabs tabs={tabList} activeId={tabs.active}
+      canOpen={!!selected && !!lockState && !lockState.locked} canOpenLocal={!!lockState && !lockState.locked}
+      onClose={requestCloseTab}
+      onActivate={id => { tabs = activateTab(tabs, id); settingsVisible = false; sftpHost = ''; historyVisible = false; terminalVisible = true; }}
+      onRename={(id, title) => { tabs = renameTab(tabs, id, title); }}
+      onOpen={() => openTerminal(selected)} onOpenLocal={() => void openLocalTerminal()} />
 
-    {#if settingsVisible}
-      <SettingsPanel {dashboard} apply={applySynced} {applyImport} bind:busy={settingsBusy} />
-    {:else if sftpHost}
-      {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
-    {:else if terminalVisible && activeTab}
-      <div class="terminal-area">
-        {#if info(activeTab.host).metrics}
-          {@const m = info(activeTab.host).metrics!}
-          <div class="summary">
-            CPU {m.cpu}% · RAM {m.ram}% · Disk {m.disk}%
+    <!-- Both halves stay mounted: navigation never unmounts a live terminal. -->
+    <TerminalArea bind:layout monitoringActive={enabled.size > 0} {showTerminal}>
+      {#snippet monitor()}
+        {#if settingsVisible}
+          <SettingsPanel {dashboard} apply={applySynced} {applyImport} bind:busy={settingsBusy}
+            sidebarColor={sidebarColor} onColor={setSidebarColor} />
+        {:else if sftpHost}
+          {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
+        {:else if historyVisible && selected}
+          <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
+        {:else}
+          <div class="cards" bind:this={cardsElement}>
+            {#each filtered as host (host)}
+              {@const h = info(host)}
+
+              <article class:chosen={selected === host} data-host={host}>
+                <div class="card-title">
+                  <i class:ok={h.state === 'ok'}
+                     class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
+                  <button class="host-title" title={t('card.historyOf', { host })}
+                    onclick={() => choose(host, paneView.history)}>{host}</button>
+                  <span class="status">
+                    {h.state === 'ok' ? t('card.online') :
+                      h.state === 'locked' ? t('card.locked') :
+                      h.state === 'offline' ? t('card.offline') : t('card.unknown')}
+                  </span>
+                </div>
+
+                <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? t('card.opensshHost')}</small>
+
+                <div class="actions">
+                  <button onclick={() => choose(host, paneView.terminal)}>{t('card.terminal')}</button>
+                  <button disabled={h.busy} onclick={() => check(host)}>{t('card.ssh')}</button>
+                  <button disabled={h.busy} onclick={() => refresh(host)}>{t('card.metrics')}</button>
+                  <button onclick={() => choose(host, paneView.history)}>{t('card.history')}</button>
+                  <button onclick={() => choose(host, paneView.sftp)}>{t('card.sftp')}</button>
+                </div>
+                <div class="monitor-controls">
+                  <label class="auto">
+                    <input type="checkbox" role="switch" checked={enabled.has(host)}
+                      aria-label={t('card.autoLabel', { host })} onchange={() => toggleMonitoring(host)} />
+                    {t('card.auto')}
+                  </label>
+                  <button class="unlock" class:concealed={!locked.has(host)}
+                    disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>{t('card.unlock')}</button>
+                </div>
+                {#if keyHost === host && locked.has(host)}
+                  <div class="actions">
+                    <select bind:value={key} aria-label={t('card.key')}>
+                      {#each keys as path}<option value={path}>{path}</option>{/each}
+                    </select>
+                    <button disabled={h.busy} onclick={() => unlockKey(host)}>{t('card.addKey')}</button>
+                    <button onclick={() => keyHost = ''}>{t('app.cancel')}</button>
+                  </div>
+                {/if}
+
+                {#each [t('card.cpu'), t('card.ram'), t('card.disk')] as label, index (label)}
+                  {@const value = index === 0 ? h.metrics?.cpu : index === 1 ? h.metrics?.ram : h.metrics?.disk}
+                  <div class="metric">
+                    <small>{label}</small>
+                    <progress max="100"
+                      value={Number(value ?? 0)}></progress>
+                    <span>
+                      {value === undefined ? '—' : value + '%'}
+                    </span>
+                  </div>
+                {/each}
+
+                <div class="details">
+                  <p title={h.metrics?.os}>{h.metrics ? `${t('card.uptime', uptime(h.metrics.uptime))} · ${h.metrics.os}` : t('card.noMetrics')}</p>
+                  <p>{h.metrics ? t('card.load', { load: h.metrics.load }) : ''}</p>
+                  <p>{h.updated ? t('card.updated', { when: new Date(h.updated).toLocaleString() }) : ''}</p>
+                  <p title={h.message} class:error={h.state === 'offline'} class:auth={h.state === 'locked'}>{h.message ? backend(h.message) : ''}</p>
+                </div>
+              </article>
+            {/each}
           </div>
         {/if}
-      </div>
-    {:else if historyVisible && selected}
-      <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
-    {:else}
-      <div class="cards" bind:this={cardsElement}>
-        {#each filtered as host (host)}
-          {@const h = info(host)}
+      {/snippet}
 
-          <article class:chosen={selected === host} data-host={host}>
-            <div class="card-title">
-              <i class:ok={h.state === 'ok'}
-                 class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
-              <button class="host-title" title={'История ' + host}
-                onclick={() => choose(host, paneView.history)}>{host}</button>
-              <span class="status">
-                {h.state === 'ok' ? 'Online' :
-                 h.state === 'locked' ? 'Locked' :
-                 h.state === 'offline' ? 'Offline' : 'Unknown'}
-              </span>
-            </div>
-
-            <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? 'OpenSSH host'}</small>
-
-            <div class="actions">
-              <button onclick={() => choose(host, paneView.terminal)}>Terminal</button>
-              <button disabled={h.busy} onclick={() => check(host)}>SSH</button>
-              <button disabled={h.busy} onclick={() => refresh(host)}>↻ Metrics</button>
-              <button onclick={() => choose(host, paneView.history)}>История</button>
-              <button onclick={() => choose(host, paneView.sftp)}>SFTP</button>
-            </div>
-            <div class="monitor-controls">
-              <label class="auto">
-                <input type="checkbox" role="switch" checked={enabled.has(host)}
-                  aria-label={`Автомониторинг ${host}`} onchange={() => toggleMonitoring(host)} />
-                Авто
-              </label>
-              <button class="unlock" class:concealed={!locked.has(host)}
-                disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>Разблокировать</button>
-            </div>
-            {#if keyHost === host && locked.has(host)}
-              <div class="actions">
-                <select bind:value={key} aria-label="Локальный SSH-ключ">
-                  {#each keys as path}<option value={path}>{path}</option>{/each}
-                </select>
-                <button disabled={h.busy} onclick={() => unlockKey(host)}>Добавить в локальный агент</button>
-                <button onclick={() => keyHost = ''}>Отмена</button>
-              </div>
+      {#snippet terminal()}
+        {#if showTerminal}
+          <div class="terminal-bar">
+            <strong>{heading}</strong>
+            {#if activeTab?.kind === 'ssh' && info(activeTab.host).metrics}
+              {@const m = info(activeTab.host).metrics!}
+              <span class="summary">{t('term.summary', { cpu: m.cpu, ram: m.ram, disk: m.disk })}</span>
             {/if}
+            <span class="gap"></span>
+            <button aria-pressed={monitorVisible} title={monitorVisible ? t('term.hideMonitor') : t('term.showMonitor')}
+              onclick={toggleMonitor}>{t('term.monitor')}</button>
+            <button aria-pressed={layout.size === 'full'} title={layout.size === 'full' ? t('term.restore') : t('term.maximize')}
+              onclick={toggleMaximize}>{layout.size === 'full' ? t('term.restore') : t('term.maximize')}</button>
+            <button title={t('term.collapseHint')} onclick={collapseTerminal}>{t('term.collapse')}</button>
+          </div>
+        {/if}
 
-            {#each [
-              ['CPU', h.metrics?.cpu],
-              ['RAM', h.metrics?.ram],
-              ['DISK', h.metrics?.disk]
-            ] as metric}
-              <div class="metric">
-                <small>{metric[0]}</small>
-                <progress max="100"
-                  value={Number(metric[1] ?? 0)}></progress>
-                <span>
-                  {metric[1] === undefined ? '—' : metric[1] + '%'}
-                </span>
-              </div>
-            {/each}
-
-            <div class="details">
-              <p title={h.metrics?.os}>{h.metrics ? `${uptime(h.metrics.uptime)} · ${h.metrics.os}` : 'Метрики не получены'}</p>
-              <p>{h.metrics ? `Load: ${h.metrics.load}` : ''}</p>
-              <p>{h.updated ? `Обновлено ${new Date(h.updated).toLocaleString()}` : ''}</p>
-              <p title={h.message} class:error={h.state === 'offline'} class:auth={h.state === 'locked'}>{h.message ?? ''}</p>
-            </div>
-          </article>
+        <!-- All tabs stay mounted (hidden ones via display:none) so xterm keeps each buffer. -->
+        {#each tabs.order as id (id)}
+          {@const tab = tabs.byId[id]}
+          <TerminalPane tabId={id} kind={tab.kind} host={tab.host} locked={!!lockState?.locked}
+            visible={showTerminal && tabs.active === id} onState={tabState} />
         {/each}
-      </div>
-    {/if}
-
-    <!-- All tabs stay mounted (hidden ones via display:none) so xterm keeps each buffer. -->
-    <div class="panes" class:raised={terminalVisible && !settingsVisible && !sftpHost && !(historyVisible && selected)}>
-      {#each tabs.order as id (id)}
-        {@const tab = tabs.byId[id]}
-        <TerminalPane tabId={id} host={tab.host} locked={!!lockState?.locked}
-          visible={terminalVisible && tabs.active === id && !settingsVisible && !sftpHost && !(historyVisible && selected)}
-          onState={tabState} />
-      {/each}
-    </div>
+      {/snippet}
+    </TerminalArea>
 
     <footer>
-      <span>OpenSSH · Local only</span>
-      <span>{servers.length} hosts · {online} SSH OK</span>
+      <span>{t('footer.tagline')}</span>
+      <span>{t('footer.hosts', { hosts: servers.length, online })}</span>
     </footer>
   </main>
+
+  <!-- Диалоги живут внутри `.app`: наследуют переменные темы и читаемы в обеих темах. -->
+  {#if closingTab !== null && tabs.byId[closingTab]}
+    {@const pending = tabs.byId[closingTab]}
+    <Dialog title={t('confirm.title')} onClose={cancelClose}>
+      <p class="strong">{t('confirm.heading', { title: tabTitle(pending) })}</p>
+      <p>{pending.kind === 'local'
+        ? t('confirm.local', { shell: pending.host })
+        : t('confirm.ssh', { host: pending.host })}</p>
+      {#snippet footer()}
+        <button type="button" onclick={cancelClose}>{t('app.cancel')}</button>
+        <button type="button" class="primary" onclick={() => closeTabNow(pending.id)}>{t('confirm.close')}</button>
+      {/snippet}
+    </Dialog>
+  {/if}
+
+  {#if newHostOpen}
+    <NewHostDialog onClose={() => { newHostOpen = false; }} onSaved={afterHostSaved} />
+  {/if}
 </div>
 
-{#if closingTab !== null}
-  {@const pending = tabs.byId[closingTab]}
-  <div class="confirm-shade" role="dialog" aria-modal="true" aria-label="Закрыть вкладку">
-    <div class="confirm-card">
-      <h3>Закрыть вкладку «{pending?.title}»?</h3>
-      <p>SSH-сессия с {pending?.host} будет завершена.</p>
-      <div class="actions">
-        <button class="primary" onclick={() => closeTabNow(closingTab!)}>Закрыть вкладку</button>
-        <button onclick={() => { closingTab = null; terminalVisible = true; tabs = activateTab(tabs, pending!.id); }}>Отмена</button>
-      </div>
-    </div>
-  </div>
-{/if}
-
 {#if lockState?.locked}
-  <div class="lock-screen" class:light role="dialog" aria-modal="true" aria-label="Fernruf заблокирован">
+  <div class="lock-screen" class:light role="dialog" aria-modal="true" aria-label={t('lock.label')}>
     <div class="lock-card">
       <div class="lock-mark" aria-hidden="true">🔒</div>
-      <h2>Fernruf заблокирован</h2>
-      <p>Введите PIN{lockState.biometric && lockState.biometric_available ? ' или используйте Touch ID' : ''}.</p>
-      {#if lockState.error}<p class="lock-error" role="alert">{lockState.error}</p>{/if}
+      <h2>{t('lock.title')}</h2>
+      <p>{t('lock.hint', { touch: lockState.biometric && lockState.biometric_available ? t('lock.touch') : '' })}</p>
+      {#if lockState.error}<p class="lock-error" role="alert">{backend(lockState.error)}</p>{/if}
       <form onsubmit={(event) => { event.preventDefault(); void unlockWithPin(); }}>
         <input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
-          aria-label="PIN" placeholder="6-значный PIN" bind:value={unlockPin}
+          aria-label={t('lock.pin')} placeholder={t('lock.pinPlaceholder')} bind:value={unlockPin}
           disabled={unlocking || retry > 0} />
         <button type="submit" disabled={unlocking || retry > 0 || !validPin(unlockPin)}>
-          {unlocking ? 'Проверка…' : 'Разблокировать'}
+          {unlocking ? t('lock.checking') : t('lock.unlock')}
         </button>
       </form>
-      {#if retry > 0}<small role="status">Повторите через {retry} с</small>{/if}
+      {#if retry > 0}<small role="status">{t('lock.retry', { seconds: retry })}</small>{/if}
       {#if lockState.biometric && lockState.biometric_available}
         <button class="biometric" disabled={biometricBusy || retry > 0} onclick={unlockWithBiometric}>
-          {biometricBusy ? 'Ожидание Touch ID…' : 'Разблокировать через Touch ID'}
+          {biometricBusy ? t('lock.waitingTouch') : t('lock.touchUnlock')}
         </button>
       {/if}
-      {#if unlockError}<p class="lock-error" role="alert">{unlockError}</p>{/if}
+      {#if unlockError}<p class="lock-error" role="alert">{backend(unlockError)}</p>{/if}
     </div>
   </div>
 {/if}
@@ -980,14 +1084,21 @@
   }
 
   .error { color: var(--error); }
-  .terminal-area {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
 
-  .summary { color: var(--muted); font-size: 12px; }
+  .terminal-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    overflow: hidden;
+  }
+  .terminal-bar strong { white-space: nowrap; }
+  .terminal-bar .summary { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .terminal-bar .gap { flex: 1; }
+  .terminal-bar button { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
+  button.primary { background: var(--active); color: var(--active-text); border-color: var(--active); }
 
   footer {
     flex-shrink: 0;
@@ -1027,20 +1138,6 @@
   }
   .auto input:checked { background: var(--accent); }
   .auto input:checked::before { transform: translateX(10px); background: var(--panel); }
-
-  /* Tab panes live outside the switched views so they are never unmounted. */
-  .panes { display: contents; }
-  .confirm-shade {
-    position: fixed; inset: 0; z-index: 900; display: grid; place-items: center;
-    padding: 24px; box-sizing: border-box; background: rgba(0, 0, 0, .45);
-  }
-  .confirm-card {
-    width: min(380px, 100%); padding: 22px 24px; box-sizing: border-box;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
-  }
-  .confirm-card h3 { margin: 0 0 6px; font-size: 15px; }
-  .confirm-card p { margin: 0; color: var(--muted); font-size: 12px; }
-  .confirm-card .actions { margin: 16px 0 0; }
 
   .lock-screen {
     --bg: #191919;

@@ -1,0 +1,290 @@
+<script lang="ts">
+  // Диалог «Новый SSH Host»: алиас, адрес, пользователь, порт и ключ. Новый ключ
+  // создаёт системный ssh-keygen, запись добавляется в SSH config только после
+  // подтверждения, подключение проверяется по сохранённому алиасу.
+  import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
+  import Dialog from './ui/Dialog.svelte';
+  import { failure, t } from './i18n/index.svelte';
+  import { messages } from './i18n/messages';
+  import { defaultKeyName, draftErrors, draftValid, emptyDraft, toEntry, type HostDraft } from './new-host';
+
+  let { onClose, onSaved }: { onClose: () => void; onSaved: (alias: string) => void } = $props();
+
+  type HostKey = { kind: string; fingerprint: string; line: string };
+  type Report = { status: string; detail: string | null; keys: HostKey[] };
+
+  let draft = $state<HostDraft>(emptyDraft());
+  let keys = $state<{ path: string; has_public: boolean }[]>([]);
+  let user = $state('');
+  let busy = $state(false);
+  let message = $state('');
+  let error = $state('');
+  let publicKey = $state('');
+  let publicKeyField = $state<HTMLTextAreaElement>();
+  let preview = $state('');
+  let savedAlias = $state('');
+  let saved = $state<{ path: string; backup: string | null } | null>(null);
+  let report = $state<Report | null>(null);
+  let confirming = $state<'save' | 'accept' | null>(null);
+  let touched = $state(false);
+  // Имя файла ключа следует за алиасом, пока пользователь не ввёл своё.
+  let nameEdited = $state(false);
+
+  const errors = $derived(touched ? draftErrors(draft) : {});
+  const ready = $derived(draftValid(draft));
+  const reportText = $derived.by(() => {
+    if (!report) return '';
+    const key = ('newhost.result.' + report.status) as keyof typeof messages;
+    return key in messages ? t(key) : report.status;
+  });
+
+  // Публичный ключ выбранного существующего ключа показывается сразу.
+  $effect(() => {
+    if (draft.keyMode !== 'existing' || !draft.key) return;
+    const path = draft.key;
+    void invoke<string>('ssh_public_key', { path })
+      .then(key => { if (draft.key === path) publicKey = key; })
+      .catch(() => { publicKey = ''; });
+  });
+
+  // Атомарный живой предпросмотр записи: Rust собирает блок по тем же правилам, что и при сохранении.
+  $effect(() => {
+    const entry = toEntry(draft);
+    if (!draftValid(draft)) {
+      preview = '';
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void invoke<string>('ssh_host_preview', { entry })
+        .then(block => { preview = block; })
+        .catch(() => { preview = ''; });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  });
+
+  onMount(() => {
+    void invoke<{ keys: { path: string; has_public: boolean }[]; user: string }>('ssh_keys')
+      .then(result => {
+        keys = result.keys;
+        user = result.user;
+        draft.key = result.keys[0]?.path ?? '';
+      })
+      .catch(e => { error = failure(e); });
+  });
+
+  async function run<T>(work: () => Promise<T>): Promise<T | undefined> {
+    busy = true;
+    error = '';
+    message = '';
+    try {
+      return await work();
+    } catch (e) {
+      error = failure(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function suggestKeyName() {
+    if (!nameEdited) draft.newKeyName = defaultKeyName(draft.alias);
+  }
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(publicKey);
+      message = t('app.copied');
+    } catch {
+      message = t('app.copyFailed');
+      publicKeyField?.focus();
+      publicKeyField?.select();
+    }
+  }
+
+  async function save() {
+    const result = await run(() => invoke<{ path: string; backup: string | null; block: string }>('ssh_host_save', { entry: toEntry(draft) }));
+    confirming = null;
+    if (!result) return;
+    saved = result;
+    savedAlias = draft.alias.trim();
+    message = result.backup
+      ? t('newhost.saved', { path: result.path, backup: result.backup })
+      : t('newhost.savedNoBackup', { path: result.path });
+    onSaved(savedAlias);
+  }
+
+  async function test() {
+    const result = await run(() => invoke<Report>('ssh_host_test', { alias: savedAlias }));
+    if (!result) return;
+    report = result;
+    // Неизвестный сервер: отпечатки показываются до того, как ключ попадёт в known_hosts.
+    confirming = result.status === 'hostkey' && result.keys.length ? 'accept' : null;
+  }
+
+  async function accept() {
+    const lines = report?.keys.map(key => key.line) ?? [];
+    confirming = null;
+    const path = await run(() => invoke<string>('ssh_host_accept', { lines }));
+    if (!path) return;
+    message = t('newhost.accepted');
+    await test();
+  }
+</script>
+
+<Dialog title={t('newhost.title')} {onClose} wide {busy}>
+  <p>{t('newhost.hint')}</p>
+
+  <div class="grid">
+    <label class:invalid={errors.alias}>{t('newhost.alias')}
+      <input disabled={busy || !!savedAlias} bind:value={draft.alias} placeholder={t('newhost.aliasPlaceholder')}
+        autocomplete="off" spellcheck="false" oninput={() => suggestKeyName()} />
+    </label>
+    <label class:invalid={errors.hostname}>{t('newhost.hostname')}
+      <input disabled={busy} bind:value={draft.hostname} placeholder={t('newhost.hostnamePlaceholder')}
+        autocomplete="off" spellcheck="false" />
+    </label>
+    <label class:invalid={errors.user}>{t('newhost.user')}
+      <input disabled={busy} bind:value={draft.user} placeholder={t('newhost.userPlaceholder', { user })}
+        autocomplete="off" spellcheck="false" />
+    </label>
+    <label class:invalid={errors.port}>{t('newhost.port')}
+      <input disabled={busy} type="number" min="1" max="65535" bind:value={draft.port} />
+    </label>
+  </div>
+
+  <fieldset disabled={busy} class="keys">
+    <legend>{t('newhost.key')}</legend>
+    <label class="choice"><input type="radio" value="agent" bind:group={draft.keyMode} /> {t('newhost.keyAgent')}</label>
+    <label class="choice" class:invalid={errors.key}>
+      <input type="radio" value="existing" bind:group={draft.keyMode} disabled={!keys.length} /> {t('newhost.keyExisting')}
+      {#if draft.keyMode === 'existing'}
+        <select bind:value={draft.key} aria-label={t('newhost.keyExisting')}>
+          {#each keys as key (key.path)}<option value={key.path}>{key.path}{key.has_public ? t('settings.withPub') : ''}</option>{/each}
+        </select>
+      {/if}
+    </label>
+    <label class="choice"><input type="radio" value="new" bind:group={draft.keyMode} /> {t('newhost.keyNew')}</label>
+
+    {#if draft.keyMode === 'new'}
+      <div class="grid nested">
+        <label class:invalid={errors.newKeyName}>{t('newhost.keyFile')}
+          <input bind:value={draft.newKeyName} autocomplete="off" spellcheck="false" oninput={() => { nameEdited = true; }} />
+        </label>
+        <label>{t('newhost.keyComment')}
+          <input bind:value={draft.comment} autocomplete="off" placeholder={`${draft.alias || 'host'}@fernruf`} />
+        </label>
+        <label class="wide">{t('newhost.passphrase')}
+          <input type="password" bind:value={draft.passphrase} autocomplete="new-password" />
+        </label>
+        <label class="wide check"><input type="checkbox" bind:checked={draft.addToAgent} /> {t('newhost.addToAgent')}</label>
+      </div>
+      <p>{t('newhost.passphraseHint')}</p>
+      <button type="button" class="primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
+        const made = await invoke<{ path: string; public_key: string; agent: boolean }>('ssh_key_generate', {
+          request: { name: draft.newKeyName.trim(), comment: draft.comment.trim(), passphrase: draft.passphrase, add_to_agent: draft.addToAgent }
+        });
+        publicKey = made.public_key;
+        draft.passphrase = '';
+        message = t('newhost.generated', { path: made.path }) + (made.agent ? t('newhost.generatedAgent') : '');
+      })}>{t('newhost.generate')}</button>
+    {/if}
+  </fieldset>
+
+  {#if publicKey}
+    <div class="public">
+      <label>{t('newhost.publicKey')}
+        <textarea bind:this={publicKeyField} readonly rows="2" value={publicKey}></textarea>
+      </label>
+      <div class="row">
+        <button type="button" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</button>
+      </div>
+      <p>{t('newhost.publicHint')}</p>
+    </div>
+  {/if}
+
+  <h4>{t('newhost.preview')}</h4>
+  <pre class="preview" class:empty={!preview}>{preview || '—'}</pre>
+  <p>{t('newhost.previewHint')}</p>
+
+  {#if savedAlias}
+    <div class="test">
+      <button type="button" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</button>
+      <span class:ok={report?.status === 'ok'} class:bad={!!report && report.status !== 'ok'} role="status">
+        {report ? reportText + (report.detail ? ` (${report.detail})` : '') : t('newhost.testHint')}
+      </span>
+    </div>
+  {/if}
+  {#if message}<p class="ok" role="status">{message}</p>{/if}
+  {#if error}<p class="bad" role="alert">{error}</p>{/if}
+
+  {#snippet footer()}
+    <button type="button" onclick={onClose}>{t('app.close')}</button>
+    <button type="button" class="primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
+      {t('newhost.save')}
+    </button>
+  {/snippet}
+</Dialog>
+
+{#if confirming === 'save'}
+  <Dialog title={t('newhost.save')} label={t('newhost.save')} busy={busy} onClose={() => { confirming = null; }}>
+    <p class="strong">{t('newhost.saveConfirm', { alias: draft.alias })}</p>
+    <pre class="preview">{preview}</pre>
+    {#snippet footer()}
+      <button type="button" onclick={() => { confirming = null; }}>{t('app.cancel')}</button>
+      <button type="button" class="primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</button>
+    {/snippet}
+  </Dialog>
+{:else if confirming === 'accept'}
+  <Dialog title={t('newhost.acceptTitle')} label={t('newhost.acceptTitle')} busy={busy} onClose={() => { confirming = null; }}>
+    <p>{t('newhost.acceptHint')}</p>
+    <ul class="fingerprints">
+      {#each report?.keys ?? [] as key (key.line)}
+        <li><strong>{key.kind}</strong> <code>{key.fingerprint}</code></li>
+      {/each}
+    </ul>
+    {#snippet footer()}
+      <button type="button" onclick={() => { confirming = null; }}>{t('app.cancel')}</button>
+      <button type="button" class="primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</button>
+    {/snippet}
+  </Dialog>
+{/if}
+
+<style>
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; margin-top: 12px; }
+  label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 11px; }
+  label.wide { grid-column: 1 / -1; }
+  label.invalid input, label.invalid select { border-color: var(--error); }
+  input:not([type="checkbox"]):not([type="radio"]), select, textarea {
+    font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 7px 10px; min-width: 0; box-sizing: border-box;
+  }
+  textarea { resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+  button {
+    font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 7px 12px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { filter: brightness(1.13); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { color: var(--active-text); background: var(--active); border-color: var(--active); }
+  input:focus-visible, select:focus-visible, button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+  .keys { margin: 16px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 14px; display: grid; gap: 8px; }
+  .keys legend { padding: 0 6px; color: var(--muted); font-size: 11px; }
+  .choice { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; flex-wrap: wrap; }
+  .choice input { accent-color: var(--accent); }
+  .nested { margin: 4px 0 4px 24px; }
+  .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; }
+  .public { margin-top: 14px; display: grid; gap: 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  h4 { margin: 18px 0 6px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .preview {
+    margin: 0; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    color: var(--text); font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.5;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .preview.empty { color: var(--muted); }
+  .test { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+  .ok { color: var(--accent); font-size: 12px; }
+  .bad { color: var(--error); font-size: 12px; }
+  .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--text); font-size: 12px; display: grid; gap: 6px; }
+  .fingerprints code { overflow-wrap: anywhere; }
+</style>

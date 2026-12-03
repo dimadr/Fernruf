@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { lockTimeouts, timeoutLabel, validPin, type LockStatus } from './app-lock';
+  import { lockTimeouts, timeoutForm, validPin, type LockStatus } from './app-lock';
+  import { backend, t } from './i18n/index.svelte';
 
   let status = $state<LockStatus>();
   let timeout = $state(300);
@@ -35,8 +36,8 @@
   async function setup() {
     error = '';
     message = '';
-    if (!validPin(pin)) { error = 'PIN должен состоять из 6 цифр'; return; }
-    if (pin !== confirmation) { error = 'PIN и подтверждение не совпадают'; return; }
+    if (!validPin(pin)) { error = t('applock.error.pin'); return; }
+    if (pin !== confirmation) { error = t('applock.error.mismatch'); return; }
     busy = true;
     try {
       apply(await invoke<LockStatus>('applock_setup', {
@@ -44,7 +45,7 @@
       }));
       pin = '';
       confirmation = '';
-      message = 'App Lock включён';
+      message = t('applock.enabled');
     } catch (e) {
       error = String(e);
     } finally {
@@ -55,8 +56,8 @@
   async function update() {
     error = '';
     message = '';
-    if (newPin && !validPin(newPin)) { error = 'Новый PIN должен состоять из 6 цифр'; return; }
-    if (newPin && newPin !== newConfirmation) { error = 'Новый PIN и подтверждение не совпадают'; return; }
+    if (newPin && !validPin(newPin)) { error = t('applock.error.newPin'); return; }
+    if (newPin && newPin !== newConfirmation) { error = t('applock.error.newMismatch'); return; }
     busy = true;
     try {
       apply(await invoke<LockStatus>('applock_update', {
@@ -68,7 +69,7 @@
       current = '';
       newPin = '';
       newConfirmation = '';
-      message = 'Настройки App Lock обновлены';
+      message = t('applock.updated');
     } catch (e) {
       error = String(e);
     } finally {
@@ -79,14 +80,14 @@
   async function disable() {
     error = '';
     message = '';
-    if (!current) { error = 'Введите текущий PIN'; return; }
+    if (!current) { error = t('applock.error.current'); return; }
     busy = true;
     try {
       apply(await invoke<LockStatus>('applock_disable', { currentPin: current }));
       current = '';
       pin = '';
       confirmation = '';
-      message = 'App Lock отключён';
+      message = t('applock.disabled');
     } catch (e) {
       error = String(e);
     } finally {
@@ -99,80 +100,80 @@
   <div class="head">
     <div>
       <h2>App Lock</h2>
-      <small>PIN из 6 цифр и Touch ID. Состояние блокировки контролирует Rust-бэкенд.</small>
+      <small>{t('applock.hint')}</small>
     </div>
     <span class="badge" class:on={status?.configured}>
-      {status?.configured ? 'Включён' : 'Отключён'}
+      {status?.configured ? t('app.on') : t('app.off')}
     </span>
   </div>
 
   {#if !status}
-    <p class="empty">Загрузка…</p>
+    <p class="empty">{t('app.loading')}</p>
   {:else if !status.configured}
     <div class="grid">
-      <label>PIN (6 цифр)
+      <label>{t('applock.pin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="new-password" bind:value={pin} />
       </label>
-      <label>Повторите PIN
+      <label>{t('applock.repeatPin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="new-password" bind:value={confirmation} />
       </label>
-      <label>Автоблокировка
+      <label>{t('applock.autolock')}
         <select disabled={busy} bind:value={timeout}>
-          {#each lockTimeouts as seconds}<option value={seconds}>{timeoutLabel(seconds)}</option>{/each}
+          {#each lockTimeouts as seconds}{@const form = timeoutForm(seconds)}<option value={seconds}>{t(form.key, { n: form.n })}</option>{/each}
         </select>
       </label>
       <label class="check">
         <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
-        Разблокировка через Touch ID
+        {t('applock.touchUnlock')}
       </label>
     </div>
     {#if !status.biometric_available}
-      <p class="note">Touch ID недоступен или не настроен на этом Mac. PIN продолжит работать.</p>
+      <p class="note">{t('applock.touchUnavailable')}</p>
     {:else}
-      <p class="note">Таймер бездействия, блокировка macOS и выход из сна блокируют приложение. Cmd+L блокирует вручную.</p>
+      <p class="note">{t('applock.note1')}</p>
     {/if}
     <div class="actions">
       <button class="primary" disabled={busy || !validPin(pin) || pin !== confirmation} onclick={setup}>
-        {busy ? 'Сохранение…' : 'Включить App Lock'}
+        {busy ? t('app.saving') : t('applock.enable')}
       </button>
     </div>
   {:else}
     <div class="grid">
-      <label class="wide">Текущий PIN (для изменения или отключения)
+      <label class="wide">{t('applock.currentPin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="current-password" bind:value={current} />
       </label>
-      <label>Автоблокировка
+      <label>{t('applock.autolock')}
         <select disabled={busy} bind:value={timeout}>
-          {#each lockTimeouts as seconds}<option value={seconds}>{timeoutLabel(seconds)}</option>{/each}
+          {#each lockTimeouts as seconds}{@const form = timeoutForm(seconds)}<option value={seconds}>{t(form.key, { n: form.n })}</option>{/each}
         </select>
       </label>
       <label class="check">
         <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
-        Разблокировка через Touch ID
+        {t('applock.touchUnlock')}
       </label>
-      <label>Новый PIN (необязательно)
+      <label>{t('applock.newPin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="new-password" bind:value={newPin} />
       </label>
-      <label>Повторите новый PIN
+      <label>{t('applock.repeatNewPin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="new-password" bind:value={newConfirmation} />
       </label>
     </div>
-    <p class="note">Таймер бездействия, блокировка macOS, выход из сна и Cmd+L блокируют приложение. Активные SSH-сессии и передачи файлов не разрываются; ввод и новые операции блокируются.</p>
+    <p class="note">{t('applock.note2')}</p>
     <div class="actions">
       <button class="primary" disabled={busy || !current || (!!newPin && (!validPin(newPin) || newPin !== newConfirmation))} onclick={update}>
-        {busy ? 'Сохранение…' : 'Сохранить изменения'}
+        {busy ? t('app.saving') : t('applock.saveChanges')}
       </button>
-      <button disabled={busy || !current} onclick={disable}>Отключить App Lock</button>
+      <button disabled={busy || !current} onclick={disable}>{t('applock.disable')}</button>
     </div>
   {/if}
 
   {#if message}<p class="ok" role="status">{message}</p>{/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if error}<p class="error" role="alert">{backend(error)}</p>{/if}
   {#if status?.error}<p class="error" role="alert">{status.error}</p>{/if}
 </article>
 

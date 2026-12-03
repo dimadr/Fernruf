@@ -18,8 +18,8 @@ export function trace(series: Series, key: Metric, max: number) {
   return parts.join(' ');
 }
 
-export function rate(value: number) {
-  const units = ['Б/с', 'КиБ/с', 'МиБ/с', 'ГиБ/с', 'ТиБ/с'];
+// Подписи единиц можно передать на языке интерфейса; по умолчанию — русские.
+export function rate(value: number, units: readonly string[] = ['Б/с', 'КиБ/с', 'МиБ/с', 'ГиБ/с', 'ТиБ/с']) {
   let n = 0;
   while (value >= 1024 && n < units.length - 1) { value /= 1024; n++; }
   return `${Number(value.toFixed(1))} ${units[n]}`;

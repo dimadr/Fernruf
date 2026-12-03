@@ -9,5 +9,7 @@ commands.allow = [
   "sync_status", "sync_save_config", "sync_forget_passphrase", "sync_test_connection", "sync_now", "sync_resolve_conflict",
   "backup_key_candidates", "backup_export", "backup_preview", "backup_import",
   "terminal_generation", "terminal_open", "terminal_write", "terminal_ack",
-  "terminal_resize", "terminal_close"
+  "terminal_resize", "terminal_close", "terminal_shell",
+  "ssh_keys", "ssh_key_generate", "ssh_public_key",
+  "ssh_host_preview", "ssh_host_save", "ssh_host_test", "ssh_host_accept"
 ]

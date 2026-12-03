@@ -3,10 +3,14 @@
 // терминального компонента, пока вкладка открыта.
 
 export type TabState = 'connecting' | 'connected' | 'exited';
+// `ssh` подключается к серверу по алиасу, `local` открывает системную оболочку.
+export type TabKind = 'ssh' | 'local';
 
 export type Tab = {
   id: number;
+  // Для SSH — алиас сервера, для локального терминала — имя оболочки.
   host: string;
+  kind: TabKind;
   // Пользовательское имя; по умолчанию — алиас сервера.
   title: string;
   customTitle: string | null;
@@ -24,12 +28,12 @@ export function emptyTabs(): Tabs {
   return { order: [], byId: {}, active: null, nextId: 1 };
 }
 
-export function openTab(tabs: Tabs, host: string, options: { id?: number; forwardingWarning?: string | null } = {}): Tabs | null {
+export function openTab(tabs: Tabs, host: string, options: { id?: number; kind?: TabKind; forwardingWarning?: string | null } = {}): Tabs | null {
   if (tabs.order.length >= TAB_MAX) return null;
   const id = options.id ?? tabs.nextId;
   if (tabs.byId[id] !== undefined) return null;
   const tab: Tab = {
-    id, host, title: host, customTitle: null, state: 'connecting', exitCode: null,
+    id, host, kind: options.kind ?? 'ssh', title: host, customTitle: null, state: 'connecting', exitCode: null,
     forwardingWarning: options.forwardingWarning ?? null
   };
   return {
@@ -82,3 +86,8 @@ export function closeExited(tabs: Tabs): Tabs {
 export const activeTab = (tabs: Tabs): Tab | null => (tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
 
 export const needsConfirmation = (tab: Tab): boolean => tab.state !== 'exited';
+
+// Заголовок вкладки: пользовательское имя или алиас; для локальной оболочки
+// имя задаёт интерфейс, поэтому возвращается null.
+export const customTitle = (tab: Tab): string | null =>
+  tab.customTitle ?? (tab.kind === 'local' ? null : tab.host);
