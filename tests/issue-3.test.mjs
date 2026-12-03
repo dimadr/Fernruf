@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { closeView, emptyPanel, isSameSelection, openSettings, openView, selectServer, terminalHost } from '../src/lib/server-selection.ts';
+import { closeView, emptyPanel, isSameSelection, openSettings, openView, selectServer } from '../src/lib/server-selection.ts';
 import { MIN_HEIGHT, MIN_WIDTH, centered, defaultSize, fitToWorkArea, readGeometry } from '../src/lib/window-geometry.ts';
 
 const known = ['web-1', 'web-2', 'db-1'];
@@ -55,31 +55,18 @@ test('App Lock: selection before and after unlock is identical (lock is not part
   assert.equal(isSameSelection(before, after), false);
 });
 
-test('navigating between servers keeps the live SSH session alive', () => {
+test('navigation between servers keeps the terminal view and never touches sessions', () => {
+  // Sessions live in terminal-tabs.ts, outside the panel: navigation cannot end them.
   let panel = selectServer(emptyPanel(), 'web-1', known, 'terminal');
-  assert.equal(panel.session, 'web-1');
-  // Простая навигация: выбор меняется, терминал и его сессия — нет.
   panel = selectServer(panel, 'web-2', known);
   assert.equal(panel.selected, 'web-2', 'выбранный сервер меняется');
-  assert.equal(panel.terminal, true, 'терминал остаётся открытым');
-  assert.equal(panel.session, 'web-1', 'SSH-сессия остаётся на своём сервере');
+  assert.equal(panel.terminal, true, 'вид терминала сохраняется');
   panel = selectServer(panel, 'db-1', known);
-  assert.equal(panel.selected, 'db-1');
-  assert.equal(panel.session, 'web-1');
-  // Возврат к серверу сессии ничего не пересоздаёт.
-  assert.equal(terminalHost(panel), 'web-1');
-});
-
-test('the terminal is closed only by an explicit action', () => {
-  const open = selectServer(emptyPanel(), 'web-1', known, 'terminal');
-  // Явное закрытие, SFTP, история, настройки и терминал другого сервера завершают сессию.
-  assert.equal(closeView(open).session, '');
-  assert.equal(openView(open, 'sftp').session, '');
-  assert.equal(openView(open, 'history').session, '');
-  assert.equal(openSettings(open).session, '');
-  const other = selectServer(open, 'web-2', known, 'terminal');
-  assert.equal(other.session, 'web-2');
-  assert.equal(other.terminal, true);
+  assert.equal(panel.terminal, true);
+  // SFTP, history and Settings are explicit views: they hide the terminal, sessions stay.
+  assert.equal(openView(panel, 'sftp').terminal, false);
+  assert.equal(openSettings(panel).terminal, false);
+  assert.equal(closeView(panel).terminal, false);
 });
 
 test('start size shows four cards (2x2)', () => {

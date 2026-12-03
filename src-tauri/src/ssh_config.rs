@@ -6,6 +6,7 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
+use serde::Serialize;
 use tauri::State;
 
 const MAX_FILES: usize = 256;
@@ -377,6 +378,160 @@ pub async fn ssh_aliases(lock: State<'_, crate::applock::AppLock>) -> Result<Vec
     .map_err(|e| e.to_string())?
 }
 
+// --- Effective configuration (`ssh -G`) ------------------------------------------------
+
+/// Effective OpenSSH values for one alias, as `ssh -G` reports them.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HostDetails {
+    pub alias: String,
+    pub hostname: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    /// Forwarding lines exactly as `ssh -G` prints them: `localforward`, `dynamicforward`, `remoteforward`.
+    pub forwardings: Vec<String>,
+}
+
+const DETAILS_LIMIT: usize = 512;
+
+fn parse_details(alias: &str, output: &str) -> HostDetails {
+    let mut details = HostDetails {
+        alias: alias.to_owned(),
+        hostname: String::new(),
+        port: None,
+        user: None,
+        forwardings: Vec::new(),
+    };
+    for line in output.lines().take(4096) {
+        let Some((key, value)) = line.split_once(' ') else { continue };
+        let value = value.trim();
+        match key {
+            "hostname" => details.hostname = value.chars().take(255).collect(),
+            "port" => details.port = value.parse().ok(),
+            "user" => details.user = Some(value.chars().take(128).collect()),
+            "localforward" | "dynamicforward" | "remoteforward" => {
+                if details.forwardings.len() < 64 {
+                    details.forwardings.push(line.chars().take(512).collect());
+                }
+            }
+            _ => {}
+        }
+    }
+    details
+}
+
+/// `ssh -G` prints the effective configuration without connecting.
+fn details(alias: &str) -> Result<HostDetails, String> {
+    if !valid_alias(alias) {
+        return Err("Invalid SSH alias".into());
+    }
+    let output = std::process::Command::new("/usr/bin/ssh")
+        .args(["-G", "-T"])
+        .arg(alias)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("Не удалось прочитать настройки SSH".into());
+    }
+    let text: String = String::from_utf8_lossy(&output.stdout).chars().take(256 * 1024).collect();
+    Ok(parse_details(alias, &text))
+}
+
+/// Local listen ports of `ssh -G` forwarding lines: `localforward` and `dynamicforward`
+/// listen here; `remoteforward` listens on the server and is skipped.
+pub(crate) fn local_ports(forwardings: &[String]) -> Vec<(String, u16)> {
+    let mut ports = Vec::new();
+    for line in forwardings {
+        let mut words = line.split_whitespace();
+        let listen = match words.next() {
+            Some("localforward") | Some("dynamicforward") => words.next(),
+            _ => None,
+        };
+        let Some(listen) = listen else { continue };
+        // `[host]:port`, `host:port` or a bare port.
+        let (host, port) = match listen.rsplit_once(':') {
+            Some((host, port)) => (host.trim_matches(['[', ']']), port),
+            None => ("127.0.0.1", listen),
+        };
+        let Ok(port) = port.parse::<u16>() else { continue };
+        // Empty, wildcard and localhost binds all mean the loopback interface.
+        let host = if host.is_empty() || host == "*" || host.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1"
+        } else {
+            host
+        };
+        ports.push((host.to_owned(), port));
+    }
+    ports
+}
+
+/// A port is busy when something already listens on it. Binding a listener is the only
+/// honest test: it catches other Fernruf tabs and any unrelated process alike.
+pub(crate) fn busy_ports(ports: &[(String, u16)]) -> Vec<(String, u16)> {
+    ports
+        .iter()
+        .filter(|(host, port)| std::net::TcpListener::bind((host.as_str(), *port)).is_err())
+        .cloned()
+        .collect()
+}
+
+/// A local forwarding cannot start because something already listens on its port.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ForwardingConflict {
+    /// The forwarding exactly as `ssh -G` reports it.
+    pub rule: String,
+    pub bind: String,
+    pub port: u16,
+}
+
+pub(crate) fn forwarding_conflicts(details: &HostDetails) -> Vec<ForwardingConflict> {
+    let busy = busy_ports(&local_ports(&details.forwardings));
+    let mut conflicts = Vec::new();
+    for rule in &details.forwardings {
+        let ports = local_ports(std::slice::from_ref(rule));
+        let Some((bind, port)) = ports.first() else { continue };
+        if busy.contains(&(bind.clone(), *port)) {
+            conflicts.push(ForwardingConflict { rule: rule.clone(), bind: bind.clone(), port: *port });
+        }
+    }
+    conflicts
+}
+
+/// Forwardings of `alias` whose local port is already taken. The session still opens:
+/// OpenSSH reports the failed forwarding in the terminal and keeps the shell.
+#[tauri::command]
+pub fn terminal_forwardings(
+    lock: State<'_, crate::applock::AppLock>,
+    alias: String,
+) -> Result<Vec<ForwardingConflict>, String> {
+    lock.guard(std::time::Instant::now())?;
+    Ok(forwarding_conflicts(&details(&alias)?))
+}
+
+/// Effective host details for many aliases (search). An unreadable alias never hides
+/// the others: it simply gets no entry.
+#[tauri::command]
+pub async fn ssh_host_details(
+    lock: State<'_, crate::applock::AppLock>,
+    aliases: Vec<String>,
+) -> Result<Vec<HostDetails>, String> {
+    lock.guard(std::time::Instant::now())?;
+    if aliases.len() > DETAILS_LIMIT {
+        return Err("Слишком много серверов".into());
+    }
+    let mut unique = aliases;
+    unique.sort();
+    unique.dedup();
+    let mut result = Vec::with_capacity(unique.len());
+    for alias in unique.into_iter().filter(|alias| valid_alias(alias)) {
+        if let Ok(Ok(details)) = tauri::async_runtime::spawn_blocking(move || details(&alias)).await {
+            result.push(details);
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +557,52 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn effective_details_and_forwarding_ports_follow_ssh_g_output() {
+        let d = parse_details(
+            "demo",
+            "user deploy\nhostname example.invalid\nport 2222\nlocalforward 8080 [localhost]:80\nlocalforward [127.0.0.1]:9443 [db.internal]:5432\ndynamicforward 1080\nremoteforward 9090 [localhost]:9090\n",
+        );
+        assert_eq!(d.hostname, "example.invalid");
+        assert_eq!(d.port, Some(2222));
+        assert_eq!(d.user.as_deref(), Some("deploy"));
+        assert_eq!(d.forwardings.len(), 4);
+        // Remote forwardings listen on the server: they are never a local conflict.
+        assert_eq!(
+            local_ports(&d.forwardings),
+            vec![("127.0.0.1".to_string(), 8080), ("127.0.0.1".to_string(), 9443), ("127.0.0.1".to_string(), 1080)]
+        );
+        // A bare port and a wildcard bind both mean localhost.
+        assert_eq!(local_ports(&["dynamicforward *:1081".into(), "localforward 1082 x:1".into()]),
+            vec![("127.0.0.1".to_string(), 1081), ("127.0.0.1".to_string(), 1082)]);
+        assert_eq!(local_ports(&["remoteforward 9090 [localhost]:9090".into()]), vec![]);
+    }
+
+    #[test]
+    fn busy_local_port_is_reported_as_a_forwarding_conflict() {
+        // Hold a listener so the port is genuinely taken.
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let details = HostDetails {
+            alias: "demo".into(),
+            hostname: String::new(),
+            port: None,
+            user: None,
+            forwardings: vec![format!("localforward [127.0.0.1]:{port} [target]:80"), "localforward 0 [target]:80".replace("localforward 0", "dynamicforward 1080")],
+        };
+        let conflicts = forwarding_conflicts(&details);
+        assert_eq!(conflicts.len(), 1, "a free port is not a conflict");
+        assert_eq!(conflicts[0].port, port);
+        assert_eq!(conflicts[0].bind, "127.0.0.1");
+        assert_eq!(conflicts[0].rule, format!("localforward [127.0.0.1]:{port} [target]:80"));
+    }
+
+    #[test]
+    fn invalid_alias_is_rejected_before_running_ssh() {
+        assert!(details("-oProxyCommand=x").is_err());
+        assert!(details("").is_err());
     }
 
     #[test]

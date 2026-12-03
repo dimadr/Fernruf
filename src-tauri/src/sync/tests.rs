@@ -1,5 +1,5 @@
 use super::*;
-use crate::sync::model::{GroupInput, ProfileInput, SCHEMA_VERSION};
+use crate::sync::model::{GroupInput, ProfileInput, Record, SCHEMA_VERSION};
 use crate::sync::transport::LocalRemote;
 use serde_json::{Value, json};
 use std::{
@@ -69,10 +69,11 @@ fn input(profiles: &[(&str, Option<&str>)], settings: Value) -> LocalStateInput 
             .iter()
             .map(|(alias, group)| ProfileInput {
                 alias: (*alias).into(),
-                group: group.map(str::to_owned),
+                group: group.map(|name| model::stable_id("group", name)),
             })
             .collect(),
         groups: Some(vec![]),
+        favourites: vec![],
         discovered: Default::default(),
         settings: serde_json::from_value(settings).unwrap(),
     }
@@ -124,6 +125,7 @@ fn two_clients_publish_pull_and_never_store_plaintext() {
         state.groups.as_mut().unwrap().push(GroupInput {
             id: None,
             name: "Production".into(),
+            parent: None,
         });
         let first = sync(&a, &mut local(), state, passphrase, 100)
             .await
@@ -198,14 +200,14 @@ fn concurrent_edit_is_a_conflict_and_resolution_keeps_both_choices() {
         assert_eq!(conflicted.status.conflicts.len(), 1);
         assert_eq!(
             conflicted.status.state.profiles[0].group.as_deref(),
-            Some("staging")
+            Some(model::stable_id("group", "staging").as_str())
         );
 
         let bytes = fs::read(&remote_path).unwrap();
         let remote = crypto::open(pass.as_bytes(), &bytes).unwrap();
         assert_eq!(
             remote.records[0].data.as_ref().unwrap().get("group"),
-            Some(&json!("prod"))
+            Some(&json!(model::stable_id("group", "prod")))
         );
 
         // The remote choice replaces the local one and stops being a conflict.
@@ -224,7 +226,7 @@ fn concurrent_edit_is_a_conflict_and_resolution_keeps_both_choices() {
         assert!(resolved.status.conflicts.is_empty());
         assert_eq!(
             resolved.status.state.profiles[0].group.as_deref(),
-            Some("prod")
+            Some(model::stable_id("group", "prod").as_str())
         );
     });
 }
@@ -615,6 +617,7 @@ fn dashboard_without_group_editor_preserves_groups_and_imported_tombstones() {
     initial.groups.as_mut().unwrap().push(GroupInput {
         id: None,
         name: "ops".into(),
+        parent: None,
     });
     model::import_local(&mut records, initial, 10).unwrap();
     let profile = model::stable_id("profile", "sample");
@@ -751,4 +754,101 @@ fn sync_files_are_private_and_explicit_default_port_is_honoured() {
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(args.windows(2).any(|p| p == ["-p", "22"]), expected);
     }
+}
+
+#[test]
+fn nested_groups_and_favourites_round_trip_between_clients() {
+    check(async {
+        let temp = Temp::new();
+        let remote_path = temp.file("sync.bin");
+        let a = store(&temp, "a", &remote_path).await;
+        let b = store(&temp, "b", &remote_path).await;
+        let pass = "correct horse battery staple";
+        let parent = model::stable_id("group", "Прод");
+        let child = Uuid::new_v4().to_string();
+
+        let mut state = input(&[("web-1", Some("API")), ("db-1", None)], json!({}));
+        state.groups = Some(vec![
+            GroupInput { id: Some(parent.clone()), name: "Прод".into(), parent: None },
+            GroupInput { id: Some(child.clone()), name: "API".into(), parent: Some(parent.clone()) },
+        ]);
+        // The client refers to the nested group by its id, not its name.
+        state.profiles[0].group = Some(child.clone());
+        state.favourites = vec!["db-1".into(), "web-1".into()];
+        sync(&a, &mut local(), state, pass, 200).await.unwrap();
+
+        let pulled = sync(&b, &mut local(), input(&[], json!({})), pass, 201).await.unwrap();
+        let groups = &pulled.status.state.groups;
+        assert_eq!(groups.len(), 2);
+        let api = groups.iter().find(|g| g.name == "API").unwrap();
+        assert_eq!(api.id, child);
+        assert_eq!(api.parent.as_deref(), Some(parent.as_str()));
+        let web = pulled.status.state.profiles.iter().find(|p| p.alias == "web-1").unwrap();
+        assert_eq!(web.group.as_deref(), Some(child.as_str()), "nested group is kept by id");
+        let db = pulled.status.state.profiles.iter().find(|p| p.alias == "db-1").unwrap();
+        assert_eq!(db.group, None);
+        assert_eq!(pulled.status.state.favourites, vec!["db-1".to_string(), "web-1".to_string()]);
+    });
+}
+
+#[test]
+fn removing_a_favourite_and_a_group_publishes_tombstones() {
+    let mut records = std::collections::BTreeMap::new();
+    let mut first = input(&[("web-1", Some("ops"))], json!({}));
+    first.groups.as_mut().unwrap().push(GroupInput { id: None, name: "ops".into(), parent: None });
+    first.favourites = vec!["web-1".into()];
+    model::import_local(&mut records, first, 10).unwrap();
+    let favourite = model::stable_id("favourite", "web-1");
+    let group = model::stable_id("group", "ops");
+    assert!(!records[&favourite].record.deleted);
+
+    // Authoritative complete sets: whatever is absent becomes a tombstone.
+    let mut second = input(&[("web-1", None)], json!({}));
+    second.favourites = vec![];
+    model::import_local(&mut records, second, 11).unwrap();
+    assert!(records[&favourite].record.deleted);
+    assert!(records[&favourite].record.data.is_none());
+    assert!(records[&group].record.deleted, "group removed with the editor present");
+    assert!(!records[&model::stable_id("profile", "web-1")].record.deleted);
+
+    // A favourite record may carry nothing but a valid alias.
+    let bad = Record {
+        id: model::stable_id("favourite", "web-1"),
+        kind: "favourite".into(),
+        version: 1,
+        updated_at: 1,
+        deleted: false,
+        data: Some(json!({"alias": "web-1", "group": "x"})),
+    };
+    let mut payload = Payload::new(1, 1, &Uuid::new_v4().to_string(), [bad]);
+    assert!(payload.validate().is_err(), "extra fields are rejected");
+    payload.records[0].data = Some(json!({"alias": "web-1"}));
+    payload.records[0].id = model::stable_id("favourite", "other");
+    assert!(payload.validate().is_err(), "alias must match the stable id");
+}
+
+#[test]
+fn group_parent_must_be_a_valid_identifier() {
+    let mut records = std::collections::BTreeMap::new();
+    let mut state = input(&[], json!({}));
+    state.groups = Some(vec![GroupInput {
+        id: Some(Uuid::new_v4().to_string()),
+        name: "nested".into(),
+        parent: Some("not-a-uuid".into()),
+    }]);
+    assert!(model::import_local(&mut records, state, 10).is_err());
+
+    let mut state = input(&[], json!({}));
+    state.groups = Some(vec![
+        GroupInput { id: Some(Uuid::new_v4().to_string()), name: "root".into(), parent: None },
+    ]);
+    model::import_local(&mut records, state, 11).unwrap();
+    let root = records.values().find(|r| r.record.kind == "group").unwrap().record.id.clone();
+    let mut state = input(&[], json!({}));
+    state.groups = Some(vec![
+        GroupInput { id: Some(Uuid::new_v4().to_string()), name: "child".into(), parent: Some(root.clone()) },
+    ]);
+    model::import_local(&mut records, state, 12).unwrap();
+    let child = records.values().find(|r| r.record.data.as_ref().and_then(|d| d.get("name")) == Some(&json!("child"))).unwrap();
+    assert_eq!(child.record.data.as_ref().unwrap().get("parent"), Some(&json!(root)));
 }

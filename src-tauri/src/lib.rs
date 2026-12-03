@@ -120,6 +120,8 @@ pub fn run() {
             auth::ssh_unlock_keys,
             auth::ssh_unlock,
             ssh_config::ssh_aliases,
+            ssh_config::ssh_host_details,
+            ssh_config::terminal_forwardings,
             metrics::ssh_metrics,
             history::history_series,
             history::history_set_retention,

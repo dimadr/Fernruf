@@ -8,8 +8,14 @@
   import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalPane from '../lib/TerminalPane.svelte';
+  import TerminalTabs from '../lib/TerminalTabs.svelte';
+  import Sidebar from '../lib/Sidebar.svelte';
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
+  import { activateTab, closeTab, emptyTabs, openTab, renameTab, setTabState, TAB_MAX, type Tabs } from '../lib/terminal-tabs';
+  import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
+    type Organisation } from '../lib/organisation';
+  import { search, type HostDetails } from '../lib/search';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
     type HostState, type Interval, type Metrics } from '../lib/monitor';
@@ -22,7 +28,11 @@
   let collapsed = $state(false);
   let terminalVisible = $state(false);
   let sftpHost = $state('');
-  let sessionHost = $state('');
+  // SSH tabs are independent of the selected server and of the current view.
+  let tabs = $state<Tabs>(emptyTabs());
+  let org = $state<Organisation>(emptyOrganisation());
+  let hostDetails = $state<Record<string, HostDetails>>({});
+  let closingTab = $state<number | null>(null);
   let cardsElement: HTMLDivElement | undefined = $state();
   let historyVisible = $state(false);
   let settingsVisible = $state(false);
@@ -59,7 +69,9 @@
     ready: discovered && !importing && localSettingsReady,
     stateToken,
     discovered: discoveredHosts.filter(h => !prefs.manual.includes(h)),
-    profiles: servers.map(alias => ({ alias })),
+    profiles: servers.map(alias => ({ alias, ...(org.members[alias] ? { group: org.members[alias] } : {}) })),
+    groups: org.groups.map(g => ({ id: g.id, name: g.name, ...(g.parentId ? { parent: g.parentId } : {}) })),
+    favourites: [...org.favourites],
     settings: {
       theme: light ? 'light' : 'dark',
       monitor_interval: prefs.interval,
@@ -68,11 +80,11 @@
   });
 
   const states = new SvelteMap<string, HostState>();
+  let tabList = $derived(tabs.order.map(id => tabs.byId[id]));
+  let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
 
-  let filtered = $derived(
-    servers.filter(h =>
-      h.toLowerCase().includes(query.toLowerCase()))
-  );
+  // Search never changes the source data: it only narrows what is shown.
+  let filtered = $derived(search(servers, hostDetails, org, query));
 
   let online = $derived(
     servers.filter(h => states.get(h)?.state === 'ok').length
@@ -93,6 +105,10 @@
       discovered = true;
       discoveredHosts = [...new Set(hosts)];
       servers = [...new Set([...hosts, ...prefs.manual])];
+      // Effective host details feed search (address, user); failures leave search by alias only.
+      void invoke<HostDetails[]>('ssh_host_details', { aliases: [...servers] })
+        .then(list => { hostDetails = Object.fromEntries(list.map(d => [d.alias, d])); })
+        .catch(() => {});
       if (recoverOnImport && localSettingsReady) {
         recoverOnImport = false;
         try {
@@ -122,6 +138,7 @@
       stateToken = receipt?.syncToken ?? null;
       syncBase = readView(receipt?.syncBase);
       light = localStorage.getItem('theme') === 'light';
+      org = readOrganisation(localStorage.getItem(organisationKey));
       localSettingsReady = true;
       for (const host of prefs.enabled) {
         const sample = readSample(localStorage.getItem(sampleKey(host)));
@@ -190,6 +207,28 @@
     monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h)), prefs.interval);
   }
 
+  function saveOrganisation(next: Organisation | null) {
+    if (!next) return;
+    org = next;
+    try { localStorage.setItem(organisationKey, JSON.stringify(next)); }
+    catch { storageError = 'Не удалось сохранить группы и избранное'; }
+  }
+
+  function applySyncedOrganisation(state: SyncedState) {
+    // Groups and favourites arrive from synchronisation as a complete set.
+    const groups = (state.groups ?? []).flatMap(g => typeof g.id === 'string' && g.name ? [{ id: g.id, name: g.name, parentId: g.parent ?? null }] : []);
+    const ids = new Set(groups.map(g => g.id));
+    const members: Record<string, string> = {};
+    for (const profile of state.profiles ?? []) {
+      if (profile.group && ids.has(profile.group)) members[profile.alias] = profile.group;
+    }
+    saveOrganisation({ groups, members, favourites: [...new Set(state.favourites ?? [])] });
+  }
+
+  function toggleFav(host: string) {
+    saveOrganisation(toggleFavourite(org, host));
+  }
+
   function save(token = stateToken, base = syncBase) {
     try {
       localStorage.setItem(settingsKey, JSON.stringify({ ...prefs, syncToken: token, syncBase: base }));
@@ -232,7 +271,8 @@
 
   type SyncedState = {
     profiles: { alias: string; group?: string }[];
-    groups: { id: string; name: string }[];
+    groups: { id: string; name: string; parent?: string | null }[];
+    favourites?: string[];
     settings: Record<string, unknown>;
   };
 
@@ -264,13 +304,38 @@
       if (!selected) { historyVisible = false; terminalVisible = false; sftpHost = ''; }
     }
     if (!save(token, saved)) throw Error(storageError);
+    if (!recovering) applySyncedOrganisation(state);
     configureMonitor();
     return true;
   }
 
-  function applyImport(result: { profiles: { alias: string; group?: string }[]; settings: Record<string, unknown> }) {
+  function applyImport(result: { profiles: { alias: string; group?: string }[];
+    groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
+    settings: Record<string, unknown> }) {
     const imported = result.profiles.map(profile => profile.alias)
       .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name));
+    // Groups and favourites from the archive are merged into the current organisation:
+    // archive ids are stable, so re-importing the same backup is idempotent.
+    if (result.groups?.length || result.favourites?.length) {
+      const groups = [...org.groups];
+      const known = new Set(groups.map(g => g.id));
+      const importedGroups = (result.groups ?? []).flatMap(g => {
+        const id = g.id ?? '';
+        if (!id || known.has(id) || !g.name.trim()) return [];
+        known.add(id);
+        return [{ id, name: g.name.trim(), parentId: g.parent && known.has(g.parent) ? g.parent : null }];
+      });
+      const ids = new Set(importedGroups.map(g => g.id));
+      const members = { ...org.members };
+      for (const profile of result.profiles) {
+        if (profile.group && ids.has(profile.group)) members[profile.alias] = profile.group;
+      }
+      saveOrganisation({
+        groups: [...groups, ...importedGroups],
+        members,
+        favourites: [...new Set([...org.favourites, ...(result.favourites ?? [])])]
+      });
+    }
     const manual = new Set(prefs.manual);
     for (const name of imported) {
       if (!discoveredHosts.includes(name)) manual.add(name);
@@ -438,7 +503,7 @@
   }
 
   function panel(): Panel {
-    return { selected, settings: settingsVisible, terminal: terminalVisible, history: historyVisible, sftp: sftpHost, session: sessionHost };
+    return { selected, settings: settingsVisible, terminal: terminalVisible, history: historyVisible, sftp: sftpHost };
   }
 
   function applyPanel(next: Panel) {
@@ -447,7 +512,6 @@
     terminalVisible = next.terminal;
     historyVisible = next.history;
     sftpHost = next.sftp;
-    sessionHost = next.session;
     keyHost = '';
   }
 
@@ -457,7 +521,42 @@
   const paneView = { terminal: 'terminal', history: 'history', sftp: 'sftp' } as const satisfies Record<string, PaneView>;
   function choose(host: string, mode: PaneView = 'dashboard') {
     applyPanel(selectServer(panel(), host, servers, mode));
-    void revealCard(host);
+    if (mode === 'terminal') openTerminal(host);
+    else void revealCard(host);
+  }
+
+  // ---- SSH tabs -------------------------------------------------------------
+  // Opening a tab starts an independent session; nothing else is touched.
+  function openTerminal(host: string) {
+    if (!servers.includes(host)) return;
+    const next = openTab(tabs, host);
+    if (!next) { storageError = `Открыто максимум вкладок (${TAB_MAX}). Закройте одну из них.`; return; }
+    storageError = '';
+    tabs = next;
+    terminalVisible = true;
+    settingsVisible = false;
+    sftpHost = '';
+    historyVisible = false;
+  }
+
+  function tabState(id: number, state: 'connected' | 'exited', exitCode: number | null) {
+    tabs = setTabState(tabs, id, state, exitCode);
+  }
+
+  // Closing a live session asks first; an exited one closes immediately.
+  function requestCloseTab(id: number) {
+    const tab = tabs.byId[id];
+    if (!tab) return;
+    if (tab.state === 'exited') { closeTabNow(id); return; }
+    closingTab = id;
+  }
+
+  function closeTabNow(id: number) {
+    closingTab = null;
+    const wasActive = tabs.active === id;
+    tabs = closeTab(tabs, id);
+    // The pane is unmounted by the {#each} below, which closes the SSH session.
+    if (wasActive && tabs.order.length === 0) terminalVisible = false;
   }
 
   // Выбранная карточка прокручивается в видимую область Dashboard (Issue #3):
@@ -492,19 +591,9 @@
     </button>
 
     {#if !collapsed}
-      <p class="label">SERVERS · {servers.length}</p>
-      <input placeholder="Поиск серверов" bind:value={query} />
-
-      <div class="hosts">
-        {#each filtered as host (host)}
-          <button class:selected={selected === host}
-            onclick={() => choose(host)}>
-            <i class:ok={info(host).state === 'ok'}
-               class:locked={info(host).state === 'locked'} class:failed={info(host).state === 'offline'}></i>
-            {host}
-          </button>
-        {/each}
-      </div>
+      <input placeholder="Поиск: имя, адрес, пользователь, группа" bind:value={query} aria-label="Поиск серверов" />
+      <Sidebar {servers} {org} {filtered} {selected} {collapsed} {query} {info}
+        onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} />
 
       <input placeholder="SSH-алиас" bind:value={alias} />
       <button onclick={addServer}>+ Добавить</button>
@@ -534,9 +623,9 @@
   <main>
     <header>
       <div>
-        <h1>{settingsVisible ? 'Настройки' : sftpHost ? 'SFTP' : terminalVisible ? sessionHost : historyVisible ? 'История' : selected || 'Dashboard'}</h1>
+        <h1>{settingsVisible ? 'Настройки' : sftpHost ? 'SFTP' : terminalVisible ? (activeTab?.title ?? 'SSH') : historyVisible ? 'История' : selected || 'Dashboard'}</h1>
         <small>
-          {settingsVisible ? 'Синхронизация между устройствами' : sftpHost || (terminalVisible ? (selected === sessionHost ? 'Interactive SSH session' : `SSH-сессия · ${sessionHost} · выбран ${selected}`) : historyVisible ? selected : selected ? 'Infrastructure · выбранный сервер' : 'Infrastructure')}
+          {settingsVisible ? 'Синхронизация между устройствами' : sftpHost || (terminalVisible ? `${activeTab?.host ?? ''} · ${tabs.order.length} вклад.` : historyVisible ? selected : selected ? 'Infrastructure · выбранный сервер' : 'Infrastructure')}
         </small>
       </div>
 
@@ -548,8 +637,8 @@
         <button onclick={() => refresh(selected)}>
           Мониторинг
         </button>
-        <button onclick={() => applyPanel(closeView(panel()))}>
-          Закрыть терминал
+        <button onclick={() => applyPanel(closeView(panel()))} title="Сессии остаются открытыми в фоне">
+          Свернуть терминал
         </button>
       {:else if historyVisible && selected}
         <button onclick={() => applyPanel(closeView(panel()))}>Dashboard</button>
@@ -567,22 +656,23 @@
       {/if}
     </header>
 
+    <!-- The tab strip is always visible: sessions outlive every navigation. -->
+    <TerminalTabs tabs={tabList} activeId={tabs.active} canOpen={!!selected && !!lockState && !lockState.locked}
+      onClose={requestCloseTab} onActivate={id => { tabs = activateTab(tabs, id); terminalVisible = true; settingsVisible = false; sftpHost = ''; historyVisible = false; }}
+      onRename={(id, title) => { tabs = renameTab(tabs, id, title); }} onOpen={() => openTerminal(selected)} />
+
     {#if settingsVisible}
       <SettingsPanel {dashboard} apply={applySynced} {applyImport} bind:busy={settingsBusy} />
     {:else if sftpHost}
       {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
-    {:else if terminalVisible}
+    {:else if terminalVisible && activeTab}
       <div class="terminal-area">
-        {#if info(selected).metrics}
-          {@const m = info(selected).metrics!}
+        {#if info(activeTab.host).metrics}
+          {@const m = info(activeTab.host).metrics!}
           <div class="summary">
             CPU {m.cpu}% · RAM {m.ram}% · Disk {m.disk}%
           </div>
         {/if}
-
-        {#key sessionHost}
-          <TerminalPane host={sessionHost} locked={!!lockState?.locked} />
-        {/key}
       </div>
     {:else if historyVisible && selected}
       <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
@@ -658,12 +748,36 @@
       </div>
     {/if}
 
+    <!-- All tabs stay mounted (hidden ones via display:none) so xterm keeps each buffer. -->
+    <div class="panes" class:raised={terminalVisible && !settingsVisible && !sftpHost && !(historyVisible && selected)}>
+      {#each tabs.order as id (id)}
+        {@const tab = tabs.byId[id]}
+        <TerminalPane tabId={id} host={tab.host} locked={!!lockState?.locked}
+          visible={terminalVisible && tabs.active === id && !settingsVisible && !sftpHost && !(historyVisible && selected)}
+          onState={tabState} />
+      {/each}
+    </div>
+
     <footer>
       <span>OpenSSH · Local only</span>
       <span>{servers.length} hosts · {online} SSH OK</span>
     </footer>
   </main>
 </div>
+
+{#if closingTab !== null}
+  {@const pending = tabs.byId[closingTab]}
+  <div class="confirm-shade" role="dialog" aria-modal="true" aria-label="Закрыть вкладку">
+    <div class="confirm-card">
+      <h3>Закрыть вкладку «{pending?.title}»?</h3>
+      <p>SSH-сессия с {pending?.host} будет завершена.</p>
+      <div class="actions">
+        <button class="primary" onclick={() => closeTabNow(closingTab!)}>Закрыть вкладку</button>
+        <button onclick={() => { closingTab = null; terminalVisible = true; tabs = activateTab(tabs, pending!.id); }}>Отмена</button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if lockState?.locked}
   <div class="lock-screen" class:light role="dialog" aria-modal="true" aria-label="Fernruf заблокирован">
@@ -771,30 +885,7 @@
   button:disabled { opacity: .5; cursor: default; }
   .nav { text-align: left; }
   .active { background: var(--active); color: var(--active-text); }
-  .label { font-size: 10px; color: var(--muted); letter-spacing: 1px; }
-  small { color: var(--muted); }
-
-  .hosts {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-  }
-
-  .hosts button {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    margin-bottom: 4px;
-    border-color: transparent;
-    background: transparent;
-    text-align: left;
-  }
-
-  .hosts button.selected {
-    background: var(--surface);
-    border-color: var(--line);
-  }
+    small { color: var(--muted); }
 
   .bottom { margin-top: auto; }
   .bottom button { width: 100%; }
@@ -936,6 +1027,20 @@
   }
   .auto input:checked { background: var(--accent); }
   .auto input:checked::before { transform: translateX(10px); background: var(--panel); }
+
+  /* Tab panes live outside the switched views so they are never unmounted. */
+  .panes { display: contents; }
+  .confirm-shade {
+    position: fixed; inset: 0; z-index: 900; display: grid; place-items: center;
+    padding: 24px; box-sizing: border-box; background: rgba(0, 0, 0, .45);
+  }
+  .confirm-card {
+    width: min(380px, 100%); padding: 22px 24px; box-sizing: border-box;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  }
+  .confirm-card h3 { margin: 0 0 6px; font-size: 15px; }
+  .confirm-card p { margin: 0; color: var(--muted); font-size: 12px; }
+  .confirm-card .actions { margin: 16px 0 0; }
 
   .lock-screen {
     --bg: #191919;

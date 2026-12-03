@@ -1,10 +1,14 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tauri::{State, ipc::Channel};
+
+/// Independent SSH sessions open at once (one per tab).
+pub const MAX_SESSIONS: usize = 12;
 
 type Process = Box<dyn Child + Send + Sync>;
 
@@ -67,8 +71,9 @@ impl Flow {
 }
 
 struct Session {
-    id: u32,
-    master: Box<dyn MasterPty + Send>,
+    // `MasterPty` is `Send` but not `Sync`; the mutex keeps `Session` shareable
+    // between the threads Tauri manages state on. Resize is short and rare.
+    master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Arc<tokio::sync::Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Option<Process>>>,
     flow: Arc<Flow>,
@@ -95,19 +100,33 @@ fn stop(child: &mut Process) -> u32 {
     child.wait().map_or(255, |s| s.exit_code())
 }
 
+/// Every open tab owns one session; switching tabs never closes the others.
 #[derive(Default)]
 pub struct TerminalState {
-    current: Mutex<Option<Session>>,
+    sessions: Mutex<HashMap<u32, Arc<Session>>>,
     next_id: AtomicU32,
     generation: AtomicU32,
 }
 
 impl TerminalState {
     pub fn invalidate(&self) {
-        if let Ok(mut current) = self.current.lock() {
+        if let Ok(mut sessions) = self.sessions.lock() {
             self.generation.fetch_add(1, Ordering::SeqCst);
-            current.take();
+            // Dropping a Session stops its SSH process group and may wait for it:
+            // do that only after the lock is released, never while holding it.
+            let taken = std::mem::take(&mut *sessions);
+            drop(sessions);
+            drop(taken);
         }
+    }
+    fn session(&self, id: u32) -> Result<Arc<Session>, String> {
+        self.sessions
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(&id)
+            .cloned()
+            .filter(|s| !s.finished.load(Ordering::Acquire))
+            .ok_or_else(|| "No active terminal".to_string())
     }
 }
 #[tauri::command]
@@ -117,8 +136,8 @@ pub fn terminal_generation(state: State<'_, TerminalState>) -> u32 {
 
 #[tauri::command]
 pub fn terminal_ack(state: State<'_, TerminalState>, id: u32, sequence: u64) -> Result<(), String> {
-    let current = state.current.lock().map_err(|e| e.to_string())?;
-    if let Some(s) = current.as_ref().filter(|s| s.id == id) {
+    let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+    if let Some(s) = sessions.get(&id) {
         s.flow.ack(sequence);
     }
     Ok(())
@@ -178,20 +197,27 @@ pub fn terminal_open(
         return Err("Invalid SSH alias".into());
     }
 
-    let mut current = state.current.lock().map_err(|e| e.to_string())?;
+    let mut sessions = state.sessions.lock().map_err(|e| e.to_string())?;
 
     if generation != state.generation.load(Ordering::SeqCst) {
         return Err("WebView reloaded".into());
     }
 
-    if current
-        .as_ref()
-        .is_some_and(|s| !s.finished.load(Ordering::Acquire))
-    {
-        return Err("Terminal already active".into());
+    // Finished sessions are reaped so their ids cannot be reused by accident.
+    // They are dropped after the lock: dropping may wait for a process to exit.
+    let finished: Vec<_> = {
+        let done: Vec<u32> = sessions
+            .iter()
+            .filter(|(_, s)| s.finished.load(Ordering::Acquire))
+            .map(|(id, _)| *id)
+            .collect();
+        done.into_iter().filter_map(|id| sessions.remove(&id)).collect()
+    };
+    // Dropping may wait for the process to exit: do it after the lock is released.
+    drop(finished);
+    if sessions.len() >= MAX_SESSIONS {
+        return Err(format!("Открыто слишком много сессий (максимум {MAX_SESSIONS})"));
     }
-
-    current.take();
 
     let pair = native_pty_system()
         .openpty(size(cols, rows))
@@ -236,14 +262,14 @@ pub fn terminal_open(
         .wrapping_add(1);
 
     let flow = Arc::new(Flow::default());
-    *current = Some(Session {
+    let session = Arc::new(Session {
         flow: flow.clone(),
-        id,
-        master: pair.master,
+        master: Mutex::new(pair.master),
         writer: Arc::new(tokio::sync::Mutex::new(writer)),
         child,
         finished,
     });
+    sessions.insert(id, session);
 
     let worker = std::thread::Builder::new()
         .name("ssh-pty-output".into())
@@ -303,7 +329,7 @@ pub fn terminal_open(
         });
 
     if let Err(e) = worker {
-        current.take();
+        sessions.remove(&id);
         return Err(e.to_string());
     }
     Ok(id)
@@ -321,18 +347,12 @@ pub async fn terminal_write(
         return Err("Input too large".into());
     }
 
-    let mut writer = {
-        let current = state.current.lock().map_err(|e| e.to_string())?;
-
-        current
-            .as_ref()
-            .filter(|s| s.id == id && !s.finished.load(Ordering::Acquire))
-            .ok_or("No active terminal")?
-            .writer
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| "Terminal input is busy")?
-    };
+    let mut writer = state
+        .session(id)?
+        .writer
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "Terminal input is busy")?;
 
     tauri::async_runtime::spawn_blocking(move || {
         writer.write_all(&data).map_err(|e| e.to_string())?;
@@ -351,25 +371,24 @@ pub fn terminal_resize(
     rows: u16,
 ) -> Result<(), String> {
     lock.guard(std::time::Instant::now())?;
-    let current = state.current.lock().map_err(|e| e.to_string())?;
-
-    current
-        .as_ref()
-        .filter(|s| s.id == id && !s.finished.load(Ordering::Acquire))
-        .ok_or("No active terminal")?
+    state
+        .session(id)?
         .master
+        .lock()
+        .map_err(|e| e.to_string())?
         .resize(size(cols, rows))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn terminal_close(state: State<'_, TerminalState>, id: u32) -> Result<(), String> {
-    let mut current = state.current.lock().map_err(|e| e.to_string())?;
-
-    if current.as_ref().is_some_and(|s| s.id == id) {
-        current.take();
-    }
-
+    let session = {
+        let mut sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+        sessions.remove(&id)
+    };
+    // Dropping the Session kills its process group and wakes the output thread.
+    // This can wait for the process, so it happens after the lock is released.
+    drop(session);
     Ok(())
 }
 
@@ -401,6 +420,48 @@ mod tests {
         assert!(args.contains(&"-tt"));
         assert!(args.contains(&"BatchMode=no"));
     }
+    #[test]
+    fn many_sessions_coexist_and_are_closed_by_id() {
+        // Two sessions at once: the second is not refused, closing one leaves the other
+        // alive, and invalidate closes everything. A short-lived shell stands in for ssh.
+        let state = std::sync::Arc::new(TerminalState::default());
+        let open = |state: &TerminalState| {
+            let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.arg("-c");
+            cmd.arg("sleep 30");
+            let child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+            let finished = Arc::new(AtomicBool::new(false));
+            let id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let writer = pair.master.take_writer().unwrap();
+            let session = Arc::new(Session {
+                flow: Arc::new(Flow::default()),
+                master: Mutex::new(pair.master),
+                writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                child: Arc::new(Mutex::new(Some(child))),
+                finished,
+            });
+            state.sessions.lock().unwrap().insert(id, session);
+            id
+        };
+        let a = open(&state);
+        let b = open(&state);
+        assert_ne!(a, b);
+        assert!(state.session(a).is_ok());
+        assert!(state.session(b).is_ok(), "a second session is allowed");
+        // Closing by id removes only that session; the drop stops just that process.
+        let started = std::time::Instant::now();
+        let removed = state.sessions.lock().unwrap().remove(&a);
+        drop(removed);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "close must not hang");
+        assert!(state.session(a).is_err());
+        assert!(state.session(b).is_ok(), "the other session survives");
+        state.invalidate();
+        assert!(state.session(b).is_err(), "invalidate closes everything");
+        assert!(state.sessions.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn document_reload_invalidates_generation() {
         let state = TerminalState::default();

@@ -7,8 +7,8 @@
   import AppLockPanel from './AppLockPanel.svelte';
 
   type Profile = { id: string; alias: string; group?: string };
-  type Group = { id: string; name: string };
-  type SyncedState = { profiles: Profile[]; groups: Group[]; settings: Record<string, unknown> };
+  type Group = { id: string; name: string; parent?: string | null };
+  type SyncedState = { profiles: Profile[]; groups: Group[]; favourites?: string[]; settings: Record<string, unknown> };
   type Conflict = {
     id: string; kind: string; title: string; local: unknown; remote: unknown;
     local_deleted: boolean; remote_deleted: boolean; detected_at: number;
@@ -24,6 +24,8 @@
   type LocalInput = {
     authoritative: boolean;
     profiles: { alias: string; group?: string }[];
+    groups: { id: string; name: string; parent?: string }[];
+    favourites: string[];
     discovered: string[];
     settings: Record<string, unknown>;
   };
@@ -31,6 +33,8 @@
     ready: boolean;
     stateToken: string | null;
     profiles: { alias: string; group?: string }[];
+    groups: { id: string; name: string; parent?: string }[];
+    favourites: string[];
     discovered: string[];
     settings: Record<string, unknown>;
   };
@@ -52,7 +56,8 @@
   };
   type BackupImportResult = {
     profiles: { alias: string; group?: string }[];
-    groups: { name: string }[];
+    groups: { id?: string; name: string; parent?: string | null }[];
+    favourites: string[];
     settings: Record<string, unknown>;
     written: string[]; keys_written: string[];
     journal: { path: string; action: string }[];
@@ -65,7 +70,9 @@
   let { dashboard, apply, applyImport, busy = $bindable(false) }: {
     dashboard: Dashboard;
     apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean;
-    applyImport: (result: { profiles: { alias: string; group?: string }[]; settings: Record<string, unknown> }) => void;
+    applyImport: (result: { profiles: { alias: string; group?: string }[];
+      groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
+      settings: Record<string, unknown> }) => void;
     busy?: boolean;
   } = $props();
 
@@ -89,6 +96,8 @@
     return {
       authoritative: dashboard.ready,
       profiles: dashboard.profiles,
+      groups: dashboard.groups,
+      favourites: dashboard.favourites,
       discovered: dashboard.discovered,
       settings: dashboard.settings
     };
@@ -213,8 +222,8 @@
     if (deleted) return 'Удалено';
     if (value === null || value === undefined) return '—';
     const object = value as Record<string, unknown>;
-    if (typeof object.alias === 'string') return typeof object.group === 'string' ? object.alias + ' · ' + object.group : object.alias;
-    if (typeof object.name === 'string') return object.name;
+    if (typeof object.alias === 'string') return typeof object.group === 'string' ? object.alias + ' · группа' : object.alias;
+    if (typeof object.name === 'string') return typeof object.parent === 'string' ? object.name + ' → вложенная' : object.name;
     if (typeof object.key === 'string') return `${object.key}: ${JSON.stringify(object.value)}`;
     return JSON.stringify(value);
   }
@@ -353,7 +362,8 @@
           passphrase: backupPassphrase,
           confirmation: backupConfirmation,
           profiles: dashboard.profiles,
-          groups: [],
+          groups: dashboard.groups,
+          favourites: dashboard.favourites,
           settings: dashboard.settings,
           include_config: includeConfig,
           include_keys: includeKeys,
@@ -411,8 +421,8 @@
         overwriteConfig,
         overwriteKeys
       });
-      applyImport({ profiles: result.profiles, settings: result.settings });
-      importMessage = `Импортировано: профилей ${result.profiles.length}, файлов SSH ${result.written.length}, ключей ${result.keys_written.length}. Журнал: ${result.journal.length} записей.`;
+      applyImport({ profiles: result.profiles, groups: result.groups, favourites: result.favourites, settings: result.settings });
+      importMessage = `Импортировано: профилей ${result.profiles.length}, групп ${result.groups.length}, файлов SSH ${result.written.length}, ключей ${result.keys_written.length}. Журнал: ${result.journal.length} записей.`;
       preview = undefined;
       importPassphrase = '';
     } catch (e) {

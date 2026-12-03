@@ -28,7 +28,10 @@ const MAX_PASSPHRASE: usize = 1024;
 const MIN_PASSPHRASE: usize = 20;
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
 const FORMAT: &str = "fernruf-backup";
-const SCHEMA_VERSION: u32 = 1;
+/// Schema 2 adds nested groups (ids and parents) and favourites. Archives written by
+/// earlier builds (schema 1, groups identified by name) are still readable.
+const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_V1: u32 = 1;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -79,6 +82,12 @@ pub struct ProfileInput {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct GroupInput {
     pub name: String,
+    /// Stable group id; absent in schema-1 archives, where the name is the identity.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Parent group id for nesting.
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -104,6 +113,9 @@ struct Archive {
     app_version: String,
     profiles: Vec<ProfileInput>,
     groups: Vec<GroupInput>,
+    /// Favourite aliases (schema 2).
+    #[serde(default)]
+    favourites: Vec<String>,
     settings: BTreeMap<String, Value>,
     config: Vec<ArchiveFile>,
     keys: Vec<ArchiveKey>,
@@ -124,11 +136,36 @@ impl Drop for Archive {
 }
 
 impl Archive {
+    /// Brings an older archive to the current schema in place. Schema 1 named groups
+    /// by their display name; schema 2 gives each a stable id derived from that name,
+    /// the same key synchronisation uses for groups created without an explicit id.
+    fn upgrade(&mut self) {
+        if self.schema_version >= SCHEMA_VERSION {
+            return;
+        }
+        use crate::sync::model::stable_id;
+        for group in &mut self.groups {
+            if group.id.is_none() {
+                group.id = Some(stable_id("group", &group.name));
+            }
+        }
+        for profile in &mut self.profiles {
+            if let Some(name) = profile.group.take() {
+                profile.group = self
+                    .groups
+                    .iter()
+                    .find(|g| g.name == name)
+                    .and_then(|g| g.id.clone());
+            }
+        }
+        self.schema_version = SCHEMA_VERSION;
+    }
+
     fn validate(&self) -> Result<(), String> {
-        if self.format != FORMAT || self.schema_version != SCHEMA_VERSION || self.created_at < 0 {
+        if self.format != FORMAT || self.created_at < 0 || !(SCHEMA_V1..=SCHEMA_VERSION).contains(&self.schema_version) {
             return Err("Неподдерживаемый или повреждённый архив".into());
         }
-        if self.profiles.len() > 2048 || self.groups.len() > 1024 {
+        if self.profiles.len() > 2048 || self.groups.len() > 1024 || self.favourites.len() > 2048 {
             return Err("Слишком много записей в архиве".into());
         }
         let mut aliases = BTreeSet::new();
@@ -145,10 +182,51 @@ impl Archive {
                 return Err("Повторяющийся SSH-алиас в архиве".into());
             }
         }
-        let mut groups = BTreeSet::new();
+        // Schema 1 identified groups by name and referenced them by name. Schema 2 uses
+        // stable ids; both are validated here and schema-1 archives are upgraded on read.
+        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for group in &self.groups {
-            if !valid_text(&group.name, 128) || !groups.insert(&group.name) {
+            if !valid_text(&group.name, 128) || !names.insert(group.name.as_str()) {
                 return Err("Некорректная или повторяющаяся группа в архиве".into());
+            }
+            match &group.id {
+                None if self.schema_version >= SCHEMA_VERSION => {
+                    return Err("В группе архива нет идентификатора".into());
+                }
+                Some(id) => {
+                    if !crate::sync::model::valid_id(id) || !ids.insert(id.as_str()) {
+                        return Err("Некорректный или повторяющийся идентификатор группы".into());
+                    }
+                }
+                None => {}
+            }
+        }
+        for group in &self.groups {
+            if let Some(parent) = &group.parent {
+                if !ids.contains(parent.as_str()) || parent == group.id.as_deref().unwrap_or("") {
+                    return Err("Некорректная родительская группа в архиве".into());
+                }
+            }
+        }
+        for profile in &self.profiles {
+            let Some(group) = &profile.group else { continue };
+            let known = if self.schema_version == SCHEMA_V1 {
+                names.contains(group.as_str())
+            } else {
+                ids.contains(group.as_str())
+            };
+            if !known {
+                return Err("Профиль ссылается на неизвестную группу".into());
+            }
+        }
+        let mut favourites = BTreeSet::new();
+        for alias in &self.favourites {
+            if self.schema_version < SCHEMA_VERSION {
+                return Err("Избранное недоступно в архиве этой версии".into());
+            }
+            if !valid_alias(alias) || !favourites.insert(alias.as_str()) {
+                return Err("Некорректное избранное в архиве".into());
             }
         }
         if self.settings.len() > 64 {
@@ -337,8 +415,9 @@ fn open(passphrase: &str, bytes: &[u8]) -> Result<Archive, String> {
     if plaintext.len() > MAX_PLAIN {
         return Err("Архив слишком велик".into());
     }
-    let archive: Archive = serde_json::from_slice(&plaintext).map_err(|_| fail())?;
+    let mut archive: Archive = serde_json::from_slice(&plaintext).map_err(|_| fail())?;
     archive.validate()?;
+    archive.upgrade();
     Ok(archive)
 }
 
@@ -522,6 +601,8 @@ pub struct ExportRequest {
     #[serde(default)]
     pub groups: Vec<GroupInput>,
     #[serde(default)]
+    pub favourites: Vec<String>,
+    #[serde(default)]
     pub settings: BTreeMap<String, Value>,
     #[serde(default)]
     pub include_config: bool,
@@ -601,9 +682,33 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
     for group in &mut groups {
         group.name = group.name.trim().to_owned();
     }
+    // Groups are identified by id so that same-named groups may nest in different
+    // parents; a group supplied without an id gets one derived from its name.
     groups.retain(|group| valid_text(&group.name, 128));
-    groups.sort_by(|a, b| a.name.cmp(&b.name));
-    groups.dedup_by(|a, b| a.name == b.name);
+    for group in &mut groups {
+        group.id.get_or_insert_with(|| crate::sync::model::stable_id("group", &group.name));
+    }
+    // A profile may reference its group by id (the UI) or, for a group supplied without
+    // an id, by the name the caller used. Resolve names to the ids assigned above.
+    for profile in &mut profiles {
+        if let Some(group) = &profile.group {
+            if !groups.iter().any(|g| g.id.as_deref() == Some(group.as_str())) {
+                profile.group = groups
+                    .iter()
+                    .find(|g| g.name == *group)
+                    .and_then(|g| g.id.clone());
+            }
+        }
+    }
+    groups.sort_by(|a, b| a.id.cmp(&b.id));
+    groups.dedup_by(|a, b| a.id == b.id);
+    let mut favourites: Vec<String> = request
+        .favourites
+        .into_iter()
+        .filter(|alias| valid_alias(alias) && profiles.iter().any(|p| &p.alias == alias))
+        .collect();
+    favourites.sort();
+    favourites.dedup();
     let archive = Archive {
         format: FORMAT.into(),
         schema_version: SCHEMA_VERSION,
@@ -611,6 +716,7 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
         app_version: env!("CARGO_PKG_VERSION").into(),
         profiles,
         groups,
+        favourites,
         settings: normalize_settings(request.settings),
         config: if request.include_config {
             collect_config(home)?
@@ -808,6 +914,8 @@ pub struct ImportJournalEntry {
 pub struct ImportResult {
     pub profiles: Vec<ProfileInput>,
     pub groups: Vec<GroupInput>,
+    /// Favourites whose server is part of the imported selection.
+    pub favourites: Vec<String>,
     pub settings: BTreeMap<String, Value>,
     pub written: Vec<String>,
     pub keys_written: Vec<String>,
@@ -1235,9 +1343,16 @@ fn import_inner(
         .filter(|(key, _)| selection.settings.contains(key))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
+    let favourites = archive
+        .favourites
+        .iter()
+        .filter(|alias| selection.profiles.contains(alias))
+        .cloned()
+        .collect();
     Ok(ImportResult {
         profiles: selected_profiles,
         groups: selected_groups,
+        favourites,
         settings: selected_settings,
         written,
         keys_written,
@@ -1427,7 +1542,10 @@ mod tests {
             ],
             groups: vec![GroupInput {
                 name: "work".into(),
+                id: None,
+                parent: None,
             }],
+            favourites: vec!["alpha".into()],
             settings: BTreeMap::from([
                 ("theme".into(), Value::String("light".into())),
                 ("unknown".into(), Value::String("ignored".into())),
@@ -1448,6 +1566,90 @@ mod tests {
             request(&home.path().join("backup.fernbackup"), true, true),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn legacy_schema_1_archive_still_opens_and_is_upgraded() {
+        // An archive written by an earlier build: groups identified by name, no ids,
+        // no nesting, no favourites. It must open and become schema 2 on read.
+        let legacy = Archive {
+            format: FORMAT.into(),
+            schema_version: SCHEMA_V1,
+            created_at: 1,
+            app_version: "0.6.3".into(),
+            profiles: vec![ProfileInput { alias: "alpha".into(), group: Some("work".into()) }],
+            groups: vec![GroupInput { name: "work".into(), id: None, parent: None }],
+            favourites: Vec::new(),
+            settings: BTreeMap::from([("theme".into(), Value::String("dark".into()))]),
+            config: Vec::new(),
+            keys: Vec::new(),
+        };
+        // The schema-1 rules accept a group referenced by name.
+        legacy.validate().unwrap();
+        let bytes = seal(PASS, &legacy).unwrap();
+        let opened = open(PASS, &bytes).unwrap();
+        assert_eq!(opened.schema_version, SCHEMA_VERSION, "upgraded on read");
+        let work = &opened.groups[0];
+        assert_eq!(work.name, "work");
+        let id = work.id.clone().expect("legacy group gets a stable id");
+        assert_eq!(id, crate::sync::model::stable_id("group", "work"));
+        assert_eq!(opened.profiles[0].group.as_deref(), Some(id.as_str()), "profile now references the id");
+        opened.validate().unwrap();
+        assert!(opened.favourites.is_empty());
+    }
+
+    #[test]
+    fn nested_groups_and_favourites_survive_a_round_trip() {
+        let home = Temp::new();
+        home.write(".ssh/config", "Host alpha\n  HostName alpha.example\nHost beta\n  HostName beta.example\n");
+        let parent = crate::sync::model::stable_id("group", "prod");
+        let child = Uuid::new_v4().to_string();
+        let path = home.path().join("backup.fernbackup");
+        let mut req = request(&path, false, false);
+        req.profiles.push(ProfileInput { alias: "beta".into(), group: Some(child.clone()) });
+        req.profiles[0].group = Some(parent.clone());
+        req.groups = vec![
+            GroupInput { name: "prod".into(), id: Some(parent.clone()), parent: None },
+            GroupInput { name: "api".into(), id: Some(child.clone()), parent: Some(parent.clone()) },
+        ];
+        req.favourites = vec!["beta".into(), "ghost".into()];
+        export(home.path(), req).unwrap();
+        let opened = open(PASS, &fs::read(&path).unwrap()).unwrap();
+        assert_eq!(opened.groups.len(), 2);
+        // Groups are stored sorted by id, so look the nested one up by name.
+        let api = opened.groups.iter().find(|g| g.name == "api").unwrap();
+        assert_eq!(api.id.as_deref(), Some(child.as_str()));
+        assert_eq!(api.parent.as_deref(), Some(parent.as_str()));
+        let beta = opened.profiles.iter().find(|p| p.alias == "beta").unwrap();
+        assert_eq!(beta.group.as_deref(), Some(child.as_str()));
+        // A favourite without its server in the archive is dropped rather than dangling.
+        assert_eq!(opened.favourites, vec!["beta".to_string()]);
+    }
+
+    #[test]
+    fn schema_2_rejects_groups_without_ids_and_dangling_parents() {
+        let mut archive = Archive {
+            format: FORMAT.into(),
+            schema_version: SCHEMA_VERSION,
+            created_at: 1,
+            app_version: "0.7.0".into(),
+            profiles: Vec::new(),
+            groups: vec![GroupInput { name: "a".into(), id: None, parent: None }],
+            favourites: Vec::new(),
+            settings: BTreeMap::new(),
+            config: Vec::new(),
+            keys: Vec::new(),
+        };
+        assert!(archive.validate().is_err(), "schema 2 requires group ids");
+        let id = Uuid::new_v4().to_string();
+        archive.groups[0].id = Some(id.clone());
+        archive.groups[0].parent = Some(id.clone());
+        assert!(archive.validate().is_err(), "a group is its own parent");
+        archive.groups[0].parent = Some(Uuid::new_v4().to_string());
+        assert!(archive.validate().is_err(), "parent must exist");
+        archive.groups[0].parent = None;
+        archive.profiles.push(ProfileInput { alias: "x".into(), group: Some("by-name".into()) });
+        assert!(archive.validate().is_err(), "schema 2 references groups by id");
     }
 
     #[test]
@@ -1590,6 +1792,7 @@ mod tests {
             app_version: "test".into(),
             profiles: Vec::new(),
             groups: Vec::new(),
+            favourites: Vec::new(),
             settings: BTreeMap::new(),
             config: vec![ArchiveFile {
                 path: ".ssh/../../escape".into(),

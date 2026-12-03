@@ -60,6 +60,9 @@ pub struct LocalStateInput {
     pub groups: Option<Vec<GroupInput>>,
     #[serde(default)]
     pub discovered: BTreeSet<String>,
+    /// Aliases marked as favourites: a complete user-managed set, like profiles.
+    #[serde(default)]
+    pub favourites: Vec<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
 }
@@ -76,12 +79,16 @@ pub struct GroupInput {
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
+    /// Parent group id; `None` is the root.
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SyncedProfile {
     pub id: String,
     pub alias: String,
+    /// Group id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
 }
@@ -90,12 +97,15 @@ pub struct SyncedProfile {
 pub struct SyncedGroup {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 #[derive(Default, Debug, Serialize)]
 pub struct SyncedState {
     pub profiles: Vec<SyncedProfile>,
     pub groups: Vec<SyncedGroup>,
+    pub favourites: Vec<String>,
     pub settings: BTreeMap<String, Value>,
 }
 
@@ -148,7 +158,7 @@ pub fn canonical(record: &Record) -> String {
 }
 
 fn valid_record_data(r: &Record) -> bool {
-    if !matches!(r.kind.as_str(), "profile" | "group" | "setting") {
+    if !matches!(r.kind.as_str(), "profile" | "group" | "favourite" | "setting") {
         return false;
     }
     if r.deleted {
@@ -167,7 +177,19 @@ fn valid_record_data(r: &Record) -> bool {
                     .get("group")
                     .is_none_or(|v| v.as_str().is_some_and(|g| valid_text(g, 128)))
         }
-        "group" => data.len() == 1 && text("name").is_some_and(|s| valid_text(s, 128)),
+        "group" => {
+            (data.len() == 1 || (data.len() == 2 && data.contains_key("parent")))
+                && text("name").is_some_and(|s| valid_text(s, 128))
+                && data
+                    .get("parent")
+                    .is_none_or(|v| v.as_str().is_some_and(valid_id))
+        }
+        "favourite" => {
+            data.len() == 1
+                && text("alias").is_some_and(|alias| {
+                    crate::ssh_runner::valid_alias(alias) && stable_id("favourite", alias) == r.id
+                })
+        }
         "setting" => {
             data.len() == 2
                 && text("key").is_some_and(|key| {
@@ -328,7 +350,7 @@ pub fn import_local(
 ) -> Result<(), String> {
     let authoritative = input.authoritative;
     let group_editor = input.groups.is_some();
-    if input.profiles.len() + input.groups.as_ref().map_or(0, Vec::len) > MAX_RECORDS {
+    if input.profiles.len() + input.favourites.len() + input.groups.as_ref().map_or(0, Vec::len) > MAX_RECORDS {
         return Err("Слишком много объектов синхронизации".into());
     }
     let mut seen = BTreeSet::new();
@@ -374,7 +396,25 @@ pub fn import_local(
             None => stable_id("group", name),
         };
         seen.insert(id.clone());
-        upsert(records, id, "group", json!({"name": name}), now)?;
+        let mut data = Map::new();
+        data.insert("name".into(), Value::String(name.into()));
+        match group.parent.as_deref().filter(|p| !p.is_empty()) {
+            None => {}
+            Some(parent) if valid_id(parent) => {
+                data.insert("parent".into(), Value::String(parent.to_owned()));
+            }
+            Some(_) => return Err("Некорректный идентификатор родительской группы".into()),
+        }
+        upsert(records, id, "group", Value::Object(data), now)?;
+    }
+    for alias in input.favourites {
+        let alias = alias.trim();
+        if !crate::ssh_runner::valid_alias(alias) {
+            continue;
+        }
+        let id = stable_id("favourite", alias);
+        seen.insert(id.clone());
+        upsert(records, id, "favourite", json!({"alias": alias}), now)?;
     }
     for (key, value) in input.settings {
         if !ALLOWED_SETTINGS.contains(&key.as_str()) {
@@ -414,12 +454,10 @@ pub fn import_local(
     // Profiles and groups are a complete user-managed set: anything previously supplied by
     // this client and now absent becomes an explicit tombstone. Settings are independent keys.
     for record in records.values_mut() {
-        if authoritative
-            && record.managed
-            && (record.record.kind == "profile" || (group_editor && record.record.kind == "group"))
-            && !seen.contains(&record.record.id)
-            && !record.record.deleted
-        {
+        let user_set = record.record.kind == "profile"
+            || record.record.kind == "favourite"
+            || (group_editor && record.record.kind == "group");
+        if authoritative && record.managed && user_set && !seen.contains(&record.record.id) && !record.record.deleted {
             record.record.deleted = true;
             record.record.data = None;
             record.record.version = next_version(record.record.version)?;
@@ -502,7 +540,7 @@ pub fn merge(
                 LocalRecord {
                     record: record.clone(),
                     base: Some(canonical(record)),
-                    managed: record.kind == "profile" && !record.deleted,
+                    managed: matches!(record.kind.as_str(), "profile" | "favourite") && !record.deleted,
                 },
             );
         }
@@ -581,7 +619,18 @@ pub fn synced_state(records: &BTreeMap<String, LocalRecord>) -> SyncedState {
                     state.groups.push(SyncedGroup {
                         id: record.id.clone(),
                         name: name.into(),
+                        parent: data
+                            .get("parent")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                     });
+                }
+            }
+            "favourite" => {
+                if let Some(alias) = data.get("alias").and_then(Value::as_str) {
+                    if crate::ssh_runner::valid_alias(alias) {
+                        state.favourites.push(alias.into());
+                    }
                 }
             }
             "setting" => {
@@ -598,5 +647,6 @@ pub fn synced_state(records: &BTreeMap<String, LocalRecord>) -> SyncedState {
     }
     state.profiles.sort_by(|a, b| a.alias.cmp(&b.alias));
     state.groups.sort_by(|a, b| a.name.cmp(&b.name));
+    state.favourites.sort();
     state
 }
