@@ -31,6 +31,8 @@
   let selected = $state('');
   let query = $state('');
   let alias = $state('');
+  const manualAlias = $derived(alias.trim());
+  const canAddServer = $derived(/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(manualAlias));
   let light = $state(false);
   let collapsed = $state(false);
   let terminalVisible = $state(false);
@@ -478,8 +480,8 @@
   }
 
   function addServer() {
-    const name = alias.trim();
-    if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)) return;
+    if (!canAddServer) return;
+    const name = manualAlias;
     if (!prefs.manual.includes(name)) { prefs.manual.push(name); save(); }
     if (!servers.includes(name)) servers = [...servers, name];
     selected = name;
@@ -743,10 +745,9 @@
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} />
 
       <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
-      <button onclick={addServer}>{t('nav.add')}</button>
+      <button disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</button>
       <button onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</button>
-      <button disabled={importing || terminalVisible}
-        onclick={importServers}>{t('nav.refresh')}</button>
+      <button disabled={importing} onclick={importServers}>{t('nav.refresh')}</button>
       {#if importError}
         <small>{backend(importError)}</small>
       {/if}

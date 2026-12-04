@@ -19,7 +19,8 @@
 
   // Диалог живёт внутри .app, как и раньше: блокировка App Lock (inert) действует и на него.
   const host = typeof document === 'undefined' ? undefined : (document.querySelector<HTMLElement>('.app') ?? undefined);
-  let card = $state<HTMLDivElement>();
+  // Content's bindable ref defaults to null. Svelte rejects an undefined binding.
+  let card = $state<HTMLDivElement | null>(null);
 
   // Фокус получает первое поле, иначе сама карточка.
   function focusFirst(event: Event) {

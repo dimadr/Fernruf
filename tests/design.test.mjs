@@ -37,6 +37,12 @@ test('a variant never mixes in classes of another variant', () => {
   assert.deepEqual(sizes.map(found => found[0]), ['h-6', 'h-8', 'h-9', 'h-10']);
 });
 
+test('the dialog wrapper initializes the bound content ref to its null default', () => {
+  const wrapper = readFileSync(new URL('src/lib/design/Dialog.svelte', root), 'utf8');
+  assert.match(wrapper, /\$state<HTMLDivElement \| null>\(null\)/);
+  assert.match(wrapper, /<Dialog\.Content bind:ref=\{card\}/);
+});
+
 test('every skin class used in the markup has a rule', async () => {
   const files = globSync('src/**/*.svelte', { cwd: root });
   const sources = files.map(path => readFileSync(new URL(path, root), 'utf8'));
