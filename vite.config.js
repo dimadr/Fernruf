@@ -3,6 +3,7 @@
 // See: https://svelte.dev/docs/kit/single-page-apps
 // See: https://v2.tauri.app/start/frontend/sveltekit/ for more info
 import adapter from "@sveltejs/adapter-static";
+import tailwindcss from "@tailwindcss/vite";
 
 import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vite";
@@ -18,7 +19,9 @@ export default defineConfig(() => ({
     sveltekit({
       preprocess: vitePreprocess(),
       adapter: adapter({ fallback: "index.html" })
-    })
+    }),
+    // Tailwind v4 для дизайн-системы shadcn-svelte (стили — в src/app.css).
+    tailwindcss()
   ],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
