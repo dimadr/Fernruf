@@ -1,6 +1,6 @@
 {
   "name": "fernruf",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Fernruf — local-first SSH client and server manager",
   "type": "module",
   "scripts": {

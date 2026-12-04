@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.7.2-477a68)
+![Version](https://img.shields.io/badge/version-0.8.0-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.7.2** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.0** is the current development milestone. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -24,12 +24,13 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.7.2
+## Available in v0.8.0
 
 | Component | Capabilities |
 | --- | --- |
 | Hosts | Discover aliases from OpenSSH configuration; connection status; encrypted key unlocking through the local SSH agent |
 | Terminal | Interactive SSH sessions using a real pseudo-terminal (PTY) and xterm.js; port forwardings from the user's SSH config are honored, while background probes and SFTP disable them; closing a tab never blocks the window and leaves other sessions running |
+| Workspaces | Up to four terminal windows per workspace, three in a row above the active one; any server from the sidebar can be dropped onto the work area to open a session; the sidebar lists the open sessions of all workspaces, and dragging one moves it to another workspace without reconnecting |
 | Local terminal | `+ Terminal` opens the user's login shell without a server; local and SSH tabs share one strip and the App Lock behaviour |
 | Dashboard | Automatic monitoring of supported remote systems, including CPU, memory and disk usage; selecting a server in the left panel opens it on the right, before and after unlocking App Lock |
 | Groups | Nested groups with create, rename, delete and drag-and-drop; deleting a group keeps its servers and SSH configuration; the structure is restored between launches |
@@ -154,7 +155,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.7.0 | Nested host groups with drag-and-drop, favourites and search, independent SSH tabs, groups and favourites in synchronization and backups | Completed |
 | 0.7.1 | Terminal stability, local terminal tabs, resizable work area, New SSH host dialog, interface languages, sidebar colour | Completed |
 | 0.7.2 | Shared Button and Dialog components, app-wide colour, sidebar fixes and SSH tab fingerprint confirmation | Completed |
-| 0.8 | Workspaces and parallel terminals | Planned |
+| 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
 
