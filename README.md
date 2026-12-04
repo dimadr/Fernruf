@@ -6,14 +6,14 @@ A lightweight, local-first SSH client and server management application for syst
 
 SSH terminals, live server metrics, historical charts and a dual-pane SFTP file manager in a single desktop application. Built around system OpenSSH, not a proprietary connection service.
 
-[Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
+[Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.7.1-477a68)
+![Version](https://img.shields.io/badge/version-0.7.2-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **Development status:** v0.7.1 is the current development milestone. The application, bundle and user interface are now branded Fernruf. The bundle identifier and local data location remain unchanged for compatibility with existing installations. Linux release packaging and the final security audit are pending.
+> **v0.7.2** is the current development milestone. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -24,7 +24,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.7.1
+## Available in v0.7.2
 
 | Component | Capabilities |
 | --- | --- |
@@ -37,12 +37,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | SSH tabs | Up to 12 independent sessions; switching tabs and navigating never ends them; each tab keeps its own scrollback; connection state, renaming, close confirmation; SSH port forwarding from the user's config is kept and busy local ports are reported |
 | History | Local SQLite storage and historical metrics charts |
 | SFTP | Dual-pane local/remote browser; sorting, hidden files, multi-selection, drag and drop, file and directory transfers, progress, speed, cancellation, rename, creation and deletion |
-| Safety | Transfer overwrite and deletion confirmations; staged publication of transferred files; strict SSH host-key verification |
+| Safety | Transfer overwrite and deletion confirmations, staged publication of transferred files, and strict SSH host-key verification with explicit fingerprint confirmation for unknown hosts and rejection of changed keys |
 | Window | Start size fits four server cards (2×2); the user's window size is restored between launches and capped to the screen work area with scaling applied |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings, SSH config and selected keys, with native file dialogs, remembered last directory, preview, preflight validation, staged writes, a restore journal and rollback on error |
 | App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |
-| Appearance | Light and dark themes; Russian, English, German and Simplified Chinese interface; custom sidebar colour with readable text contrast |
+| Appearance | Light and dark themes, Russian, English, German and Simplified Chinese interface, and a custom interface colour with readable text contrast and reset to defaults |
 | New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key or a new Ed25519 key from the system `ssh-keygen`; config preview, backup before appending and a connection test |
 | Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
 
@@ -106,14 +106,14 @@ Competitor descriptions are based on their linked official documentation as of 2
 - SvelteKit, Svelte 5 and TypeScript — interface.
 - xterm.js and portable-pty — interactive terminal.
 - Interface strings — one catalogue (`src/lib/i18n/messages.ts`) with a key per text and four languages; messages from the backend are mapped by exact text or by template.
-- Shared UI — one `Dialog` component rendered inside the application shell; `TerminalArea` owns the split between monitoring and terminals, `TerminalPane` knows nothing about tabs or layout. The component layer planned for 0.7.2 builds on these files.
+- Shared UI — shadcn-svelte Button and Dialog components with semantic colour tokens. Dialogs render inside the application shell. `TerminalArea` manages the split between monitoring and terminals.
 - OpenSSH — connection transport and host verification.
 - SQLite — local settings and monitoring history.
 - RustCrypto — authenticated synchronization containers.
 
 ## Installation and development
 
-The current tested development target is macOS on Apple Silicon. A local DMG is produced with an ad-hoc signature whose integrity is verified before packaging and after extraction; public Developer ID signing, notarization and installation validation are not yet established. Linux packaging is planned for 0.9.
+The current tested development target is macOS on Apple Silicon. Local packages contain an ad-hoc signed APP by default. Developer ID signing, notarization and installation validation are pending. Linux packaging is planned for 0.9.
 
 To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
 
@@ -131,7 +131,7 @@ npm run tauri build -- --bundles app
 npm run package:macos
 ~~~
 
-The packaging script ad-hoc signs the APP when no Developer ID identity is configured, verifies the code signature with `codesign --verify --deep --strict`, creates the DMG with `hdiutil`, then mounts it and verifies the extracted APP signature again. It does not disable Gatekeeper or require Finder automation.
+The packaging script signs the APP with the configured identity or an ad-hoc signature. It checks the APP signature before packaging and after mounting, and checks the disk image with `hdiutil verify`.
 
 Check the frontend and backend:
 
@@ -153,7 +153,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.6.3 | App Lock with six-digit PIN and Touch ID; automatic and manual locking; backend-enforced command guards; sensitive cache clearing | Completed |
 | 0.7.0 | Nested host groups with drag-and-drop, favourites and search, independent SSH tabs, groups and favourites in synchronization and backups | Completed |
 | 0.7.1 | Terminal stability, local terminal tabs, resizable work area, New SSH host dialog, interface languages, sidebar colour | Completed |
-| 0.7.2 | Unified component layer (shadcn-svelte) on top of the shared dialogs, styles and translations | Planned |
+| 0.7.2 | Shared Button and Dialog components, app-wide colour, sidebar fixes and SSH tab fingerprint confirmation | Completed |
 | 0.8 | Workspaces and parallel terminals | Planned |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
