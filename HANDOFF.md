@@ -28,7 +28,7 @@
 | Блок | Содержание | Статус |
 | --- | --- | --- |
 | 0 | Цель и статус этапа в этом файле | выполнен |
-| 1 | Зависимости, `components.json`, `src/lib/utils.ts` | в рабочем дереве, проверен |
+| 1 | Зависимости, `components.json`, `src/lib/utils.ts` | выполнен, коммит «0.7.2 stage 1: design-system dependencies and manifest» |
 | 2 | `src/app.css` (токены и утилиты без preflight), плагин Tailwind в `vite.config.js`, `src/routes/+layout.svelte` | в рабочем дереве, проверен |
 | 3 | Проверить рабочую команду `shadcn-svelte add` (временно, с откатом) и записать её | не начат |
 
