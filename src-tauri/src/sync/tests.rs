@@ -76,6 +76,7 @@ fn input(profiles: &[(&str, Option<&str>)], settings: Value) -> LocalStateInput 
         favourites: vec![],
         discovered: Default::default(),
         settings: serde_json::from_value(settings).unwrap(),
+        workspaces: None,
     }
 }
 
@@ -851,4 +852,62 @@ fn group_parent_must_be_a_valid_identifier() {
     model::import_local(&mut records, state, 12).unwrap();
     let child = records.values().find(|r| r.record.data.as_ref().and_then(|d| d.get("name")) == Some(&json!("child"))).unwrap();
     assert_eq!(child.record.data.as_ref().unwrap().get("parent"), Some(&json!(root)));
+}
+
+#[test]
+fn encrypted_workspace_sync_preserves_nested_layout_and_resolves_concurrent_edits() {
+    check(async {
+        let temp = Temp::new();
+        let remote_path = temp.file("workspaces.bin");
+        let a = store(&temp, "a", &remote_path).await;
+        let b = store(&temp, "b", &remote_path).await;
+        let passphrase = "synthetic workspace sync passphrase";
+        let snapshot = crate::workspace_snapshot::example();
+        let state_with = |snapshot| {
+            let mut state = input(&[], json!({}));
+            state.workspaces = Some(snapshot);
+            state
+        };
+
+        // A v1 container is accepted and upgraded when a layout is first published.
+        sync(&a, &mut local(), input(&[], json!({})), passphrase, 100)
+            .await
+            .unwrap();
+        let legacy = crypto::open(passphrase.as_bytes(), &fs::read(&remote_path).unwrap()).unwrap();
+        assert_eq!(legacy.schema_version, 1);
+        sync(&a, &mut local(), state_with(snapshot.clone()), passphrase, 101)
+            .await
+            .unwrap();
+        let encrypted = fs::read(&remote_path).unwrap();
+        assert!(!encrypted.windows(b"sync-fixture-host".len()).any(|w| w == b"sync-fixture-host"));
+        let payload = crypto::open(passphrase.as_bytes(), &encrypted).unwrap();
+        assert_eq!(payload.schema_version, SCHEMA_VERSION);
+
+        let pulled = sync(&b, &mut local(), input(&[], json!({})), passphrase, 102)
+            .await
+            .unwrap();
+        assert!(!pulled.published);
+        assert_eq!(pulled.status.state.workspaces, Some(snapshot.clone()));
+
+        let mut edited = serde_json::to_value(snapshot).unwrap();
+        edited["items"][1]["panes"]["root"]["ratio"] = json!(0.61);
+        let remote: crate::workspace_snapshot::WorkspaceSnapshot =
+            serde_json::from_value(edited.clone()).unwrap();
+        edited["items"][1]["panes"]["root"]["ratio"] = json!(0.47);
+        let here = serde_json::from_value(edited).unwrap();
+
+        sync(&a, &mut local(), state_with(remote.clone()), passphrase, 103)
+            .await
+            .unwrap();
+        let conflicted = sync(&b, &mut local(), state_with(here), passphrase, 104)
+            .await
+            .unwrap();
+        let [conflict] = conflicted.status.conflicts.as_slice() else {
+            panic!("expected exactly one conflict for the complete layout");
+        };
+        assert_eq!(conflict.kind, "workspaces");
+        assert!(!conflicted.published);
+        b.resolve(conflict.id.clone(), true, 105).await.unwrap();
+        assert_eq!(b.load().await.unwrap().state().workspaces, Some(remote));
+    });
 }

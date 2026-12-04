@@ -1,3 +1,4 @@
+use crate::workspace_snapshot::WorkspaceSnapshot;
 use crate::ssh_runner::valid_alias;
 use crate::sync::crypto;
 use serde::{Deserialize, Serialize};
@@ -30,8 +31,9 @@ const PREVIEW_TTL: Duration = Duration::from_secs(300);
 const FORMAT: &str = "fernruf-backup";
 /// Schema 2 adds nested groups (ids and parents) and favourites. Archives written by
 /// earlier builds (schema 1, groups identified by name) are still readable.
-const SCHEMA_VERSION: u32 = 2;
 const SCHEMA_V1: u32 = 1;
+const SCHEMA_V2: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -117,6 +119,8 @@ struct Archive {
     #[serde(default)]
     favourites: Vec<String>,
     settings: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspaces: Option<WorkspaceSnapshot>,
     config: Vec<ArchiveFile>,
     keys: Vec<ArchiveKey>,
 }
@@ -136,11 +140,11 @@ impl Drop for Archive {
 }
 
 impl Archive {
-    /// Brings an older archive to the current schema in place. Schema 1 named groups
+    /// Normalizes legacy group references in place. Schema 1 named groups
     /// by their display name; schema 2 gives each a stable id derived from that name,
     /// the same key synchronisation uses for groups created without an explicit id.
     fn upgrade(&mut self) {
-        if self.schema_version >= SCHEMA_VERSION {
+        if self.schema_version != SCHEMA_V1 {
             return;
         }
         use crate::sync::model::stable_id;
@@ -158,12 +162,22 @@ impl Archive {
                     .and_then(|g| g.id.clone());
             }
         }
-        self.schema_version = SCHEMA_VERSION;
+        self.schema_version = SCHEMA_V2;
     }
 
     fn validate(&self) -> Result<(), String> {
         if self.format != FORMAT || self.created_at < 0 || !(SCHEMA_V1..=SCHEMA_VERSION).contains(&self.schema_version) {
             return Err("Неподдерживаемый или повреждённый архив".into());
+        }
+        if self.schema_version == SCHEMA_VERSION {
+            if !self.config.is_empty() || !self.keys.is_empty() {
+                return Err("Текущий формат архива содержит только данные приложения".into());
+            }
+            if let Some(snapshot) = &self.workspaces {
+                snapshot.validate()?;
+            }
+        } else if self.workspaces.is_some() {
+            return Err("Компоновка недоступна в архиве этой версии".into());
         }
         if self.profiles.len() > 2048 || self.groups.len() > 1024 || self.favourites.len() > 2048 {
             return Err("Слишком много записей в архиве".into());
@@ -191,7 +205,7 @@ impl Archive {
                 return Err("Некорректная или повторяющаяся группа в архиве".into());
             }
             match &group.id {
-                None if self.schema_version >= SCHEMA_VERSION => {
+                None if self.schema_version >= SCHEMA_V2 => {
                     return Err("В группе архива нет идентификатора".into());
                 }
                 Some(id) => {
@@ -222,7 +236,7 @@ impl Archive {
         }
         let mut favourites = BTreeSet::new();
         for alias in &self.favourites {
-            if self.schema_version < SCHEMA_VERSION {
+            if self.schema_version == SCHEMA_V1 {
                 return Err("Избранное недоступно в архиве этой версии".into());
             }
             if !valid_alias(alias) || !favourites.insert(alias.as_str()) {
@@ -458,94 +472,6 @@ fn read_limited(path: &Path, limit: usize) -> Result<String, String> {
     Ok(text)
 }
 
-fn collect_config(home: &Path) -> Result<Vec<ArchiveFile>, String> {
-    let home = home.canonicalize().map_err(|error| error.to_string())?;
-    let config = home.join(".ssh/config");
-    match fs::symlink_metadata(&config) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => return Err("SSH config должен быть обычным файлом".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.to_string()),
-    }
-    let mut files = Vec::new();
-    let mut total = 0usize;
-    for path in crate::ssh_config::config_files(&home)? {
-        let relative = match path.strip_prefix(&home) {
-            Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        if !relative.starts_with(".ssh/") {
-            continue;
-        }
-        let raw = home.join(&relative);
-        let metadata = fs::symlink_metadata(&raw).map_err(|error| error.to_string())?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            continue;
-        }
-        let data = read_limited(&raw, MAX_FILE)?;
-        total = total
-            .checked_add(data.len())
-            .filter(|total| *total <= MAX_PLAIN)
-            .ok_or("SSH config слишком велик")?;
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = metadata.permissions().mode() & 0o777;
-            if mode & 0o022 == 0 { mode } else { 0o600 }
-        };
-        #[cfg(not(unix))]
-        let mode = 0o600;
-        files.push(ArchiveFile {
-            path: relative,
-            data,
-            mode,
-        });
-    }
-    Ok(files)
-}
-
-fn collect_keys(home: &Path, selected: &[String]) -> Result<Vec<ArchiveKey>, String> {
-    if selected.len() > MAX_KEYS {
-        return Err("Выбрано слишком много ключей".into());
-    }
-    let home = home.canonicalize().map_err(|error| error.to_string())?;
-    let mut keys = Vec::new();
-    let mut seen = BTreeSet::new();
-    for relative in selected {
-        let relative_path = safe_relative(relative)?;
-        if !seen.insert(relative.clone()) {
-            continue;
-        }
-        let path = home.join(&relative_path);
-        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err("Выбранный SSH-ключ должен быть обычным файлом".into());
-        }
-        if metadata.len() > MAX_KEY as u64 {
-            return Err("SSH-ключ слишком велик".into());
-        }
-        let private = read_limited(&path, MAX_KEY)?;
-        if !is_private_key(&private) {
-            return Err("Выбранный файл не является приватным SSH-ключом".into());
-        }
-        let public_path = format!("{relative}.pub");
-        let public = match fs::symlink_metadata(home.join(&public_path)) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                Some(read_limited(&home.join(public_path), MAX_KEY)?)
-            }
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-        };
-        keys.push(ArchiveKey {
-            path: relative.clone(),
-            private,
-            public,
-        });
-    }
-    Ok(keys)
-}
-
 #[derive(Serialize)]
 pub struct KeyCandidate {
     pub path: String,
@@ -604,12 +530,7 @@ pub struct ExportRequest {
     pub favourites: Vec<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub include_config: bool,
-    #[serde(default)]
-    pub include_keys: bool,
-    #[serde(default)]
-    pub keys: Vec<String>,
+    pub workspaces: Option<WorkspaceSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -619,8 +540,6 @@ pub struct ExportResult {
     pub profiles: usize,
     pub groups: usize,
     pub settings: usize,
-    pub config_files: usize,
-    pub keys: usize,
 }
 
 fn valid_passphrase(passphrase: &str) -> Result<(), String> {
@@ -718,16 +637,9 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
         groups,
         favourites,
         settings: normalize_settings(request.settings),
-        config: if request.include_config {
-            collect_config(home)?
-        } else {
-            Vec::new()
-        },
-        keys: if request.include_keys {
-            collect_keys(home, &request.keys)?
-        } else {
-            Vec::new()
-        },
+        workspaces: request.workspaces,
+        config: Vec::new(),
+        keys: Vec::new(),
     };
     let bytes = seal(&request.passphrase, &archive)?;
     let mut temp = path.clone();
@@ -768,8 +680,6 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
         profiles: archive.profiles.len(),
         groups: archive.groups.len(),
         settings: archive.settings.len(),
-        config_files: archive.config.len(),
-        keys: archive.keys.len(),
     })
 }
 
@@ -801,6 +711,7 @@ pub struct Preview {
     pub profiles: Vec<String>,
     pub groups: Vec<String>,
     pub settings: Vec<String>,
+    pub workspaces: Option<Vec<Option<String>>>,
     pub config: Vec<PreviewFile>,
     pub keys: Vec<PreviewKey>,
 }
@@ -885,6 +796,10 @@ fn preview(home: &Path, archive: &Archive) -> Result<Preview, String> {
             .map(|group| group.name.clone())
             .collect(),
         settings: archive.settings.keys().cloned().collect(),
+        workspaces: archive
+            .workspaces
+            .as_ref()
+            .map(|snapshot| snapshot.names().map(|name| name.map(str::to_owned)).collect()),
         config,
         keys,
     })
@@ -898,6 +813,8 @@ pub struct ImportSelection {
     pub groups: Vec<String>,
     #[serde(default)]
     pub settings: Vec<String>,
+    #[serde(default)]
+    pub workspaces: bool,
     #[serde(default)]
     pub config: Vec<String>,
     #[serde(default)]
@@ -917,6 +834,7 @@ pub struct ImportResult {
     /// Favourites whose server is part of the imported selection.
     pub favourites: Vec<String>,
     pub settings: BTreeMap<String, Value>,
+    pub workspaces: Option<WorkspaceSnapshot>,
     pub written: Vec<String>,
     pub keys_written: Vec<String>,
     pub journal: Vec<ImportJournalEntry>,
@@ -1167,6 +1085,11 @@ fn import_inner(
 ) -> Result<ImportResult, String> {
     archive.validate()?;
     let home = home.canonicalize().map_err(|error| error.to_string())?;
+    let workspaces = if selection.workspaces {
+        Some(archive.workspaces.clone().ok_or("В архиве отсутствует компоновка")?)
+    } else {
+        None
+    };
     let profile_names: BTreeSet<_> = archive.profiles.iter().map(|p| &p.alias).collect();
     let group_names: BTreeSet<_> = archive.groups.iter().map(|g| &g.name).collect();
     let settings: BTreeSet<_> = archive.settings.keys().collect();
@@ -1354,6 +1277,7 @@ fn import_inner(
         groups: selected_groups,
         favourites,
         settings: selected_settings,
+        workspaces,
         written,
         keys_written,
         journal,
@@ -1377,16 +1301,6 @@ impl Backup {
             *pending = None;
         }
     }
-}
-
-#[tauri::command]
-pub async fn backup_key_candidates(
-    lock: State<'_, crate::applock::AppLock>,
-) -> Result<Vec<KeyCandidate>, String> {
-    lock.guard(Instant::now())?;
-    tokio::task::spawn_blocking(|| candidates(&home()?))
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1525,7 +1439,7 @@ mod tests {
     const KEY: &str =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n-----END OPENSSH PRIVATE KEY-----\n";
 
-    fn request(path: &Path, include_config: bool, include_keys: bool) -> ExportRequest {
+    fn request(path: &Path) -> ExportRequest {
         ExportRequest {
             path: path.to_string_lossy().into_owned(),
             passphrase: PASS.into(),
@@ -1550,22 +1464,41 @@ mod tests {
                 ("theme".into(), Value::String("light".into())),
                 ("unknown".into(), Value::String("ignored".into())),
             ]),
-            include_config,
-            include_keys,
-            keys: vec![".ssh/id_test".into()],
+            workspaces: None,
         }
     }
 
-    fn sample(home: &Temp) -> ExportResult {
-        home.write(".ssh/config", "Host alpha\n  HostName alpha.example\n");
-        home.write(".ssh/extra", "Host beta\n  HostName beta.example\n");
-        home.write(".ssh/id_test", KEY);
-        home.write(".ssh/id_test.pub", "ssh-ed25519 SYNTHETIC\n");
-        export(
-            home.path(),
-            request(&home.path().join("backup.fernbackup"), true, true),
-        )
-        .unwrap()
+    fn legacy_archive(config: &[(&str, &str)], with_key: bool) -> Archive {
+        let group = crate::sync::model::stable_id("group", "work");
+        Archive {
+            format: FORMAT.into(),
+            schema_version: SCHEMA_V2,
+            created_at: 1,
+            app_version: "0.7.2".into(),
+            profiles: vec![ProfileInput { alias: "alpha".into(), group: Some(group.clone()) }],
+            groups: vec![GroupInput { name: "work".into(), id: Some(group), parent: None }],
+            favourites: vec!["alpha".into()],
+            settings: BTreeMap::from([("theme".into(), Value::String("light".into()))]),
+            workspaces: None,
+            config: config.iter().map(|(path, data)| ArchiveFile {
+                path: (*path).into(), data: (*data).into(), mode: 0o600,
+            }).collect(),
+            keys: if with_key {
+                vec![ArchiveKey {
+                    path: ".ssh/id_test".into(),
+                    private: KEY.into(),
+                    public: Some("ssh-ed25519 SYNTHETIC\n".into()),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn sample(home: &Temp) {
+        let archive = legacy_archive(&[(".ssh/config", "Host alpha\n  HostName alpha.example\n")], true);
+        let path = home.path().join("backup.fernbackup");
+        write_atomic(&path, &seal(PASS, &archive).unwrap(), 0o600).unwrap();
     }
 
     #[test]
@@ -1581,6 +1514,7 @@ mod tests {
             groups: vec![GroupInput { name: "work".into(), id: None, parent: None }],
             favourites: Vec::new(),
             settings: BTreeMap::from([("theme".into(), Value::String("dark".into()))]),
+            workspaces: None,
             config: Vec::new(),
             keys: Vec::new(),
         };
@@ -1588,7 +1522,7 @@ mod tests {
         legacy.validate().unwrap();
         let bytes = seal(PASS, &legacy).unwrap();
         let opened = open(PASS, &bytes).unwrap();
-        assert_eq!(opened.schema_version, SCHEMA_VERSION, "upgraded on read");
+        assert_eq!(opened.schema_version, SCHEMA_V2, "upgraded on read");
         let work = &opened.groups[0];
         assert_eq!(work.name, "work");
         let id = work.id.clone().expect("legacy group gets a stable id");
@@ -1605,7 +1539,7 @@ mod tests {
         let parent = crate::sync::model::stable_id("group", "prod");
         let child = Uuid::new_v4().to_string();
         let path = home.path().join("backup.fernbackup");
-        let mut req = request(&path, false, false);
+        let mut req = request(&path);
         req.profiles.push(ProfileInput { alias: "beta".into(), group: Some(child.clone()) });
         req.profiles[0].group = Some(parent.clone());
         req.groups = vec![
@@ -1630,13 +1564,14 @@ mod tests {
     fn schema_2_rejects_groups_without_ids_and_dangling_parents() {
         let mut archive = Archive {
             format: FORMAT.into(),
-            schema_version: SCHEMA_VERSION,
+            schema_version: SCHEMA_V2,
             created_at: 1,
             app_version: "0.7.0".into(),
             profiles: Vec::new(),
             groups: vec![GroupInput { name: "a".into(), id: None, parent: None }],
             favourites: Vec::new(),
             settings: BTreeMap::new(),
+            workspaces: None,
             config: Vec::new(),
             keys: Vec::new(),
         };
@@ -1655,12 +1590,7 @@ mod tests {
     #[test]
     fn encrypted_archive_round_trips_and_restores_permissions() {
         let source = Temp::new();
-        let result = sample(&source);
-        assert_eq!(result.profiles, 1);
-        assert_eq!(result.groups, 1);
-        assert_eq!(result.settings, 1);
-        assert_eq!(result.config_files, 1);
-        assert_eq!(result.keys, 1);
+        sample(&source);
 
         let bytes = fs::read(source.path().join("backup.fernbackup")).unwrap();
         assert_eq!(&bytes[..10], b"FERNRUFBK1");
@@ -1683,6 +1613,7 @@ mod tests {
             profiles: vec!["alpha".into()],
             groups: vec!["work".into()],
             settings: vec!["theme".into()],
+            workspaces: false,
             config: vec![".ssh/config".into()],
             keys: vec![".ssh/id_test".into()],
         };
@@ -1725,11 +1656,11 @@ mod tests {
     fn passphrase_policy_is_enforced_before_writing() {
         let source = Temp::new();
         let path = source.path().join("policy.fernbackup");
-        let mut short = request(&path, false, false);
+        let mut short = request(&path);
         short.passphrase = "too short".into();
         short.confirmation = short.passphrase.clone();
         assert!(export(source.path(), short).unwrap_err().contains("20"));
-        let mut mismatch = request(&path, false, false);
+        let mut mismatch = request(&path);
         mismatch.confirmation = "another correct horse battery staple".into();
         assert!(
             export(source.path(), mismatch)
@@ -1747,14 +1678,10 @@ mod tests {
             .join("Внешний диск")
             .join("Резервные копии с пробелами");
         fs::create_dir_all(&directory).unwrap();
-        source.write(".ssh/config", "Host alpha\n");
-        source.write(".ssh/id_test", KEY);
-        source.write(".ssh/id_test.pub", "ssh-ed25519 SYNTHETIC\n");
         let path = directory.join("архив 2026.fernbackup");
-        let result = export(source.path(), request(&path, true, true)).unwrap();
+        let result = export(source.path(), request(&path)).unwrap();
         assert_eq!(result.bytes, fs::metadata(&path).unwrap().len());
         assert!(path.is_file());
-        assert!(result.keys == 1 && result.config_files == 1);
     }
 
     #[test]
@@ -1771,29 +1698,47 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_config_are_excluded_unless_selected() {
+    fn new_backup_only_exports_app_data_and_restores_layout_on_selection() {
         let source = Temp::new();
-        sample(&source);
-        let path = source.path().join("minimal.fernbackup");
-        let result = export(source.path(), request(&path, false, false)).unwrap();
-        assert_eq!(result.config_files, 0);
-        assert_eq!(result.keys, 0);
-        let archive = open(PASS, &fs::read(path).unwrap()).unwrap();
+        source.write(".ssh/config", "Host alpha\n ProxyCommand synthetic-password\n");
+        source.write(".ssh/id_test", KEY);
+        let path = source.path().join("workspaces.fernbackup");
+        let snapshot = crate::workspace_snapshot::example();
+        let mut req = request(&path);
+        req.workspaces = Some(snapshot.clone());
+        let result = export(source.path(), req).unwrap();
+        assert_eq!(result.profiles, 1);
+        let bytes = fs::read(path).unwrap();
+        assert!(!bytes.windows(b"sync-fixture-host".len()).any(|w| w == b"sync-fixture-host"));
+        let archive = open(PASS, &bytes).unwrap();
+        assert_eq!(archive.schema_version, SCHEMA_VERSION);
         assert!(archive.config.is_empty());
         assert!(archive.keys.is_empty());
+
+        let target = Temp::new();
+        assert_eq!(preview(target.path(), &archive).unwrap().workspaces,
+            Some(vec![None, Some("Команда".into())]));
+        let mut selection = ImportSelection::default();
+        assert!(import(target.path(), &archive, &selection, false, false).unwrap().workspaces.is_none());
+        selection.workspaces = true;
+        let result = import(target.path(), &archive, &selection, false, false).unwrap();
+        assert_eq!(result.workspaces, Some(snapshot));
+        assert!(result.journal.is_empty());
+        assert!(fs::read_dir(target.path().join(".ssh")).unwrap().next().is_none());
     }
 
     #[test]
     fn validates_against_path_traversal() {
         let archive = Archive {
             format: FORMAT.into(),
-            schema_version: SCHEMA_VERSION,
+            schema_version: SCHEMA_V2,
             created_at: 1,
             app_version: "test".into(),
             profiles: Vec::new(),
             groups: Vec::new(),
             favourites: Vec::new(),
             settings: BTreeMap::new(),
+            workspaces: None,
             config: vec![ArchiveFile {
                 path: ".ssh/../../escape".into(),
                 data: "x".into(),
@@ -1830,6 +1775,7 @@ mod tests {
             profiles: Vec::new(),
             groups: Vec::new(),
             settings: Vec::new(),
+            workspaces: false,
             config: vec![".ssh/config".into()],
             keys: Vec::new(),
         };
@@ -1860,6 +1806,7 @@ mod tests {
             profiles: Vec::new(),
             groups: Vec::new(),
             settings: Vec::new(),
+            workspaces: false,
             config: Vec::new(),
             keys: vec![".ssh/id_test".into()],
         };
@@ -1892,6 +1839,7 @@ mod tests {
             profiles: Vec::new(),
             groups: Vec::new(),
             settings: Vec::new(),
+            workspaces: false,
             config: vec![".ssh/config".into()],
             keys: vec![".ssh/id_test".into()],
         };
@@ -1916,18 +1864,18 @@ mod tests {
 
     #[test]
     fn selective_import_writes_only_requested_files() {
-        let source = Temp::new();
-        source.write(".ssh/config", "Include extra\n");
-        source.write(".ssh/extra", "Host beta\n");
-        let path = source.path().join("selective.fernbackup");
-        export(source.path(), request(&path, true, false)).unwrap();
-        let archive = open(PASS, &fs::read(path).unwrap()).unwrap();
+        let legacy = legacy_archive(
+            &[(".ssh/config", "Include extra\n"), (".ssh/extra", "Host beta\n")],
+            false,
+        );
+        let archive = open(PASS, &seal(PASS, &legacy).unwrap()).unwrap();
         assert_eq!(archive.config.len(), 2);
         let target = Temp::new();
         let selection = ImportSelection {
             profiles: Vec::new(),
             groups: Vec::new(),
             settings: Vec::new(),
+            workspaces: false,
             config: vec![".ssh/extra".into()],
             keys: Vec::new(),
         };

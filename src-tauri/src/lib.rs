@@ -18,6 +18,8 @@ use tauri::Manager;
 mod ssh_runner;
 mod terminal;
 mod window_geometry;
+#[cfg(unix)]
+mod workspace_snapshot;
 
 #[tauri::command]
 async fn ssh_probe(
@@ -153,8 +155,6 @@ pub fn run() {
             sync::sync_now,
             #[cfg(unix)]
             sync::sync_resolve_conflict,
-            #[cfg(unix)]
-            backup::backup_key_candidates,
             #[cfg(unix)]
             backup::backup_export,
             #[cfg(unix)]

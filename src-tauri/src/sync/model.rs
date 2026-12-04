@@ -1,9 +1,12 @@
+use crate::workspace_snapshot::WorkspaceSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_V1: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+const WORKSPACES: &str = "workspaces";
 pub const MAX_RECORDS: usize = 4096;
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -65,6 +68,7 @@ pub struct LocalStateInput {
     pub favourites: Vec<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
+    pub workspaces: Option<WorkspaceSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +111,8 @@ pub struct SyncedState {
     pub groups: Vec<SyncedGroup>,
     pub favourites: Vec<String>,
     pub settings: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<WorkspaceSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,7 +163,25 @@ pub fn canonical(record: &Record) -> String {
     .expect("JSON object serialization is infallible")
 }
 
+fn workspaces_id() -> String {
+    stable_id(WORKSPACES, "layout")
+}
+
+fn read_workspaces(value: &Value) -> Option<WorkspaceSnapshot> {
+    let snapshot: WorkspaceSnapshot = serde_json::from_value(value.clone()).ok()?;
+    snapshot.validate().ok()?;
+    Some(snapshot)
+}
+
 fn valid_record_data(r: &Record) -> bool {
+    if r.kind == WORKSPACES {
+        return r.id == workspaces_id()
+            && !r.deleted
+            && r.data.as_ref().and_then(read_workspaces).is_some();
+    }
+    if r.id == workspaces_id() {
+        return false;
+    }
     if !matches!(r.kind.as_str(), "profile" | "group" | "favourite" | "setting") {
         return false;
     }
@@ -236,7 +260,11 @@ impl Payload {
         let mut records: Vec<_> = records.into_iter().collect();
         records.sort_by(|a, b| a.id.cmp(&b.id));
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: if records.iter().any(|r| r.kind == WORKSPACES) {
+                SCHEMA_VERSION
+            } else {
+                SCHEMA_V1
+            },
             revision,
             generated_at: now,
             writer: writer.to_owned(),
@@ -245,7 +273,7 @@ impl Payload {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != SCHEMA_VERSION {
+        if !(SCHEMA_V1..=SCHEMA_VERSION).contains(&self.schema_version) {
             return Err(format!(
                 "Неподдерживаемая версия формата данных: {}",
                 self.schema_version
@@ -262,6 +290,7 @@ impl Payload {
         for record in &self.records {
             if !valid_id(&record.id)
                 || !valid_kind(&record.kind)
+                || (self.schema_version == SCHEMA_V1 && record.kind == WORKSPACES)
                 || !valid_record_data(record)
                 || record.version > i64::MAX as u64
                 || record.version == 0
@@ -348,6 +377,11 @@ pub fn import_local(
     input: LocalStateInput,
     now: i64,
 ) -> Result<(), String> {
+    if let Some(snapshot) = input.workspaces {
+        snapshot.validate()?;
+        let data = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
+        upsert(records, workspaces_id(), WORKSPACES, data, now)?;
+    }
     let authoritative = input.authoritative;
     let group_editor = input.groups.is_some();
     if input.profiles.len() + input.favourites.len() + input.groups.as_ref().map_or(0, Vec::len) > MAX_RECORDS {
@@ -633,6 +667,7 @@ pub fn synced_state(records: &BTreeMap<String, LocalRecord>) -> SyncedState {
                     }
                 }
             }
+            WORKSPACES => state.workspaces = read_workspaces(data),
             "setting" => {
                 if let (Some(key), Some(value)) =
                     (data.get("key").and_then(Value::as_str), data.get("value"))
