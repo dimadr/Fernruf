@@ -22,6 +22,13 @@
 - A layout that differs from the synchronized one stays in the settings until an explicit decision, also after a restart. Replacing the layout is available after all running and finished tabs are closed by hand. Monitoring of servers that arrive through synchronization or import is paused until it is resumed by hand.
 - App Lock clears the visible and background terminal buffers and discards input and output queued before locking. Locking does not end processes or connections.
 
+### Fixed
+
+- Selecting a top-row terminal by clicking into it now makes it the active one, like its heading does: the two windows swap their places. Before, the focus turned the layout into one the app no longer recognised: headings showed numbers, and switching by heading or tab and the packing of windows after closing stopped working.
+- The drag-and-drop targets for the sidebar (the work area and the workspace headings) no longer depend on reading the drag's data while the drag is over them.
+- The page receives the backend's lock event, so a lock started by the backend, for example after the timeout, is shown at once. The subscription had been rejected by the permissions since 0.6.3.
+
+
 ## 0.7.2 · 2026-12-04
 
 ### Changed
