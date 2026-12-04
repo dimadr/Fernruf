@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { Button } from '$lib/components/ui/button';
   import { rate, trace, type Metric, type Series } from './history';
   import { backend, t } from './i18n/index.svelte';
   import type { MessageKey } from './i18n/messages';
@@ -54,7 +55,8 @@
   <div class="controls">
     <div class="periods" aria-label={t('history.period')}>
       {#each periods as [value, label]}
-        <button aria-pressed={hours === value} onclick={() => hours = value}>{t(label)}</button>
+        <Button type="button" variant="unstyled" class="fr-btn-history" aria-pressed={hours === value}
+          onclick={() => hours = value}>{t(label)}</Button>
       {/each}
     </div>
     <label title={t('history.retentionHint')}>{t('history.retention')}
@@ -99,8 +101,7 @@
   .controls,.periods,.caption,.axis,.controls label { display:flex; align-items:center; gap:6px; }
   .controls { justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:16px; }
   .periods { flex-wrap:wrap; }
-  button,select { font:inherit; font-size:12px; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:5px 9px; cursor:pointer; }
-  button[aria-pressed="true"] { color:var(--active-text); background:var(--active); }
+  select { font:inherit; font-size:12px; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:5px 9px; cursor:pointer; }
   small,label,.axis,.scale,.empty { color:var(--muted-foreground); font-size:11px; }
   .plots { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:14px; }
   article { padding:16px; background:var(--panel); border:1px solid var(--line); border-radius:18px; min-width:0; }

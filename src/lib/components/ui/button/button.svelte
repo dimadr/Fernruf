@@ -31,7 +31,7 @@
 		},
 	});
 
-	export type ButtonVariant = VariantProps<typeof buttonVariants>["variant"];
+	export type ButtonVariant = VariantProps<typeof buttonVariants>["variant"] | "unstyled";
 	export type ButtonSize = VariantProps<typeof buttonVariants>["size"];
 
 	export type ButtonProps = WithElementRef<HTMLButtonAttributes> &
@@ -53,13 +53,16 @@
 		children,
 		...restProps
 	}: ButtonProps = $props();
+
+	// Existing controls keep their sizing, wrapping and focus styles during migration.
+	const classes = $derived(variant === "unstyled" ? className : cn(buttonVariants({ variant, size }), className));
 </script>
 
 {#if href}
 	<a
 		bind:this={ref}
 		data-slot="button"
-		class={cn(buttonVariants({ variant, size }), className)}
+		class={classes}
 		href={disabled ? undefined : href}
 		aria-disabled={disabled}
 		role={disabled ? "link" : undefined}
@@ -72,7 +75,7 @@
 	<button
 		bind:this={ref}
 		data-slot="button"
-		class={cn(buttonVariants({ variant, size }), className)}
+		class={classes}
 		{type}
 		{disabled}
 		{...restProps}

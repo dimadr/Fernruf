@@ -208,3 +208,15 @@
 	color: var(--foreground);
 	font-size: 12px;
 }
+
+.fr-btn-history {
+	font: inherit;
+	font-size: 12px;
+	color: var(--text);
+	background: var(--surface);
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	padding: 5px 9px;
+	cursor: pointer;
+}
+.fr-btn-history[aria-pressed="true"] { color: var(--active-text); background: var(--active); }
