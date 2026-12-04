@@ -2,7 +2,7 @@
 // переключение вкладок ничего не разрывает. Буфер каждой вкладки живёт в памяти
 // терминального компонента, пока вкладка открыта.
 
-export type TabState = 'connecting' | 'connected' | 'exited';
+export type TabState = 'idle' | 'connecting' | 'connected' | 'exited';
 // `ssh` подключается к серверу по алиасу, `local` открывает системную оболочку.
 export type TabKind = 'ssh' | 'local';
 
@@ -36,6 +36,12 @@ export function openTab(tabs: Tabs, host: string, options: { id?: number; kind?:
     id, host, kind: options.kind ?? 'ssh', title: host, customTitle: null, state: 'connecting', exitCode: null,
     forwardingWarning: options.forwardingWarning ?? null
   };
+  return appendTab(tabs, tab);
+}
+
+// Moving a tab keeps its identity and runtime state. The caller owns global IDs.
+export function appendTab(tabs: Tabs, tab: Tab): Tabs {
+  const { id } = tab;
   return {
     order: [...tabs.order, id],
     byId: { ...tabs.byId, [id]: tab },
@@ -85,7 +91,7 @@ export function closeExited(tabs: Tabs): Tabs {
 
 export const activeTab = (tabs: Tabs): Tab | null => (tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
 
-export const needsConfirmation = (tab: Tab): boolean => tab.state !== 'exited';
+export const needsConfirmation = (tab: Tab): boolean => tab.state === 'connecting' || tab.state === 'connected';
 
 // Заголовок вкладки: пользовательское имя или алиас; для локальной оболочки
 // имя задаёт интерфейс, поэтому возвращается null.

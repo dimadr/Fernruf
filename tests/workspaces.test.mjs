@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { activateTab, closeTab, renameTab, setTabState, TAB_MAX } from '../src/lib/terminal-tabs.ts';
+import {
+  activateWorkspace, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
+  mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
+  updateWorkspaceTabs, workspaceHasSessions, workspaceTabCount, writeWorkspaces
+} from '../src/lib/workspaces.ts';
+
+test('workspaces keep their identity, order and independent tab selection', () => {
+  let state = openWorkspaceTab(defaultWorkspaces(), 1, 'fixture-a', 'ssh');
+  state = openWorkspaceTab(state, 1, 'zsh', 'local');
+  state = updateWorkspaceTabs(state, 1, tabs => activateTab(tabs, 1));
+  assert.equal(createWorkspace(state, '   '), state);
+  state = createWorkspace(state, ' Project ');
+  assert.equal(state.activeId, 2);
+  state = openWorkspaceTab(state, 2, 'fixture-a', 'ssh');
+  state = renameWorkspace(state, 2, ' Renamed ');
+  assert.deepEqual(state.items.map(workspace => [workspace.id, workspace.name, workspace.tabs.active]),
+    [[1, null, 1], [2, 'Renamed', 3]]);
+  const mounted = mountedWorkspaceTabs(state);
+  state = activateWorkspace(state, 1);
+  assert.equal(state.activeId, 1);
+  assert.deepEqual(mountedWorkspaceTabs(state), mounted);
+  assert.equal(activateWorkspace(state, 99), state);
+});
+
+test('moving an SSH or local tab preserves its mounted ID, object and session state', () => {
+  let state = openWorkspaceTab(defaultWorkspaces(), 1, 'fixture-a', 'ssh');
+  state = openWorkspaceTab(state, 1, 'zsh', 'local');
+  state = updateWorkspaceTabs(state, 1, tabs => setTabState(tabs, 1, 'connected'));
+  state = createWorkspace(state, 'Destination');
+  state = openWorkspaceTab(state, 2, 'fixture-b', 'ssh');
+  const mounted = mountedWorkspaceTabs(state);
+  state = moveWorkspaceTab(state, 2, 2);
+  state = moveWorkspaceTab(state, 1, 2);
+  assert.deepEqual(getWorkspace(state, 1).tabs.order, []);
+  assert.deepEqual(getWorkspace(state, 2).tabs.order, [3, 2, 1]);
+  assert.equal(getWorkspace(state, 2).tabs.active, 1);
+  assert.equal(findWorkspaceTab(state, 1).tab, mounted[0]);
+  assert.equal(findWorkspaceTab(state, 2).tab, mounted[1]);
+  assert.deepEqual(mountedWorkspaceTabs(state), mounted);
+  assert.equal(moveWorkspaceTab(state, 1, 99), state);
+  state = activateWorkspace(state, 1);
+  const owner = findWorkspaceTab(state, 1).workspace.id;
+  state = updateWorkspaceTabs(state, owner, tabs => setTabState(tabs, 1, 'exited', 7));
+  assert.equal(findWorkspaceTab(state, 1).tab.exitCode, 7);
+});
+
+test('deletion requires confirmation for live or connecting tabs and removes only those panes', () => {
+  let state = openWorkspaceTab(defaultWorkspaces(), 1, 'zsh', 'local');
+  state = createWorkspace(state, 'Other');
+  state = openWorkspaceTab(state, 2, 'fixture-a', 'ssh');
+  assert.equal(deleteWorkspace(state, 2), state);
+  assert.equal(workspaceHasSessions(getWorkspace(state, 2)), true);
+  state = deleteWorkspace(state, 2, true);
+  assert.equal(state.activeId, 1);
+  assert.deepEqual(mountedWorkspaceTabs(state).map(tab => tab.id), [1]);
+  state = updateWorkspaceTabs(state, 1, tabs => setTabState(tabs, 1, 'exited'));
+  state = deleteWorkspace(state, 1);
+  assert.equal(state.activeId, 3);
+  assert.deepEqual(state.items[0].tabs.order, []);
+});
+
+test('storage restores structure and titles with every session idle until explicitly opened', () => {
+  let state = openWorkspaceTab(defaultWorkspaces(), 1, 'fixture-a', 'ssh');
+  state = updateWorkspaceTabs(state, 1, tabs => renameTab(tabs, 1, 'Deploy'));
+  state = openWorkspaceTab(state, 1, 'fixture-b', 'ssh');
+  state = updateWorkspaceTabs(state, 1, tabs => activateTab(tabs, 1));
+  state = createWorkspace(state, 'Local');
+  state = openWorkspaceTab(state, 2, 'zsh', 'local');
+  state = updateWorkspaceTabs(state, 2, tabs => setTabState(tabs, 3, 'exited', 17));
+  const raw = writeWorkspaces(state);
+  assert.deepEqual(Object.keys(JSON.parse(raw).items[1].tabs[0]), ['id', 'kind', 'host', 'customTitle']);
+  const restored = readWorkspaces(raw);
+  assert.equal(writeWorkspaces(restored), raw);
+  assert.deepEqual(mountedWorkspaceTabs(restored), []);
+  assert.equal(workspaceHasSessions(getWorkspace(restored, 2)), false);
+  assert.equal(findWorkspaceTab(restored, 1).tab.title, 'Deploy');
+  assert.equal(getWorkspace(restored, 1).tabs.active, 1);
+  assert.equal(restored.activeId, 2);
+  const started = startRestoredTab(restored, 3, 'fish');
+  assert.deepEqual(mountedWorkspaceTabs(started).map(tab => [tab.id, tab.host, tab.state]), [[3, 'fish', 'connecting']]);
+  assert.equal(startRestoredTab(started, 3, 'zsh'), started);
+  assert.equal(openWorkspaceTab(started, 2, 'fixture-c', 'ssh').nextTabId, 5);
+});
+
+test('the tab limit is global and moving tabs never consumes another slot', () => {
+  let state = createWorkspace(defaultWorkspaces(), 'Other');
+  for (let i = 0; i < TAB_MAX; i++) state = openWorkspaceTab(state, i % 2 + 1, 'zsh', 'local');
+  assert.equal(workspaceTabCount(state), TAB_MAX);
+  assert.equal(openWorkspaceTab(state, 2, 'fixture-limit', 'ssh'), state);
+  state = moveWorkspaceTab(state, 1, 2);
+  assert.equal(workspaceTabCount(state), TAB_MAX);
+  state = updateWorkspaceTabs(state, 2, tabs => closeTab(tabs, 1));
+  state = openWorkspaceTab(state, 1, 'fixture-limit', 'ssh');
+  assert.equal(findWorkspaceTab(state, TAB_MAX + 1).workspace.id, 1);
+});
+
+test('invalid saved structures fall back or skip corrupt records and duplicate IDs', () => {
+  assert.deepEqual(readWorkspaces('{'), defaultWorkspaces());
+  assert.deepEqual(readWorkspaces('{"version":2,"items":[]}'), defaultWorkspaces());
+  const tab = { id: 2, kind: 'ssh', host: 'fixture-a' };
+  const restored = readWorkspaces(JSON.stringify({ version: 1, activeId: 99, items: [
+    { id: 1, tabs: [tab, tab, { id: 3, kind: 'bad', host: 'bad' }] },
+    { id: 1, tabs: [] }, null, { id: 2, tabs: [tab] }
+  ] }));
+  assert.equal(restored.activeId, 1);
+  assert.deepEqual(restored.items.map(item => item.tabs.order), [[2], []]);
+  assert.deepEqual(mountedWorkspaceTabs(restored), []);
+});
