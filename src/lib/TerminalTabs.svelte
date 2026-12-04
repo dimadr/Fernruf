@@ -2,6 +2,7 @@
   // Полоса вкладок над правой панелью: SSH-сессии и локальные терминалы живут здесь
   // дольше любой навигации между серверами, Dashboard, SFTP и настройками.
   import { t } from './i18n/index.svelte';
+  import { Button } from '$lib/components/ui/button';
   import { customTitle, type Tab } from './terminal-tabs';
 
   let { tabs, activeId, canOpen, canOpenLocal = canOpen, onClose, onActivate, onRename, onOpen, onOpenLocal }: {
@@ -55,20 +56,22 @@
             }}
             onblur={() => commitRename(tab)} />
         {:else}
-          <button class="title" title={t('tabs.renameHint', { host: tab.host })}
+          <Button type="button" variant="unstyled" class="fr-btn-tab-title" title={t('tabs.renameHint', { host: tab.host })}
             onclick={() => onActivate(tab.id)} ondblclick={() => beginRename(tab)}>
             {title(tab)}
-          </button>
+          </Button>
         {/if}
-        <button class="close" title={t('tabs.close')} aria-label={t('tabs.closeNamed', { title: title(tab) })}
-          onclick={e => { e.stopPropagation(); onClose(tab.id); }}>×</button>
+        <Button type="button" variant="unstyled" class="fr-btn-tab-close" title={t('tabs.close')}
+          aria-label={t('tabs.closeNamed', { title: title(tab) })} onclick={e => { e.stopPropagation(); onClose(tab.id); }}>×</Button>
       </div>
     {/each}
   </div>
 {/if}
 <div class="open">
-  <button class="new" onclick={onOpen} title={t('tabs.openSsh')} disabled={!canOpen}>{t('tabs.openSshShort')}</button>
-  <button class="new" onclick={onOpenLocal} title={t('tabs.openLocal')} disabled={!canOpenLocal}>{t('tabs.openLocalShort')}</button>
+  <Button type="button" variant="unstyled" class="fr-btn-tab-new" onclick={onOpen}
+    title={t('tabs.openSsh')} disabled={!canOpen}>{t('tabs.openSshShort')}</Button>
+  <Button type="button" variant="unstyled" class="fr-btn-tab-new" onclick={onOpenLocal}
+    title={t('tabs.openLocal')} disabled={!canOpenLocal}>{t('tabs.openLocalShort')}</Button>
 </div>
 
 <style>
@@ -97,25 +100,11 @@
   .dot { font-size: 10px; color: var(--muted-foreground); }
   .dot.connected { color: var(--ring); }
   .dot.exited { color: var(--error); }
-  .title {
-    border: 0; padding: 0; background: transparent; color: inherit; font: inherit;
-    max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
   .tab.local .dot { color: var(--muted-foreground); }
   .tab.local.active .dot { color: var(--ring); }
   .rename {
     font: inherit; color: var(--text); background: var(--panel);
     border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; width: 150px;
   }
-  .close {
-    border: 0; padding: 0 5px; background: transparent; color: var(--muted-foreground);
-    font-size: 15px; line-height: 1; border-radius: 8px;
-  }
-  .close:hover { color: var(--error); filter: none; }
   .open { display: flex; gap: 6px; flex-shrink: 0; margin-bottom: 12px; }
-  .new {
-    font-size: 11px;
-    padding: 5px 11px;
-    border-radius: 12px;
-  }
 </style>

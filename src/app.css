@@ -335,3 +335,26 @@
 }
 .fr-btn-sftp.transfer { border-radius: 15px; }
 .fr-btn-sftp.danger { color: var(--error); }
+
+.fr-btn-tab-title {
+	border: 0;
+	padding: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	max-width: 180px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.fr-btn-tab-close {
+	border: 0;
+	padding: 0 5px;
+	background: transparent;
+	color: var(--muted-foreground);
+	font-size: 15px;
+	line-height: 1;
+	border-radius: 8px;
+}
+.fr-btn-tab-close:hover { color: var(--error); filter: none; }
+.fr-btn-tab-new { font-size: 11px; padding: 5px 11px; border-radius: 12px; }
