@@ -855,6 +855,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resizing_one_terminal_preserves_both_processes_and_the_other_pty_size() {
+        let state = Arc::new(TerminalState::default());
+        let report_size = "IFS= read -r line; stty size; IFS= read -r line";
+        let (first_id, first, first_view) = open(&state, sh(report_size));
+        let (second_id, second, second_view) = open(&state, sh(report_size));
+        let first_pid = pid(&first).expect("first shell PID");
+        let second_pid = pid(&second).expect("second shell PID");
+
+        state
+            .session(first_id)
+            .unwrap()
+            .master
+            .lock()
+            .unwrap()
+            .resize(size(100, 33))
+            .unwrap();
+
+        for (session, view, expected) in [
+            (&first, &first_view, b"33 100".as_slice()),
+            (&second, &second_view, b"24 80".as_slice()),
+        ] {
+            view.wire(&session.flow);
+            type_into(session, b"size\n", Duration::from_secs(2)).unwrap();
+            assert!(eventually(Duration::from_secs(3), || view
+                .text()
+                .windows(expected.len())
+                .any(|window| window == expected)));
+        }
+        assert_eq!(pid(&state.session(first_id).unwrap()), Some(first_pid));
+        assert_eq!(pid(&state.session(second_id).unwrap()), Some(second_pid));
+        state.invalidate();
+    }
+
     // Regression: closing a tab used to kill and reap the process on the UI thread while
     // the reader had already stopped, which froze the window on macOS.
     #[test]
