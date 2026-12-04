@@ -5,16 +5,18 @@
   import { Button } from '$lib/components/ui/button';
   import { customTitle, type Tab } from './terminal-tabs';
 
-  let { tabs, activeId, canOpen, canOpenLocal = canOpen, onClose, onActivate, onRename, onOpen, onOpenLocal }: {
+  let { tabs, activeId, canOpen, canOpenLocal = canOpen, canMove, onClose, onActivate, onRename, onOpen, onOpenLocal, onMove }: {
     tabs: Tab[];
     activeId: number | null;
     canOpen: boolean;
     canOpenLocal?: boolean;
+    canMove: boolean;
     onClose: (id: number) => void;
     onActivate: (id: number) => void;
     onRename: (id: number, title: string) => void;
     onOpen: () => void;
     onOpenLocal: () => void;
+    onMove: (id: number) => void;
   } = $props();
 
   let editing = $state<number | null>(null);
@@ -31,12 +33,13 @@
   }
 
   const indicator = (tab: Tab): string =>
-    tab.state === 'connected' ? '●' : tab.state === 'exited' ? '○' : '◌';
+    tab.state === 'connected' ? '●' : tab.state === 'idle' || tab.state === 'exited' ? '○' : '◌';
   // Локальная оболочка называется в интерфейсе; пользовательское имя важнее.
   const title = (tab: Tab): string =>
     customTitle(tab) ?? t('tabs.localTitle', { shell: tab.host });
   const stateLabel = (tab: Tab): string =>
-    tab.state === 'connected' ? t('tabs.active') : tab.state === 'exited' ? t('tabs.exited') : t('tabs.connecting');
+    tab.state === 'idle' ? t('workspaces.idle')
+      : tab.state === 'connected' ? t('tabs.active') : tab.state === 'exited' ? t('tabs.exited') : t('tabs.connecting');
 </script>
 
 {#if tabs.length}
@@ -72,6 +75,10 @@
     title={t('tabs.openSsh')} disabled={!canOpen}>{t('tabs.openSshShort')}</Button>
   <Button type="button" variant="unstyled" class="fr-btn-tab-new" onclick={onOpenLocal}
     title={t('tabs.openLocal')} disabled={!canOpenLocal}>{t('tabs.openLocalShort')}</Button>
+  {#if canMove && activeId !== null}
+    <Button variant="unstyled" class="fr-btn-workspace toolbar"
+      onclick={() => { if (activeId !== null) onMove(activeId); }}>{t('workspaces.move')}</Button>
+  {/if}
 </div>
 
 <style>
@@ -106,5 +113,5 @@
     font: inherit; color: var(--text); background: var(--panel);
     border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; width: 150px;
   }
-  .open { display: flex; gap: 6px; flex-shrink: 0; margin-bottom: 12px; }
+  .open { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; margin-bottom: 12px; }
 </style>

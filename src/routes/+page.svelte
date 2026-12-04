@@ -10,6 +10,7 @@
   import TerminalPane from '../lib/TerminalPane.svelte';
   import TerminalTabs from '../lib/TerminalTabs.svelte';
   import TerminalArea from '../lib/TerminalArea.svelte';
+  import WorkspaceBar from '../lib/WorkspaceBar.svelte';
   import NewHostDialog from '../lib/NewHostDialog.svelte';
   import Sidebar from '../lib/Sidebar.svelte';
   import Dialog from '../lib/design/Dialog.svelte';
@@ -19,7 +20,10 @@
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
-  import { activateTab, closeTab, customTitle, emptyTabs, openTab, renameTab, setTabState, TAB_MAX, type Tabs } from '../lib/terminal-tabs';
+  import { activateTab, closeTab, customTitle, needsConfirmation, renameTab, setTabState, TAB_MAX, type TabKind, type Tabs } from '../lib/terminal-tabs';
+  import { activateWorkspace, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
+    mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
+    updateWorkspaceTabs, workspacesKey, workspaceTabCount, writeWorkspaces, type Workspaces } from '../lib/workspaces';
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
@@ -42,15 +46,22 @@
   let appearanceColor = $state<string | null>(null);
   let newHostOpen = $state(false);
   // TOFU: подтверждение ключа хоста до первой SSH-сессии (неизвестный или изменившийся ключ).
-  let hostKeyPrompt = $state<{ alias: string; keys: { kind: string; fingerprint: string; line: string }[] } | null>(null);
+  type TabLaunch = { workspaceId: number; tabId?: number; lockEpoch: number };
+  type HostKey = { kind: string; fingerprint: string; line: string };
+  let hostKeyPrompt = $state<{ alias: string; keys: HostKey[]; launch: TabLaunch } | null>(null);
   let hostKeyChanged = $state<string | null>(null);
   let hostKeyBusy = $state(false);
+  let openingSsh = $state(false);
+  let openingLocal = $state(false);
+  let lockEpoch = 0;
   // Имя системной оболочки для заголовков локальных терминалов.
   let shell = '';
   // Алиас, который станет выбранным после перечитывания SSH config.
   let selectAfterImport = '';
-  // SSH tabs are independent of the selected server and of the current view.
-  let tabs = $state<Tabs>(emptyTabs());
+  let workspaces = $state.raw<Workspaces>(defaultWorkspaces());
+  let workspacesLoaded = $state(false);
+  let workspaceStorageError = $state(false);
+  let movingTabId = $state<number | null>(null);
   let org = $state<Organisation>(emptyOrganisation());
   let hostDetails = $state<Record<string, HostDetails>>({});
   let closingTab = $state<number | null>(null);
@@ -101,8 +112,15 @@
   });
 
   const states = new SvelteMap<string, HostState>();
+  const workspace = $derived(getWorkspace(workspaces, workspaces.activeId) ?? workspaces.items[0]);
+  const tabs = $derived(workspace.tabs);
   let tabList = $derived(tabs.order.map(id => tabs.byId[id]));
   let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
+  const mountedTabs = $derived(mountedWorkspaceTabs(workspaces));
+  const movingTab = $derived(movingTabId === null ? undefined : findWorkspaceTab(workspaces, movingTabId));
+  const pendingClose = $derived(closingTab === null ? undefined : findWorkspaceTab(workspaces, closingTab)?.tab);
+  const canUseTerminals = $derived(!!lockState && !lockState.locked);
+  const savedWorkspaces = $derived(writeWorkspaces(workspaces));
   // Терминал показан только в Dashboard-виде: настройки, SFTP и история его скрывают, сессии живут.
   let showTerminal = $derived(terminalVisible && !!activeTab && !settingsVisible && !sftpHost && !(historyVisible && selected));
   let monitorVisible = $derived(monitorShown(layout, enabled.size > 0));
@@ -174,6 +192,11 @@
   }
 
   onMount(() => {
+    try {
+      workspaces = readWorkspaces(localStorage.getItem(workspacesKey));
+      terminalVisible = tabs.active !== null;
+      workspacesLoaded = true;
+    } catch { workspaceStorageError = true; }
     try {
       const stored = localStorage.getItem(settingsKey);
       prefs = readPreferences(stored);
@@ -413,6 +436,13 @@
   }
 
   function applyLock(next: LockStatus) {
+    if (next.locked && !lockState?.locked) {
+      lockEpoch++;
+      hostKeyPrompt = null;
+      hostKeyChanged = null;
+      movingTabId = null;
+      closingTab = null;
+    }
     lockState = next;
     lockSyncAt = Date.now();
   }
@@ -576,52 +606,111 @@
     else void revealCard(host);
   }
 
-  // ---- SSH tabs -------------------------------------------------------------
-  // Opening a tab starts an independent session; nothing else is touched.
-  function openTerminalNow(host: string) {
-    if (!servers.includes(host)) return;
-    const next = openTab(tabs, host);
-    if (!next) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
-    storageError = '';
-    tabs = next;
-    terminalVisible = true;
-    settingsVisible = false;
-    sftpHost = '';
-    historyVisible = false;
+  // ---- Workspaces and terminal sessions -------------------------------------
+  $effect(() => {
+    if (!workspacesLoaded) return;
+    try {
+      localStorage.setItem(workspacesKey, savedWorkspaces);
+      workspaceStorageError = false;
+    } catch { workspaceStorageError = true; }
+  });
+
+  function showWorkspaceTerminal() {
+    applyPanel({ ...closeView(panel()), terminal: tabs.active !== null });
   }
 
-  // Первое подключение к неизвестному серверу спрашивает подтверждение отпечатка (TOFU):
-  // подтверждённый ключ пишется в known_hosts, повторные подключения не спрашивают,
-  // изменившийся известный ключ — отказ. StrictHostKeyChecking не ослабляется: предпроверка
-  // лишь пополняет known_hosts, решает по-прежнему сам OpenSSH.
-  async function openTerminal(host: string) {
-    if (!servers.includes(host)) return;
-    type HostKeyReport = { status: string; detail: string | null; keys: { kind: string; fingerprint: string; line: string }[] };
+  function switchWorkspace(id: number) {
+    const next = activateWorkspace(workspaces, id);
+    if (next === workspaces) return;
+    workspaces = next;
+    showWorkspaceTerminal();
+  }
+
+  function addWorkspace(name: string) {
+    workspaces = createWorkspace(workspaces, name);
+    showWorkspaceTerminal();
+  }
+
+  function removeWorkspace(id: number, confirmed: boolean) {
+    const wasActive = workspaces.activeId === id;
+    const next = deleteWorkspace(workspaces, id, confirmed);
+    if (next === workspaces) return;
+    workspaces = next;
+    if (wasActive) showWorkspaceTerminal();
+  }
+
+  function moveTabToWorkspace(id: number, destination: number) {
+    workspaces = moveWorkspaceTab(workspaces, id, destination);
+    movingTabId = null;
+    if (tabs.active === null) terminalVisible = false;
+  }
+
+  // Resolve a restored tab by its global ID, even if it moved during preflight.
+  // A new connection stays in the workspace from which it was requested.
+  function launchWorkspace(launch: TabLaunch) {
+    if (!canUseTerminals || launch.lockEpoch !== lockEpoch) return;
+    if (launch.tabId === undefined) return getWorkspace(workspaces, launch.workspaceId);
+    const found = findWorkspaceTab(workspaces, launch.tabId);
+    if (found?.tab.state === 'idle') return found.workspace;
+  }
+
+  function startTerminal(launch: TabLaunch, host: string, kind: TabKind) {
+    const target = launchWorkspace(launch);
+    if (!target) return;
+    const next = launch.tabId === undefined
+      ? openWorkspaceTab(workspaces, target.id, host, kind)
+      : startRestoredTab(workspaces, launch.tabId, host);
+    if (next === workspaces) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
+    storageError = '';
+    workspaces = next;
+    if (target.id === workspaces.activeId) showWorkspaceTerminal();
+  }
+
+  // The same TOFU path handles new SSH tabs and explicit launches of restored tabs.
+  async function openTerminal(host: string, launch: TabLaunch = { workspaceId: workspaces.activeId, lockEpoch }) {
+    if (openingSsh || hostKeyBusy || hostKeyPrompt || hostKeyChanged || !launchWorkspace(launch)) return;
+    if (!servers.includes(host)) {
+      if (launch.tabId !== undefined) storageError = t('workspaces.hostUnavailable', { host });
+      return;
+    }
+    if (launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX) {
+      storageError = t('page.tabLimit', { max: TAB_MAX });
+      return;
+    }
+    openingSsh = true;
+    type HostKeyReport = { status: string; detail: string | null; keys: HostKey[] };
     let report: HostKeyReport | null = null;
     try {
       report = await invoke<HostKeyReport>('ssh_host_test', { alias: host });
     } catch {
-      // App Lock или сбой проверки: сессия откроется и покажет состояние сама.
+      // OpenSSH still enforces StrictHostKeyChecking if preflight fails.
+    } finally {
+      openingSsh = false;
     }
-    if (report && report.status === 'hostkey' && report.keys.length) {
-      hostKeyPrompt = { alias: host, keys: report.keys };
+    if (!launchWorkspace(launch) || !servers.includes(host)) return;
+    if (report?.status === 'hostkey' && report.keys.length) {
+      hostKeyPrompt = { alias: host, keys: report.keys, launch };
       return;
     }
-    if (report && report.status === 'changed') {
+    if (report?.status === 'changed') {
       hostKeyChanged = host;
       return;
     }
-    openTerminalNow(host);
+    startTerminal(launch, host, 'ssh');
   }
 
   async function acceptHostKey() {
-    if (!hostKeyPrompt || hostKeyBusy) return;
+    const prompt = hostKeyPrompt;
+    if (!prompt || hostKeyBusy) return;
+    if (!launchWorkspace(prompt.launch) || !servers.includes(prompt.alias)) {
+      hostKeyPrompt = null;
+      return;
+    }
     hostKeyBusy = true;
     try {
-      await invoke('ssh_host_accept', { lines: hostKeyPrompt.keys.map(key => key.line) });
-      const alias = hostKeyPrompt.alias;
+      await invoke('ssh_host_accept', { lines: prompt.keys.map(key => key.line) });
       hostKeyPrompt = null;
-      openTerminalNow(alias);
+      if (servers.includes(prompt.alias)) startTerminal(prompt.launch, prompt.alias, 'ssh');
     } catch (e) {
       storageError = backend(String(e));
     } finally {
@@ -629,51 +718,59 @@
     }
   }
 
-  function tabState(id: number, state: 'connected' | 'exited', exitCode: number | null) {
-    tabs = setTabState(tabs, id, state, exitCode);
+  function updateTab(id: number, update: (tabs: Tabs) => Tabs) {
+    const found = findWorkspaceTab(workspaces, id);
+    if (found) workspaces = updateWorkspaceTabs(workspaces, found.workspace.id, update);
   }
 
-  // Closing a live session asks first; an exited one closes immediately.
+  function tabState(id: number, state: 'connected' | 'exited', exitCode: number | null) {
+    updateTab(id, tabs => setTabState(tabs, id, state, exitCode));
+  }
+
+  function selectTab(id: number) {
+    updateTab(id, tabs => activateTab(tabs, id));
+    showWorkspaceTerminal();
+  }
+
   function requestCloseTab(id: number) {
-    const tab = tabs.byId[id];
-    if (!tab) return;
-    if (tab.state === 'exited') { closeTabNow(id); return; }
-    closingTab = id;
+    const found = findWorkspaceTab(workspaces, id);
+    if (!found) return;
+    if (needsConfirmation(found.tab)) closingTab = id;
+    else closeTabNow(id);
   }
 
   function closeTabNow(id: number) {
     closingTab = null;
-    const wasActive = tabs.active === id;
-    tabs = closeTab(tabs, id);
-    // The pane is unmounted by the {#each} below, which closes the SSH session.
-    if (wasActive && tabs.order.length === 0) terminalVisible = false;
+    updateTab(id, tabs => closeTab(tabs, id));
+    if (tabs.order.length === 0) terminalVisible = false;
   }
 
-  // Отмена закрытия возвращает к терминалу, с которым работал пользователь.
   function cancelClose() {
-    const pending = closingTab === null ? null : tabs.byId[closingTab];
+    const id = closingTab;
     closingTab = null;
-    if (pending) tabs = activateTab(tabs, pending.id);
-    terminalVisible = true;
-    settingsVisible = false;
-    sftpHost = '';
-    historyVisible = false;
+    if (id !== null) selectTab(id);
   }
 
-  // Локальный терминал: системная оболочка пользователя, без сервера и SSH.
-  async function openLocalTerminal() {
-    if (!shell) {
-      try { shell = await invoke<string>('terminal_shell'); }
-      catch (e) { storageError = backend(String(e)); return; }
+  // Local terminals use the current system shell even for restored descriptors.
+  async function openLocalTerminal(launch: TabLaunch = { workspaceId: workspaces.activeId, lockEpoch }) {
+    if (openingLocal || !launchWorkspace(launch)) return;
+    openingLocal = true;
+    try {
+      if (!shell) shell = await invoke<string>('terminal_shell');
+      startTerminal(launch, shell, 'local');
+    } catch (e) {
+      if (launchWorkspace(launch)) storageError = backend(String(e));
+    } finally {
+      openingLocal = false;
     }
-    const next = openTab(tabs, shell, { kind: 'local' });
-    if (!next) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
-    storageError = '';
-    tabs = next;
-    terminalVisible = true;
-    settingsVisible = false;
-    sftpHost = '';
-    historyVisible = false;
+  }
+
+  function resumeTab(id: number) {
+    const found = findWorkspaceTab(workspaces, id);
+    if (!found || found.tab.state !== 'idle') return;
+    const launch = { workspaceId: found.workspace.id, tabId: id, lockEpoch };
+    if (found.tab.kind === 'local') void openLocalTerminal(launch);
+    else void openTerminal(found.tab.host, launch);
   }
 
   // ---- Рабочая область: мониторинг над терминалом ----------------------------
@@ -796,13 +893,22 @@
       {/if}
     </header>
 
-    <!-- The tab strip is always visible: sessions outlive every navigation. -->
-    <TerminalTabs tabs={tabList} activeId={tabs.active}
-      canOpen={!!selected && !!lockState && !lockState.locked} canOpenLocal={!!lockState && !lockState.locked}
-      onClose={requestCloseTab}
-      onActivate={id => { tabs = activateTab(tabs, id); settingsVisible = false; sftpHost = ''; historyVisible = false; terminalVisible = true; }}
-      onRename={(id, title) => { tabs = renameTab(tabs, id, title); }}
-      onOpen={() => openTerminal(selected)} onOpenLocal={() => void openLocalTerminal()} />
+    <WorkspaceBar items={workspaces.items} active={workspace} available={canUseTerminals}
+      storageError={workspaceStorageError} moveSource={movingTab?.workspace.id}
+      onSelect={switchWorkspace} onCreate={addWorkspace} onDelete={removeWorkspace}
+      onRename={(id, name) => { workspaces = renameWorkspace(workspaces, id, name); }}
+      onMove={destination => { if (movingTab) moveTabToWorkspace(movingTab.tab.id, destination); }}
+      onCancelMove={() => { movingTabId = null; }} />
+
+    {#key workspaces.activeId}
+      <TerminalTabs tabs={tabList} activeId={tabs.active}
+        canOpen={!!selected && canUseTerminals && !openingSsh && !hostKeyBusy}
+        canOpenLocal={canUseTerminals && !openingLocal} canMove={canUseTerminals && workspaces.items.length > 1}
+        onClose={requestCloseTab} onActivate={selectTab}
+        onRename={(id, title) => updateTab(id, tabs => renameTab(tabs, id, title))}
+        onOpen={() => void openTerminal(selected)} onOpenLocal={() => void openLocalTerminal()}
+        onMove={id => { movingTabId = id; }} />
+    {/key}
 
     <!-- Both halves stay mounted: navigation never unmounts a live terminal. -->
     <TerminalArea bind:layout monitoringActive={enabled.size > 0} {showTerminal}>
@@ -901,11 +1007,20 @@
           </div>
         {/if}
 
-        <!-- All tabs stay mounted (hidden ones via display:none) so xterm keeps each buffer. -->
-        {#each tabs.order as id (id)}
-          {@const tab = tabs.byId[id]}
-          <TerminalPane tabId={id} kind={tab.kind} host={tab.host} locked={!!lockState?.locked}
-            visible={showTerminal && tabs.active === id} onState={tabState} />
+        {#if showTerminal && activeTab?.state === 'idle'}
+          {@const id = activeTab.id}
+          <div class="restored-terminal">
+            <p>{t('workspaces.savedTab')}</p>
+            <Button variant="unstyled" class="fr-btn-workspace active"
+              disabled={!canUseTerminals || (activeTab.kind === 'ssh' ? openingSsh || hostKeyBusy : openingLocal)}
+              onclick={() => resumeTab(id)}>{t('workspaces.start')}</Button>
+          </div>
+        {/if}
+
+        <!-- One keyed list owns all panes, independent of workspace membership. -->
+        {#each mountedTabs as tab (tab.id)}
+          <TerminalPane tabId={tab.id} kind={tab.kind} host={tab.host} locked={!!lockState?.locked}
+            visible={showTerminal && tabs.active === tab.id} onState={tabState} />
         {/each}
       {/snippet}
     </TerminalArea>
@@ -917,8 +1032,8 @@
   </main>
 
   <!-- Диалоги живут внутри `.app`: наследуют переменные темы и читаемы в обеих темах. -->
-  {#if closingTab !== null && tabs.byId[closingTab]}
-    {@const pending = tabs.byId[closingTab]}
+  {#if pendingClose}
+    {@const pending = pendingClose}
     <Dialog title={t('confirm.title')} onClose={cancelClose}>
       <p class="strong">{t('confirm.heading', { title: tabTitle(pending) })}</p>
       <p>{pending.kind === 'local'
@@ -1148,6 +1263,18 @@
   .terminal-bar strong { white-space: nowrap; }
   .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
+  .restored-terminal {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    flex: 1;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--panel);
+    color: var(--muted-foreground);
+    text-align: center;
+  }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }
 

@@ -24,13 +24,13 @@
   // Текст от OpenSSH или бэкенда, который пока не удалось отправить ввод.
   let notice = $state('');
   let warning = $state('');
-  let activeTerminal: Terminal | undefined;
   let fitAddon: { fit(): void } | undefined;
-  let terminal: Terminal | undefined;
+  let terminal = $state.raw<Terminal>();
   let sessionId: number | undefined;
   let disposed = false;
   let ended = false;
   let fitTimer: number | undefined;
+  let lockEpoch = 0;
   // Размер, о котором знает PTY: повторные запросы не отправляются.
   let sent = { cols: 0, rows: 0 };
 
@@ -45,9 +45,10 @@
   const emit = (state: 'connected' | 'exited', code: number | null) => onState?.(tabId, state, code);
 
   $effect(() => {
-    const term = activeTerminal;
+    const term = terminal;
     if (!term) return;
     if (locked) {
+      lockEpoch++;
       term.blur();
       // Reset also drops the scrollback so no server output remains readable.
       term.reset();
@@ -81,9 +82,9 @@
 
   // Показанная вкладка получает фокус: ввод продолжается без лишнего клика.
   $effect(() => {
-    if (visible && activeTerminal && !locked && !ended) {
+    if (visible && terminal && !locked && !ended) {
       void refit();
-      activeTerminal.focus();
+      terminal.focus();
     }
   });
 
@@ -102,6 +103,7 @@
     function send(text: string) {
       const target = sessionId;
       if (target === undefined || disposed || ended || locked) return;
+      const inputEpoch = lockEpoch;
 
       if (text.length > inputLimit - queuedInput) {
         notice = t('term.inputDropped');
@@ -115,7 +117,7 @@
       queuedInput += data.length;
       queue = queue.then(async () => {
         for (let offset = 0; offset < data.length; offset += 8192) {
-          if (disposed || ended || locked) return;
+          if (disposed || ended || locked || inputEpoch !== lockEpoch) return;
           await invoke<void>('terminal_write', {
             id: target,
             data: Array.from(data.subarray(offset, offset + 8192))
@@ -147,14 +149,13 @@
         }
       });
 
-      terminal = term;
-      activeTerminal = term;
       term.options.disableStdin = locked;
 
       const fit = new FitAddon();
       fitAddon = fit;
       term.loadAddon(fit);
       term.open(viewport);
+      terminal = term;
       if (visible) fit.fit();
 
       const channel = new Channel<TerminalEvent>();
@@ -169,8 +170,11 @@
               .catch(console.error);
             return;
           }
+          const outputEpoch = lockEpoch;
           term.write(new Uint8Array(event.data), () => {
             if (disposed) return;
+            // xterm may finish parsing queued output after the lock reset.
+            if (locked || outputEpoch !== lockEpoch) term.reset();
             void invoke('terminal_ack', { id: event.id, sequence: event.sequence }).catch(e => {
               notice = backend(String(e));
               void invoke('terminal_close', { id: event.id }).catch(console.error);
@@ -228,7 +232,7 @@
       if (fitTimer !== undefined) window.clearTimeout(fitTimer);
       observer?.disconnect();
       terminal?.dispose();
-      activeTerminal = undefined;
+      terminal = undefined;
 
       if (sessionId !== undefined) {
         void invoke('terminal_close', { id: sessionId }).catch(console.error);

@@ -109,6 +109,23 @@ export const messages = {
   'page.saveMonitoring': ['Не удалось сохранить настройки мониторинга', 'Cannot save monitoring settings', 'Überwachungseinstellungen können nicht gespeichert werden', '无法保存监控设置'],
   'page.removeSample': ['Не удалось удалить сохранённые метрики', 'Cannot delete the saved metrics', 'Gespeicherte Metriken können nicht gelöscht werden', '无法删除已保存的指标'],
 
+  // ---- Рабочие пространства -------------------------------------------------------------
+  'workspaces.label': ['Рабочие пространства', 'Workspaces', 'Arbeitsbereiche', '工作区'],
+  'workspaces.default': ['Основное', 'Main', 'Hauptbereich', '主工作区'],
+  'workspaces.create': ['Создать пространство', 'Create workspace', 'Arbeitsbereich erstellen', '创建工作区'],
+  'workspaces.rename': ['Переименовать пространство', 'Rename workspace', 'Arbeitsbereich umbenennen', '重命名工作区'],
+  'workspaces.delete': ['Удалить пространство', 'Delete workspace', 'Arbeitsbereich löschen', '删除工作区'],
+  'workspaces.name': ['Название пространства', 'Workspace name', 'Name des Arbeitsbereichs', '工作区名称'],
+  'workspaces.deletePrompt': ['Удалить «{name}»?', 'Delete “{name}”?', '„{name}“ löschen?', '删除“{name}”？'],
+  'workspaces.deleteSessions': ['Терминальные сессии в этом пространстве будут завершены.', 'Terminal sessions in this workspace will end.', 'Die Terminalsitzungen in diesem Arbeitsbereich werden beendet.', '此工作区中的终端会话将结束。'],
+  'workspaces.move': ['Переместить вкладку', 'Move tab', 'Tab verschieben', '移动标签页'],
+  'workspaces.destination': ['Куда переместить вкладку', 'Destination workspace', 'Zielarbeitsbereich', '目标工作区'],
+  'workspaces.idle': ['Ожидает запуска', 'Ready to start', 'Bereit zum Start', '等待启动'],
+  'workspaces.savedTab': ['Вкладка восстановлена. Запустите новую сессию для этой вкладки.', 'Tab restored. Start a new session for this tab.', 'Tab wiederhergestellt. Eine neue Sitzung für diesen Tab starten.', '标签页已恢复。请为此标签页启动新会话。'],
+  'workspaces.start': ['Запустить сессию', 'Start session', 'Sitzung starten', '启动会话'],
+  'workspaces.hostUnavailable': ['SSH-алиас {host} отсутствует в списке серверов.', 'SSH alias {host} is missing from the server list.', 'Der SSH-Alias {host} fehlt in der Serverliste.', '服务器列表中没有 SSH 别名 {host}。'],
+  'workspaces.storageError': ['Не удалось загрузить или сохранить рабочие пространства.', 'Could not load or save workspaces.', 'Arbeitsbereiche konnten nicht geladen oder gespeichert werden.', '无法加载或保存工作区。'],
+
   // ---- Вкладки и терминал ----------------------------------------------------------------
   'tabs.list': ['Терминалы', 'Terminals', 'Terminals', '终端'],
   'tabs.active': ['Сессия активна', 'Session active', 'Sitzung aktiv', '会话活跃'],
