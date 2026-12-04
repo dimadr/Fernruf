@@ -181,25 +181,25 @@
   .card { padding:20px; background:var(--panel); border:1px solid var(--line); border-radius:18px; }
   .head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:16px; }
   h2 { font-size:17px; margin:0 0 5px; }
-  small, .note, .empty { color:var(--muted); font-size:11px; }
-  .badge { flex-shrink:0; padding:3px 9px; border-radius:12px; border:1px solid var(--line); color:var(--muted); font-size:11px; }
-  .badge.on { color:var(--accent); border-color:var(--accent); }
+  small, .note, .empty { color:var(--muted-foreground); font-size:11px; }
+  .badge { flex-shrink:0; padding:3px 9px; border-radius:12px; border:1px solid var(--line); color:var(--muted-foreground); font-size:11px; }
+  .badge.on { color:var(--ring); border-color:var(--ring); }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
-  label { display:flex; flex-direction:column; gap:5px; color:var(--muted); font-size:11px; }
+  label { display:flex; flex-direction:column; gap:5px; color:var(--muted-foreground); font-size:11px; }
   label.wide { grid-column:1/-1; }
   input:not([type="checkbox"]), select, button {
     font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line);
     border-radius:12px; padding:7px 10px; min-width:0;
   }
-  input:focus-visible, button:focus-visible { outline:1px solid var(--accent); outline-offset:1px; }
+  input:focus-visible, button:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
   .check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:12px; align-self:end; }
-  .check input { accent-color:var(--accent); }
+  .check input { accent-color:var(--ring); }
   .note { margin:14px 0 0; line-height:1.5; }
   .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
   button { cursor:pointer; font-size:12px; padding:6px 11px; }
   button:hover { filter:brightness(1.13); }
   button:disabled { opacity:.5; cursor:default; }
   button.primary { color:var(--active-text); background:var(--active); border-color:var(--active); }
-  .ok { color:var(--accent); font-size:11px; margin:10px 0 0; }
+  .ok { color:var(--ring); font-size:11px; margin:10px 0 0; }
   .error { color:var(--error); font-size:11px; margin:10px 0 0; }
 </style>

@@ -251,7 +251,7 @@
 
 <style>
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; margin-top: 12px; }
-  label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 11px; }
+  label { display: flex; flex-direction: column; gap: 5px; color: var(--muted-foreground); font-size: 11px; }
   label.wide { grid-column: 1 / -1; }
   label.invalid input, label.invalid select { border-color: var(--error); }
   input:not([type="checkbox"]):not([type="radio"]), select, textarea {
@@ -266,24 +266,24 @@
   button:hover { filter: brightness(1.13); }
   button:disabled { opacity: .5; cursor: default; }
   button.primary { color: var(--active-text); background: var(--active); border-color: var(--active); }
-  input:focus-visible, select:focus-visible, button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+  input:focus-visible, select:focus-visible, button:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
   .keys { margin: 16px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 14px; display: grid; gap: 8px; }
-  .keys legend { padding: 0 6px; color: var(--muted); font-size: 11px; }
+  .keys legend { padding: 0 6px; color: var(--muted-foreground); font-size: 11px; }
   .choice { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; flex-wrap: wrap; }
-  .choice input { accent-color: var(--accent); }
+  .choice input { accent-color: var(--ring); }
   .nested { margin: 4px 0 4px 24px; }
   .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; }
   .public { margin-top: 14px; display: grid; gap: 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }
-  h4 { margin: 18px 0 6px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  h4 { margin: 18px 0 6px; font-size: 11px; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: .04em; }
   .preview {
     margin: 0; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
     color: var(--text); font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.5;
     white-space: pre-wrap; overflow-wrap: anywhere;
   }
-  .preview.empty { color: var(--muted); }
+  .preview.empty { color: var(--muted-foreground); }
   .test { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
-  .ok { color: var(--accent); font-size: 12px; }
+  .ok { color: var(--ring); font-size: 12px; }
   .bad { color: var(--error); font-size: 12px; }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--text); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }

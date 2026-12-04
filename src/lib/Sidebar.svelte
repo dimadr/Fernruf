@@ -199,7 +199,7 @@
 {/snippet}
 
 <style>
-  .label { font-size: 10px; color: var(--muted); letter-spacing: 1px; margin: 10px 0 4px; }
+  .label { font-size: 10px; color: var(--muted-foreground); letter-spacing: 1px; margin: 10px 0 4px; }
   .label:first-child { margin-top: 0; }
   .tree { flex: 1; min-height: 0; overflow-y: auto; }
   .hosts { display: flex; flex-direction: column; gap: 4px; }
@@ -215,22 +215,22 @@
   button.server.selected { background: var(--surface); border-color: var(--line); }
   button.server:hover, .group:hover { background: color-mix(in srgb, var(--surface) 60%, transparent); }
 
-  .star { margin-left: auto; color: var(--muted); font-size: 12px; padding: 0 2px; cursor: pointer; }
+  .star { margin-left: auto; color: var(--muted-foreground); font-size: 12px; padding: 0 2px; cursor: pointer; }
   .star.on { color: #d5b66a; }
   .fav-head { border-radius: 8px; padding: 4px 6px; }
   .fav-head.over { background: color-mix(in srgb, #d5b66a 25%, transparent); outline: 1px dashed #9c8248; }
-  .group.over { background: color-mix(in srgb, var(--accent) 22%, transparent); outline: 1px dashed var(--accent); }
+  .group.over { background: color-mix(in srgb, var(--ring) 22%, transparent); outline: 1px dashed var(--ring); }
 
   .node { margin-bottom: 2px; }
-  .twist { border: 0; background: transparent; color: var(--muted); padding: 0 4px; cursor: pointer; font-size: 11px; transition: transform .12s; }
+  .twist { border: 0; background: transparent; color: var(--muted-foreground); padding: 0 4px; cursor: pointer; font-size: 11px; transition: transform .12s; }
   .twist.open { transform: rotate(90deg); }
   .group .name { flex: 1; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; text-align: left; cursor: pointer; padding: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .group .name small { color: var(--muted); font-weight: 400; margin-left: 4px; }
+  .group .name small { color: var(--muted-foreground); font-weight: 400; margin-left: 4px; }
   .tools { display: none; gap: 2px; }
   .group:hover .tools { display: flex; }
-  .tools button { border: 0; background: transparent; color: var(--muted); padding: 0 5px; cursor: pointer; font-size: 12px; border-radius: 6px; }
+  .tools button { border: 0; background: transparent; color: var(--muted-foreground); padding: 0 5px; cursor: pointer; font-size: 12px; border-radius: 6px; }
   .tools button:hover { color: var(--text); background: var(--surface); filter: none; }
-  .group .rename { flex: 1; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; padding: 2px 6px; min-width: 0; }
+  .group .rename { flex: 1; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; min-width: 0; }
   .children { display: flex; flex-direction: column; gap: 2px; }
 
   .group-form { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }

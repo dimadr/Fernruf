@@ -308,6 +308,12 @@
     localStorage.setItem('theme', light ? 'light' : 'dark');
   }
 
+  // Единая тема: класс .dark на <html> переключает семантические токены из src/app.css;
+  // старые имена интерфейса наследуются через алиасы оттуда же.
+  $effect(() => {
+    document.documentElement.classList.toggle('dark', !light);
+  });
+
   type SyncedState = {
     profiles: { alias: string; group?: string }[];
     groups: { id: string; name: string; parent?: string | null }[];
@@ -916,18 +922,6 @@
   }
 
   .app {
-    --bg: #191919;
-    --panel: #232323;
-    --surface: #2b2b2b;
-    --line: #414141;
-    --text: #e6e6e6;
-    --muted: #9c9c9c;
-    --accent: #85b99a;
-    --error: #d78c8c;
-    --track: #161616;
-    --active: #e2e2e2;
-    --active-text: #222;
-
     height: 100vh;
     display: flex;
     overflow: hidden;
@@ -936,19 +930,6 @@
     font-size: 13px;
   }
 
-  .app.light {
-    --bg: #f4f4f4;
-    --panel: #fff;
-    --surface: #ececec;
-    --line: #d8d8d8;
-    --text: #242424;
-    --muted: #686868;
-    --accent: #43835c;
-    --error: #a63e3e;
-    --track: #ddd;
-    --active: #333;
-    --active-text: #fff;
-  }
 
   aside {
     width: 220px;
@@ -989,7 +970,7 @@
   button:disabled { opacity: .5; cursor: default; }
   .nav { text-align: left; }
   .active { background: var(--active); color: var(--active-text); }
-    small { color: var(--muted); }
+    small { color: var(--muted-foreground); }
 
   .bottom { margin-top: auto; }
   .bottom button { width: 100%; }
@@ -1027,13 +1008,13 @@
   }
 
   article.chosen {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent);
+    border-color: var(--ring);
+    box-shadow: 0 0 0 1px var(--ring);
   }
-  article.chosen .status { color: var(--accent); font-weight: 600; }
+  article.chosen .status { color: var(--ring); font-weight: 600; }
   .card-title { justify-content: flex-start; margin-bottom: 7px; }
   .host-title { font-size:16px; font-weight:700; border:0; padding:0; background:transparent; text-align:left; }
-  .status { margin-left: auto; color: var(--muted); font-size: 10px; }
+  .status { margin-left: auto; color: var(--muted-foreground); font-size: 10px; }
 
   i {
     width: 8px;
@@ -1043,7 +1024,7 @@
     background: #777;
   }
 
-  i.ok { background: var(--accent); }
+  i.ok { background: var(--ring); }
   i.failed { background: var(--error); }
 
   .actions { display: flex; gap: 7px; margin: 16px 0; }
@@ -1072,12 +1053,12 @@
 
   progress::-webkit-progress-bar { background: var(--track); }
   progress::-webkit-progress-value {
-    background: var(--accent);
+    background: var(--ring);
     border-radius: 10px;
   }
 
   .details {
-    color: var(--muted);
+    color: var(--muted-foreground);
     font-size: 11px;
     margin-top: 20px;
     overflow-wrap: anywhere;
@@ -1095,7 +1076,7 @@
     overflow: hidden;
   }
   .terminal-bar strong { white-space: nowrap; }
-  .terminal-bar .summary { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
   .terminal-bar button { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
   button.primary { background: var(--active); color: var(--active-text); border-color: var(--active); }
@@ -1103,7 +1084,7 @@
   footer {
     flex-shrink: 0;
     padding-top: 14px;
-    color: var(--muted);
+    color: var(--muted-foreground);
     font-size: 11px;
   }
 
@@ -1123,7 +1104,7 @@
   .details { display: grid; grid-template-rows: repeat(4, 1.5em); }
   .details p { margin: 0; }
   .interval, .auto, .monitor-controls { display: flex; align-items: center; gap: 6px; }
-  .interval, .auto { color: var(--muted); font-size: 11px; }
+  .interval, .auto { color: var(--muted-foreground); font-size: 11px; }
   .interval select, .monitor-controls button { font-size: 11px; padding: 4px 8px; border-radius: 12px; }
   .monitor-controls { justify-content: space-between; }
   .concealed { visibility: hidden; }
@@ -1134,20 +1115,12 @@
   }
   .auto input::before {
     content: ''; display: block; width: 10px; height: 10px;
-    border-radius: 50%; background: var(--muted);
+    border-radius: 50%; background: var(--muted-foreground);
   }
-  .auto input:checked { background: var(--accent); }
+  .auto input:checked { background: var(--ring); }
   .auto input:checked::before { transform: translateX(10px); background: var(--panel); }
 
   .lock-screen {
-    --bg: #191919;
-    --panel: #232323;
-    --surface: #2b2b2b;
-    --line: #414141;
-    --text: #e6e6e6;
-    --muted: #9c9c9c;
-    --accent: #85b99a;
-    --error: #d78c8c;
     position: fixed;
     inset: 0;
     z-index: 1000;
@@ -1157,16 +1130,6 @@
     box-sizing: border-box;
     background: var(--bg);
     color: var(--text);
-  }
-  .lock-screen.light {
-    --bg: #f4f4f4;
-    --panel: #fff;
-    --surface: #ececec;
-    --line: #d8d8d8;
-    --text: #242424;
-    --muted: #686868;
-    --accent: #43835c;
-    --error: #a63e3e;
   }
   .lock-card {
     width: min(380px, 100%);
@@ -1179,7 +1142,7 @@
   }
   .lock-mark { font-size: 34px; margin-bottom: 10px; }
   .lock-card h2 { margin: 0 0 8px; font-size: 20px; }
-  .lock-card p { color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .lock-card p { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
   .lock-card form { display: flex; gap: 8px; margin: 18px 0 10px; }
   .lock-card input, .lock-card button {
     font: inherit;
@@ -1195,6 +1158,6 @@
   .lock-card button:hover { filter: brightness(1.13); }
   .lock-card button:disabled { opacity: .5; cursor: default; }
   .lock-card .biometric { width: 100%; margin-top: 6px; }
-  .lock-card small { color: var(--muted); }
+  .lock-card small { color: var(--muted-foreground); }
   .lock-error { color: var(--error) !important; margin: 10px 0 0; }
 </style>

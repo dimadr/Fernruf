@@ -103,7 +103,7 @@
     transition: background .12s, width .12s;
   }
   .splitter:hover i, .splitter:focus-visible i, .dragging .splitter i {
-    background: var(--accent);
+    background: var(--ring);
     width: 64px;
   }
   .splitter:focus-visible { outline: none; }

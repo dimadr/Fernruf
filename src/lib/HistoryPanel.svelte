@@ -101,20 +101,20 @@
   .periods { flex-wrap:wrap; }
   button,select { font:inherit; font-size:12px; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:5px 9px; cursor:pointer; }
   button[aria-pressed="true"] { color:var(--active-text); background:var(--active); }
-  small,label,.axis,.scale,.empty { color:var(--muted); font-size:11px; }
+  small,label,.axis,.scale,.empty { color:var(--muted-foreground); font-size:11px; }
   .plots { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:14px; }
   article { padding:16px; background:var(--panel); border:1px solid var(--line); border-radius:18px; min-width:0; }
   .caption,.axis { justify-content:space-between; }
   h2 { font-size:15px; margin:0; }
   .graph { margin-top:16px; display:flex; gap:6px; }
-  .unavailable { height:86px; margin:16px 0 0; display:grid; place-items:center; color:var(--muted); font-size:11px; }
+  .unavailable { height:86px; margin:16px 0 0; display:grid; place-items:center; color:var(--muted-foreground); font-size:11px; }
   .scale { display:flex; flex-direction:column; justify-content:space-between; font-variant-numeric:tabular-nums; }
   svg { height:86px; flex:1; min-width:0; }
   path { fill:none; vector-effect:non-scaling-stroke; }
   .grid { stroke:var(--line); }
-  .line { stroke:var(--accent); stroke-width:2; stroke-linecap:round; }
+  .line { stroke:var(--ring); stroke-width:2; stroke-linecap:round; }
   .line.tx { stroke:var(--text); stroke-dasharray:4 3; }
-  small i { display:inline-block; width:12px; border-top:2px solid var(--accent); vertical-align:middle; }
+  small i { display:inline-block; width:12px; border-top:2px solid var(--ring); vertical-align:middle; }
   small i.tx { border-color:var(--text); border-top-style:dashed; margin-left:7px; }
   .axis { margin-top:8px; font-size:10px; }
   .error { color:var(--error); }

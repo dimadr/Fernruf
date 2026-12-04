@@ -72,15 +72,15 @@
   .card { padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; }
   .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
   h2 { font-size: 17px; margin: 0 0 5px; }
-  small { color: var(--muted); font-size: 11px; }
+  small { color: var(--muted-foreground); font-size: 11px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
-  label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 11px; }
+  label { display: flex; flex-direction: column; gap: 5px; color: var(--muted-foreground); font-size: 11px; }
   label.wide { grid-column: 1 / -1; }
   select, input.hex, button {
     font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
     border-radius: 12px; padding: 7px 10px; min-width: 0;
   }
-  select:focus-visible, input:focus-visible, button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+  select:focus-visible, input:focus-visible, button:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
   input.hex { width: 130px; font-family: ui-monospace, Menlo, monospace; }
   input.hex[aria-invalid="true"] { border-color: var(--error); }
   input[type="color"] {
@@ -96,5 +96,5 @@
     margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
     background: var(--panel); color: var(--text); display: flex; flex-direction: column; gap: 6px;
   }
-  .sample small { color: var(--muted); }
+  .sample small { color: var(--muted-foreground); }
 </style>

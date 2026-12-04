@@ -270,21 +270,21 @@
   .manager{display:flex;flex-direction:column;flex:1;gap:10px;overflow:auto}
   .panes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;flex:1}
   section{display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:16px;overflow:hidden}
-  section.target{border-color:var(--accent)}
+  section.target{border-color:var(--ring)}
   .heading,.address,.tools,.foot,.prompt,.progress{display:flex;align-items:center;gap:6px}
   .heading,.foot{justify-content:space-between;padding:10px 12px}
   h2{margin:0;font-size:15px;overflow:hidden;text-overflow:ellipsis}
   small,p,label,td{font-size:11px}
-  small,p,label{color:var(--muted)}
+  small,p,label{color:var(--muted-foreground)}
   button,input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:4px 7px;min-width:0}
   button{cursor:pointer;font-size:11px}button:hover{filter:brightness(1.12)}button:disabled{opacity:.5;cursor:default}
   .address,.tools{margin:0 10px 7px}.address input{flex:1;font-size:12px}.tools,.prompt,.progress{flex-wrap:wrap}
-  label{display:inline-flex;align-items:center;gap:3px}input[type=checkbox],progress{accent-color:var(--accent)}
+  label{display:inline-flex;align-items:center;gap:3px}input[type=checkbox],progress{accent-color:var(--ring)}
   .files{flex:1;overflow:auto;border-block:1px solid var(--line)}
   table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}
   th{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--line)}
   td,th{padding:3px 6px}th button,.name{background:transparent;border:0;padding:2px 0}
-  th button{color:var(--muted)}.name{white-space:pre;max-width:23ch;overflow:hidden;text-overflow:ellipsis;text-align:left}
+  th button{color:var(--muted-foreground)}.name{white-space:pre;max-width:23ch;overflow:hidden;text-overflow:ellipsis;text-align:left}
   .selected{background:var(--surface)}.foot button{border-radius:15px}
   .prompt,.progress{border:1px solid var(--line);border-radius:12px;padding:9px;background:var(--panel)}
   .prompt strong,.progress span{overflow-wrap:anywhere;flex:1;min-width:7em;font-size:12px}

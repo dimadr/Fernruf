@@ -105,7 +105,7 @@
   .dismiss {
     border: 0;
     background: transparent;
-    color: var(--muted);
+    color: var(--muted-foreground);
     font-size: 20px;
     line-height: 1;
     padding: 2px 6px;
@@ -120,7 +120,7 @@
     color: var(--text);
     font-size: 13px;
   }
-  .body :global(p) { margin: 0 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .body :global(p) { margin: 0 0 10px; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
   .body :global(p.strong) { color: var(--text); font-size: 13px; }
   footer {
     flex-shrink: 0;

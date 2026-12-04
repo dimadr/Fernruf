@@ -88,27 +88,27 @@
     border: 1px solid var(--line);
     border-radius: 12px;
     background: var(--surface);
-    color: var(--muted);
+    color: var(--muted-foreground);
     font-size: 12px;
   }
-  .tab.active { border-color: var(--accent); color: var(--text); }
+  .tab.active { border-color: var(--ring); color: var(--text); }
   .tab.exited { opacity: .6; }
-  .tab:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
-  .dot { font-size: 10px; color: var(--muted); }
-  .dot.connected { color: var(--accent); }
+  .tab:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+  .dot { font-size: 10px; color: var(--muted-foreground); }
+  .dot.connected { color: var(--ring); }
   .dot.exited { color: var(--error); }
   .title {
     border: 0; padding: 0; background: transparent; color: inherit; font: inherit;
     max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .tab.local .dot { color: var(--muted); }
-  .tab.local.active .dot { color: var(--accent); }
+  .tab.local .dot { color: var(--muted-foreground); }
+  .tab.local.active .dot { color: var(--ring); }
   .rename {
     font: inherit; color: var(--text); background: var(--panel);
-    border: 1px solid var(--accent); border-radius: 8px; padding: 2px 6px; width: 150px;
+    border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; width: 150px;
   }
   .close {
-    border: 0; padding: 0 5px; background: transparent; color: var(--muted);
+    border: 0; padding: 0 5px; background: transparent; color: var(--muted-foreground);
     font-size: 15px; line-height: 1; border-radius: 8px;
   }
   .close:hover { color: var(--error); filter: none; }

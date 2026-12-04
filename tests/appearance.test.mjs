@@ -46,7 +46,11 @@ test('the sidebar style is applied only for a custom colour', () => {
   assert.equal(sidebarStyle(null), undefined);
   assert.equal(sidebarStyle('nope'), undefined);
   const style = sidebarStyle('#2f4858');
-  assert.match(style, /--panel: #2f4858/);
-  for (const name of ['text', 'muted', 'line', 'surface']) assert.match(style, new RegExp(`--${name}: #[0-9a-f]{6}`));
+  // The palette is expressed through the semantic tokens of the design system.
+  assert.match(style, /--card: #2f4858/);
+  for (const name of ['foreground', 'muted-foreground', 'border', 'secondary', 'background']) {
+    assert.match(style, new RegExp(`--${name}: #[0-9a-f]{6}`));
+  }
+  assert.ok(!/--(panel|text|surface|line): /.test(style));
   assert.equal(sidebarStyle('#2F4858'), style);
 });

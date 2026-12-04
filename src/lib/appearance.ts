@@ -88,14 +88,24 @@ export function sidebarPalette(color: string | null): SidebarPalette | null {
   };
 }
 
+// Inline-стиль панели: семантические токены дизайн-системы. Старые имена интерфейса
+// наследуются через алиасы из app.css, поэтому компоненты внутри панели следуют цвету.
 export function sidebarStyle(color: string | null): string | undefined {
   const palette = sidebarPalette(color);
   if (!palette) return undefined;
-  return [
-    `--panel: ${palette.background}`,
-    `--text: ${palette.text}`,
-    `--muted: ${palette.muted}`,
-    `--line: ${palette.line}`,
-    `--surface: ${palette.surface}`
-  ].join('; ');
+  const values: [string, string][] = [
+    ['--background', palette.background],
+    ['--card', palette.background],
+    ['--popover', palette.background],
+    ['--foreground', palette.text],
+    ['--card-foreground', palette.text],
+    ['--popover-foreground', palette.text],
+    ['--secondary', palette.surface],
+    ['--accent', palette.surface],
+    ['--muted', palette.surface],
+    ['--muted-foreground', palette.muted],
+    ['--border', palette.line],
+    ['--input', palette.line]
+  ];
+  return values.map(([name, value]) => `${name}: ${value}`).join('; ');
 }
