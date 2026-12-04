@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { Button } from '$lib/components/ui/button';
   import { Channel, invoke } from '@tauri-apps/api/core';
   import { bytes, join, ordered, parent, type Entry, type Side, type Sort } from './sftp';
   import { backend, t } from './i18n/index.svelte';
@@ -204,14 +205,14 @@
         ondragover={e=>{if(dragging && dragging.side!==side)e.preventDefault()}} ondrop={e=>drop(e,side)}>
         <div class="heading"><h2>{side==='local'?t('sftp.local'):t('sftp.remote')}</h2></div>
         <form class="address" onsubmit={e=>{e.preventDefault();void navigate(side,p.address)}}>
-          <button type="button" aria-label={t('sftp.up')} title={t('sftp.up')} disabled={!ready || !p.path || p.path==='/'} onclick={()=>navigate(side,parent(p.path))}>↑</button>
+          <Button type="button" variant="unstyled" class="fr-btn-sftp" aria-label={t('sftp.up')} title={t('sftp.up')} disabled={!ready || !p.path || p.path==='/'} onclick={()=>navigate(side,parent(p.path))}>↑</Button>
           <input aria-label={t('sftp.address')} bind:value={p.address} placeholder="/" disabled={!ready} />
-          <button type="button" aria-label={t('sftp.refresh')} title={t('sftp.refresh')} disabled={!ready} onclick={()=>navigate(side,p.path||null)}>↻</button>
+          <Button type="button" variant="unstyled" class="fr-btn-sftp" aria-label={t('sftp.refresh')} title={t('sftp.refresh')} disabled={!ready} onclick={()=>navigate(side,p.path||null)}>↻</Button>
         </form>
         <div class="tools">
-          <button disabled={!ready || !p.path} onclick={()=>beginEdit(side,'mkdir')}>{t('sftp.mkdir')}</button>
-          <button disabled={!ready || p.selection.length!==1} onclick={()=>beginEdit(side,'rename')}>{t('sftp.rename')}</button>
-          <button disabled={!ready || !p.selection.length} onclick={()=>beginEdit(side,'delete')}>{t('sftp.delete')}</button>
+          <Button type="button" variant="unstyled" class="fr-btn-sftp" disabled={!ready || !p.path} onclick={()=>beginEdit(side,'mkdir')}>{t('sftp.mkdir')}</Button>
+          <Button type="button" variant="unstyled" class="fr-btn-sftp" disabled={!ready || p.selection.length!==1} onclick={()=>beginEdit(side,'rename')}>{t('sftp.rename')}</Button>
+          <Button type="button" variant="unstyled" class="fr-btn-sftp" disabled={!ready || !p.selection.length} onclick={()=>beginEdit(side,'delete')}>{t('sftp.delete')}</Button>
           <label><input type="checkbox" checked={p.hidden} disabled={!ready} onchange={()=>hidden(side)} /> {t('sftp.hidden')}</label>
         </div>
         {#if p.error}<p class="error" role="alert">{backend(p.error)}</p>{/if}
@@ -220,13 +221,13 @@
             <thead><tr><th><input type="checkbox" aria-label={t('sftp.selectAll')} disabled={!ready || !visible.length}
               checked={visible.length>0 && p.selection.length===visible.length}
               onchange={e=>p.selection=e.currentTarget.checked?visible.map(f=>f.name):[]} /></th>
-              {#each columns as [key,label]}<th aria-sort={p.sort===key?(p.desc?'descending':'ascending'):'none'}><button onclick={()=>sort(side,key)}>{label}{p.sort===key?(p.desc?' ↓':' ↑'):''}</button></th>{/each}
+              {#each columns as [key,label]}<th aria-sort={p.sort===key?(p.desc?'descending':'ascending'):'none'}><Button type="button" variant="unstyled" class="fr-btn-sftp sort" onclick={()=>sort(side,key)}>{label}{p.sort===key?(p.desc?' ↓':' ↑'):''}</Button></th>{/each}
             </tr></thead>
             <tbody>{#each visible as f (f.name)}
               <tr class:selected={p.selection.includes(f.name)} draggable={ready} ondragstart={e=>drag(e,side,f.name)} ondragend={()=>dragging=undefined}>
                 <td><input type="checkbox" disabled={!ready} aria-label={t('sftp.select', { name: f.name })} checked={p.selection.includes(f.name)} onchange={()=>toggle(side,f.name)} /></td>
-                <td><button class="name" disabled={!ready} title={f.name} onclick={()=>f.kind==='directory'?navigate(side,join(p.path,f.name)):toggle(side,f.name)}>
-                  {#if f.kind==='directory'}<span aria-hidden="true">▸ </span>{/if}{f.name}</button></td>
+                <td><Button type="button" variant="unstyled" class="fr-btn-sftp name" disabled={!ready} title={f.name} onclick={()=>f.kind==='directory'?navigate(side,join(p.path,f.name)):toggle(side,f.name)}>
+                  {#if f.kind==='directory'}<span aria-hidden="true">▸ </span>{/if}{f.name}</Button></td>
                 <td>{f.kind==='directory'?'—':bytes(f.size, byteUnits)}</td><td>{kindLabels[f.kind]}</td>
                 <td>{f.mode===null?'—':f.mode.toString(8).padStart(3,'0')}</td>
                 <td>{f.modified===null?'—':new Date(f.modified*1000).toLocaleString()}</td>
@@ -236,7 +237,7 @@
           {#if p.path && !p.error && !visible.length}<p>{t('sftp.emptyDir')}</p>{/if}
         </div>
         <div class="foot"><small>{t('sftp.selected', { selected: p.selection.length, total: visible.length })}</small>
-          <button disabled={!ready || !p.selection.length || !panels[other(side)].path} onclick={()=>transfer(side)}>{side==='local'?t('sftp.upload'):t('sftp.download')}</button>
+          <Button type="button" variant="unstyled" class="fr-btn-sftp transfer" disabled={!ready || !p.selection.length || !panels[other(side)].path} onclick={()=>transfer(side)}>{side==='local'?t('sftp.upload'):t('sftp.download')}</Button>
         </div>
       </section>
     {/each}
@@ -250,16 +251,16 @@
       {:else}
         <label>{edit.type==='mkdir'?t('sftp.newFolder'):t('sftp.newName')} <input bind:value={input} required /></label>
       {/if}
-      <button type="button" onclick={()=>edit=undefined}>{t('app.cancel')}</button>
-      <button class:danger={edit.type==='delete'} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?t('sftp.delete'):edit.type==='mkdir'?t('sftp.create'):t('sftp.rename')}</button>
+      <Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>edit=undefined}>{t('app.cancel')}</Button>
+      <Button type="submit" variant="unstyled" class={['fr-btn-sftp', { danger: edit.type==='delete' }]} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?t('sftp.delete'):edit.type==='mkdir'?t('sftp.create'):t('sftp.rename')}</Button>
     </form>
   {:else if conflict}
-    <div class="prompt" role="alert"><strong>{t('sftp.replace', { name: conflict.path })}</strong><button onclick={()=>answer(false)}>{t('app.cancel')}</button><button onclick={()=>answer(true)}>{t('sftp.replaceYes')}</button></div>
+    <div class="prompt" role="alert"><strong>{t('sftp.replace', { name: conflict.path })}</strong><Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>answer(false)}>{t('app.cancel')}</Button><Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>answer(true)}>{t('sftp.replaceYes')}</Button></div>
   {:else if status}
     <div class="progress" role="status">
       <span>{progress?progress.path:status}</span>
       {#if progress}<progress max={Math.max(progress.total,1)} value={progress.done}></progress><small>{bytes(progress.done, byteUnits)} / {bytes(progress.total, byteUnits)} · {bytes(progress.speed, byteUnits)}{t('sftp.perSecond')}</small>{/if}
-      {#if busy && id!==undefined}<button onclick={()=>control({type:'cancel',op}).catch(e=>error=String(e))}>{t('app.cancel')}</button>{/if}
+      {#if busy && id!==undefined}<Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>control({type:'cancel',op}).catch(e=>error=String(e))}>{t('app.cancel')}</Button>{/if}
     </div>
   {/if}
   {#if error}<p class="error" role="alert">{backend(error)}</p>{/if}
@@ -276,17 +277,15 @@
   h2{margin:0;font-size:15px;overflow:hidden;text-overflow:ellipsis}
   small,p,label,td{font-size:11px}
   small,p,label{color:var(--muted-foreground)}
-  button,input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:4px 7px;min-width:0}
-  button{cursor:pointer;font-size:11px}button:hover{filter:brightness(1.12)}button:disabled{opacity:.5;cursor:default}
+  input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:4px 7px;min-width:0}
   .address,.tools{margin:0 10px 7px}.address input{flex:1;font-size:12px}.tools,.prompt,.progress{flex-wrap:wrap}
   label{display:inline-flex;align-items:center;gap:3px}input[type=checkbox],progress{accent-color:var(--ring)}
   .files{flex:1;overflow:auto;border-block:1px solid var(--line)}
   table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}
   th{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--line)}
-  td,th{padding:3px 6px}th button,.name{background:transparent;border:0;padding:2px 0}
-  th button{color:var(--muted-foreground)}.name{white-space:pre;max-width:23ch;overflow:hidden;text-overflow:ellipsis;text-align:left}
-  .selected{background:var(--surface)}.foot button{border-radius:15px}
+  td,th{padding:3px 6px}
+  .selected{background:var(--surface)}
   .prompt,.progress{border:1px solid var(--line);border-radius:12px;padding:9px;background:var(--panel)}
   .prompt strong,.progress span{overflow-wrap:anywhere;flex:1;min-width:7em;font-size:12px}
-  .prompt strong{white-space:pre-wrap;unicode-bidi:plaintext}.error,.danger{color:var(--error)}p{margin:7px 10px;overflow-wrap:anywhere}
+  .prompt strong{white-space:pre-wrap;unicode-bidi:plaintext}.error{color:var(--error)}p{margin:7px 10px;overflow-wrap:anywhere}
 </style>

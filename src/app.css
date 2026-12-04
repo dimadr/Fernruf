@@ -310,3 +310,28 @@
 	border-radius: 6px;
 }
 .fr-btn-sidebar-tool:hover { color: var(--text); background: var(--surface); filter: none; }
+
+.fr-btn-sftp {
+	font: inherit;
+	font-size: 11px;
+	color: var(--text);
+	background: var(--surface);
+	border: 1px solid var(--line);
+	border-radius: 9px;
+	padding: 4px 7px;
+	min-width: 0;
+	cursor: pointer;
+}
+.fr-btn-sftp:hover { filter: brightness(1.12); }
+.fr-btn-sftp:disabled { opacity: .5; cursor: default; }
+.fr-btn-sftp.sort, .fr-btn-sftp.name { background: transparent; border: 0; padding: 2px 0; }
+.fr-btn-sftp.sort { color: var(--muted-foreground); }
+.fr-btn-sftp.name {
+	white-space: pre;
+	max-width: 23ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	text-align: left;
+}
+.fr-btn-sftp.transfer { border-radius: 15px; }
+.fr-btn-sftp.danger { color: var(--error); }
