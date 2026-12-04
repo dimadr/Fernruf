@@ -8,7 +8,7 @@ export type Metrics = {
 export type HostState = {
   state: Status; busy?: boolean; metrics?: Metrics; updated?: number; message?: string;
 };
-export type Preferences = { interval: Interval; enabled: string[]; manual: string[]; locked: string[] };
+export type Preferences = { interval: Interval; enabled: string[]; manual: string[]; locked: string[]; paused?: string[] };
 export const settingsKey = 'dashboard.monitor.v1';
 
 export const sampleKey = (host: string) => `dashboard.sample.v1.${host}`;
@@ -31,10 +31,17 @@ export function readPreferences(raw: string | null): Preferences {
   const aliases = (value: unknown): string[] => Array.isArray(value)
     ? [...new Set(value.filter((s): s is string => typeof s === 'string' && /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(s)))]
     : [];
+  const paused = aliases(data?.paused);
   return {
     interval: intervals.includes(data?.interval) ? data.interval : 30,
-    enabled: aliases(data?.enabled), manual: aliases(data?.manual), locked: aliases(data?.locked)
+    enabled: aliases(data?.enabled), manual: aliases(data?.manual), locked: aliases(data?.locked),
+    ...(paused.length ? { paused } : {})
   };
+}
+
+export function restoreMonitoring(enabled: string[], previouslyEnabled: ReadonlySet<string>, filesChanged = false) {
+  // A transferred preference is not local permission to start polling a host.
+  return enabled.filter(host => filesChanged || !previouslyEnabled.has(host));
 }
 
 export function failure(previous: HostState, error: unknown): HostState {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Choice } from './sync-view';
+  import type { WorkspaceSnapshot } from './workspaces';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
@@ -11,7 +12,7 @@
 
   type Profile = { id: string; alias: string; group?: string };
   type Group = { id: string; name: string; parent?: string | null };
-  type SyncedState = { profiles: Profile[]; groups: Group[]; favourites?: string[]; settings: Record<string, unknown> };
+  type SyncedState = { profiles: Profile[]; groups: Group[]; favourites?: string[]; settings: Record<string, unknown>; workspaces?: WorkspaceSnapshot };
   type Conflict = {
     id: string; kind: string; title: string; local: unknown; remote: unknown;
     local_deleted: boolean; remote_deleted: boolean; detected_at: number;
@@ -31,10 +32,15 @@
     favourites: string[];
     discovered: string[];
     settings: Record<string, unknown>;
+    workspaces?: WorkspaceSnapshot;
   };
   type Dashboard = {
     ready: boolean;
     stateToken: string | null;
+    workspaces?: WorkspaceSnapshot;
+    syncWorkspaces?: WorkspaceSnapshot;
+    pendingWorkspaces?: { snapshot: WorkspaceSnapshot; source: 'backup' | 'sync' };
+    canReplaceWorkspaces: boolean;
     profiles: { alias: string; group?: string }[];
     groups: { id: string; name: string; parent?: string }[];
     favourites: string[];
@@ -42,7 +48,6 @@
     settings: Record<string, unknown>;
   };
 
-  type KeyCandidate = { path: string; bytes: number; has_public: boolean };
   type PreviewFile = { path: string; bytes: number; exists: boolean; blocked?: string };
   type PreviewKey = {
     path: string; bytes: number; has_public: boolean;
@@ -51,31 +56,32 @@
   type BackupPreview = {
     token: string; created_at: number; app_version: string;
     profiles: string[]; groups: string[]; settings: string[];
-    config: PreviewFile[]; keys: PreviewKey[];
+    config: PreviewFile[]; keys: PreviewKey[]; workspaces?: (string | null)[] | null;
   };
   type BackupExportResult = {
     path: string; bytes: number; profiles: number; groups: number;
-    settings: number; config_files: number; keys: number;
+    settings: number;
   };
   type BackupImportResult = {
     profiles: { alias: string; group?: string }[];
     groups: { id?: string; name: string; parent?: string | null }[];
     favourites: string[];
     settings: Record<string, unknown>;
+    workspaces?: WorkspaceSnapshot | null;
     written: string[]; keys_written: string[];
     journal: { path: string; action: string }[];
   };
   type ImportSelection = {
     profiles: string[]; groups: string[]; settings: string[];
-    config: string[]; keys: string[];
+    config: string[]; keys: string[]; workspaces: boolean;
   };
 
-  let { dashboard, apply, applyImport, appearanceColor, onColor, busy = $bindable(false) }: {
+  let { dashboard, apply, applyImport, onWorkspaceDecision, appearanceColor, onColor, busy = $bindable(false) }: {
     dashboard: Dashboard;
-    apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean;
-    applyImport: (result: { profiles: { alias: string; group?: string }[];
-      groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
-      settings: Record<string, unknown> }) => void;
+    apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice,
+      submitted?: WorkspaceSnapshot) => boolean;
+    applyImport: (result: BackupImportResult) => void;
+    onWorkspaceDecision: (replace: boolean) => void;
     busy?: boolean;
     // Цвет левой панели — локальная настройка; хранит страница, чтобы применить его сразу.
     appearanceColor: string | null;
@@ -105,7 +111,8 @@
       groups: dashboard.groups,
       favourites: dashboard.favourites,
       discovered: dashboard.discovered,
-      settings: dashboard.settings
+      settings: dashboard.settings,
+      workspaces: dashboard.syncWorkspaces
     };
   }
 
@@ -175,7 +182,7 @@
   async function syncNow() {
     busy = true; error = ''; message = '';
     try {
-      if (!status || dirty || !dashboard.ready) return;
+      if (!status || dirty || !dashboard.ready || dashboard.pendingWorkspaces || backupBusy) return;
       if (status.state_token !== dashboard.stateToken && status.state_token) {
         restore(status);
         if (!viewConflict) message = t('settings.restored');
@@ -194,12 +201,13 @@
     passphrase = '';
     const outcome = await invoke<SyncOutcome>('sync_now', args);
     status = outcome.status;
-    apply(status.state, status.state_token);
+    apply(status.state, status.state_token, false, undefined, args.local.workspaces);
     message = t(outcome.published ? 'settings.published' : 'settings.notPublished');
     if (status.conflicts.length) message += '. ' + t('settings.conflictsCount', { count: status.conflicts.length });
   }
 
   async function resolve(conflict: Conflict, useRemote: boolean) {
+    if (dashboard.pendingWorkspaces || backupBusy) return;
     busy = true; error = ''; message = '';
     try {
       const next = await invoke<SyncStatus>('sync_resolve_conflict', {
@@ -317,10 +325,6 @@
   }
 
   let backupPath = $state(defaultBackupPath());
-  let includeConfig = $state(true);
-  let includeKeys = $state(false);
-  let keyCandidates = $state<KeyCandidate[]>([]);
-  let keySelection = $state<string[]>([]);
   let backupPassphrase = $state('');
   let backupConfirmation = $state('');
   let backupBusy = $state(false);
@@ -329,7 +333,7 @@
   let importPath = $state('');
   let importPassphrase = $state('');
   let preview = $state<BackupPreview>();
-  let previewSelection = $state<ImportSelection>({ profiles: [], groups: [], settings: [], config: [], keys: [] });
+  let previewSelection = $state<ImportSelection>({ profiles: [], groups: [], settings: [], config: [], keys: [], workspaces: false });
   let overwriteConfig = $state(false);
   let overwriteKeys = $state(false);
   let importMessage = $state('');
@@ -343,21 +347,8 @@
     : []);
   let selectionCount = $derived(
     previewSelection.profiles.length + previewSelection.groups.length + previewSelection.settings.length
-    + previewSelection.config.length + previewSelection.keys.length
+    + previewSelection.config.length + previewSelection.keys.length + Number(previewSelection.workspaces)
   );
-
-  async function loadKeyCandidates() {
-    if (keyCandidates.length || backupBusy) return;
-    backupBusy = true;
-    exportError = '';
-    try {
-      keyCandidates = await invoke<KeyCandidate[]>('backup_key_candidates');
-    } catch (e) {
-      exportError = String(e);
-    } finally {
-      backupBusy = false;
-    }
-  }
 
   async function doExport() {
     backupBusy = true;
@@ -373,12 +364,10 @@
           groups: dashboard.groups,
           favourites: dashboard.favourites,
           settings: dashboard.settings,
-          include_config: includeConfig,
-          include_keys: includeKeys,
-          keys: keySelection
+          workspaces: dashboard.workspaces
         }
       });
-      exportMessage = t('settings.archiveCreated', { path: result.path, bytes: bytes(result.bytes), profiles: result.profiles, files: result.config_files, keys: result.keys });
+      exportMessage = t('settings.archiveCreated', { path: result.path, bytes: bytes(result.bytes), profiles: result.profiles });
       rememberDirectory(result.path);
       backupPassphrase = '';
       backupConfirmation = '';
@@ -403,6 +392,7 @@
       previewSelection = {
         profiles: [...next.profiles],
         groups: [],
+        workspaces: false,
         settings: [...next.settings],
         config: next.config.filter(file => !file.blocked).map(file => file.path),
         keys: next.keys.filter(key => !key.blocked).map(key => key.path)
@@ -418,7 +408,7 @@
   }
 
   async function runImport() {
-    if (!preview) return;
+    if (!preview || busy || (previewSelection.workspaces && dashboard.pendingWorkspaces)) return;
     backupBusy = true;
     importError = '';
     importMessage = '';
@@ -429,7 +419,7 @@
         overwriteConfig,
         overwriteKeys
       });
-      applyImport({ profiles: result.profiles, groups: result.groups, favourites: result.favourites, settings: result.settings });
+      applyImport(result);
       importMessage = t('settings.imported', { profiles: result.profiles.length, groups: result.groups.length, files: result.written.length, keys: result.keys_written.length, journal: result.journal.length });
       preview = undefined;
       importPassphrase = '';
@@ -445,6 +435,23 @@
   <AppearanceSettings color={appearanceColor} onChange={onColor} />
 
   <AppLockPanel />
+
+  {#if dashboard.pendingWorkspaces}
+    <article class="card">
+      <h2>{t(dashboard.pendingWorkspaces.source === 'sync' ? 'settings.syncedWorkspaces' : 'settings.backupWorkspaces')}</h2>
+      <p class="note">{dashboard.pendingWorkspaces.snapshot.items.map(item => item.name ?? t('workspaces.default')).join(', ')}</p>
+      <p class="warning">{t('settings.replaceWorkspacesHint')}</p>
+      {#if !dashboard.canReplaceWorkspaces}
+        <p class="note">{t('settings.closeRuntimeTabs')}</p>
+      {/if}
+      <div class="actions">
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary"
+          disabled={busy || backupBusy || !dashboard.canReplaceWorkspaces} onclick={() => onWorkspaceDecision(true)}>{t('settings.replaceWorkspaces')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action"
+          disabled={busy || backupBusy} onclick={() => onWorkspaceDecision(false)}>{t('settings.keepWorkspaces')}</Button>
+      </div>
+    </article>
+  {/if}
 
   <article class="card">
     <div class="head">
@@ -494,7 +501,7 @@
     <div class="actions">
       <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !host || !username || !remotePath} onclick={test}>{t('settings.test')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !loaded} onclick={save}>{t('app.save')}</Button>
-      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
         {busy ? t('app.working') : t('settings.syncNow')}
       </Button>
       {#if status?.passphrase_cached}
@@ -535,16 +542,28 @@
         {#each status.conflicts as conflict (conflict.id)}
           <div class="conflict">
             <div class="conflict-title">
-              <strong>{conflict.title}</strong>
-              <small>{conflict.kind} · {when(conflict.detected_at)}</small>
+              <strong>{conflict.kind === 'workspaces' ? t('workspaces.label') : conflict.title}</strong>
+              <small>{conflict.kind === 'workspaces' ? when(conflict.detected_at) : conflict.kind + ' · ' + when(conflict.detected_at)}</small>
             </div>
             <div class="sides">
-              <div><small>{t('app.local')}</small><p>{describe(conflict.local, conflict.local_deleted)}</p></div>
-              <div><small>{t('app.onServer')}</small><p>{describe(conflict.remote, conflict.remote_deleted)}</p></div>
+              {#each [{ label: 'app.local', value: conflict.local, deleted: conflict.local_deleted },
+                { label: 'app.onServer', value: conflict.remote, deleted: conflict.remote_deleted }] as side}
+                <div>
+                  {#if conflict.kind === 'workspaces'}
+                    <details>
+                      <summary>{t(side.label as 'app.local' | 'app.onServer')}</summary>
+                      <pre class="layout-preview">{JSON.stringify(side.value, null, 2)}</pre>
+                    </details>
+                  {:else}
+                    <small>{t(side.label as 'app.local' | 'app.onServer')}</small>
+                    <p>{describe(side.value, side.deleted)}</p>
+                  {/if}
+                </div>
+              {/each}
             </div>
             <div class="actions">
-              <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>{t('settings.keepLocal')}</Button>
-              <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>{t('settings.takeRemote')}</Button>
+              <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>{t('settings.keepLocal')}</Button>
+              <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>{t('settings.takeRemote')}</Button>
             </div>
           </div>
         {/each}
@@ -580,38 +599,10 @@
         <input disabled={backupBusy} type="password" bind:value={backupConfirmation}
           autocomplete="new-password" spellcheck="false" />
       </label>
-      <label class="wide check">
-        <input disabled={backupBusy} type="checkbox" bind:checked={includeConfig} />
-        {t('settings.includeConfig')}
-      </label>
-      <label class="wide check">
-        <input disabled={backupBusy} type="checkbox" bind:checked={includeKeys}
-          onchange={() => void loadKeyCandidates()} />
-        {t('settings.includeKeys')}
-      </label>
     </div>
 
-    {#if includeKeys}
-      <div class="preview-list">
-        {#if keyCandidates.length}
-          {#each keyCandidates as candidate (candidate.path)}
-            <label class="pick">
-              <input disabled={backupBusy} type="checkbox"
-                checked={keySelection.includes(candidate.path)}
-                onchange={() => keySelection = toggle(keySelection, candidate.path)} />
-              <span class="mono">{candidate.path}</span>
-              <small>{bytes(candidate.bytes)}{candidate.has_public ? ' · + .pub' : ''}</small>
-            </label>
-          {/each}
-        {:else}
-          <p class="empty">{t('settings.keysMissing')}</p>
-        {/if}
-      </div>
-      <p class="warning">{t('settings.keysWarning')}</p>
-    {/if}
-
     <div class="actions">
-      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || !backupPath.trim() || backupPassphrase.length < 20 || backupPassphrase !== backupConfirmation} onclick={doExport}>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || !dashboard.workspaces || !backupPath.trim() || backupPassphrase.length < 20 || backupPassphrase !== backupConfirmation} onclick={doExport}>
         {backupBusy ? t('app.working') : t('settings.exportAction')}
       </Button>
     </div>
@@ -643,6 +634,13 @@
     {#if preview}
       <div class="preview">
         <p class="note">{t('settings.importPick')}</p>
+        {#if preview.workspaces?.length}
+          <label class="check">
+            <input disabled={backupBusy || !!dashboard.pendingWorkspaces} type="checkbox" bind:checked={previewSelection.workspaces} />
+            {t('settings.queueWorkspaces')}
+          </label>
+          <p class="note">{preview.workspaces.map(name => name ?? t('workspaces.default')).join(', ')}</p>
+        {/if}
         <div class="preview-grid">
           <section>
             <h4>{t('settings.profiles', { count: preview.profiles.length })}</h4>
@@ -672,6 +670,7 @@
             {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
 
+          {#if preview.config.length}
           <section>
             <h4>SSH config ({preview.config.length})</h4>
             {#if preview.config.length}
@@ -686,7 +685,9 @@
               {/each}
             {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
+          {/if}
 
+          {#if preview.keys.length}
           <section>
             <h4>{t('settings.sshKeys', { count: preview.keys.length })}</h4>
             {#if preview.keys.length}
@@ -701,6 +702,7 @@
               {/each}
             {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
+          {/if}
         </div>
 
         {#if configConflicts.length || keyConflicts.length}
@@ -720,7 +722,7 @@
         {/if}
 
         <div class="actions">
-          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
+          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || (previewSelection.workspaces && !!dashboard.pendingWorkspaces) || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
             {backupBusy ? t('app.working') : t('settings.importSelected')}
           </Button>
         </div>
@@ -730,6 +732,7 @@
 </section>
 
 <style>
+  .layout-preview { max-height:16rem; overflow:auto; font-size:11px; }
   .settings { flex:1; min-height:0; overflow-y:auto; display:grid; gap:16px; align-content:start; }
   .card { padding:20px; background:var(--panel); border:1px solid var(--line); border-radius:18px; }
   .head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:16px; }
@@ -768,7 +771,6 @@
   h4 { font-size:11px; margin:0 0 7px; color:var(--muted-foreground); text-transform:uppercase; letter-spacing:.04em; }
   .preview { margin-top:18px; padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--surface); }
   .preview-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:14px; margin:12px 0; }
-  .preview-list { display:grid; gap:4px; margin-top:10px; }
   .pick { display:flex; align-items:center; gap:7px; padding:2px 0; color:var(--text); font-size:11px; }
   .pick small { margin-left:auto; color:var(--muted-foreground); text-align:right; }
   .pick.blocked { opacity:.55; }

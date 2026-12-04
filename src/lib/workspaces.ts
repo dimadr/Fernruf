@@ -1,7 +1,7 @@
 import { appendTab, closeTab, emptyTabs, needsConfirmation, openTab, TAB_MAX,
   type Tab, type TabKind, type Tabs } from './terminal-tabs.ts';
 import { clearClosedTabs, closePane, getPane, placeNewTab, readPaneLayout, selectedPane, showTabInPanes, singlePane,
-  type PaneLayout } from './terminal-panes.ts';
+  type PaneLayout, type PaneNode } from './terminal-panes.ts';
 
 // Workspace order and selection are separate from the globally unique tab IDs.
 // The pane tree references tab IDs without owning the terminal sessions.
@@ -142,21 +142,46 @@ export function closeWorkspacePane(state: Workspaces, workspaceId: number, paneI
   return replaceWorkspace(state, workspace, tabs, panes);
 }
 
-// Store only the tab descriptors and ordering. Runtime state contains no disk-backed session.
-export function writeWorkspaces(state: Workspaces): string {
-  return JSON.stringify({
+export type WorkspaceSnapshot = {
+  version: 2;
+  activeId: number;
+  items: {
+    id: number;
+    name: string | null;
+    activeTabId: number | null;
+    panes: Pick<PaneLayout, 'root' | 'active' | 'maximized'>;
+    tabs: Pick<Tab, 'id' | 'kind' | 'host' | 'customTitle'>[];
+  }[];
+};
+
+function snapshotNode(node: PaneNode): PaneNode {
+  const { kind, id } = node;
+  if (kind === 'pane') return { kind, id, tabId: node.tabId };
+  return {
+    kind, id, axis: node.axis, ratio: node.ratio,
+    first: snapshotNode(node.first), second: snapshotNode(node.second)
+  };
+}
+
+// With the Unicode flag, the surrogate range matches only lone code units.
+const wellFormed = (text: string) => text.replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+
+export function workspaceSnapshot(state: Workspaces): WorkspaceSnapshot {
+  return {
     version: 2,
     activeId: state.activeId,
     items: state.items.map(({ id, name, tabs, panes }) => ({
-      id, name, activeTabId: tabs.active,
-      panes: { root: panes.root, active: panes.active, maximized: panes.maximized },
+      id, name: name === null ? null : wellFormed(name), activeTabId: tabs.active,
+      panes: { root: snapshotNode(panes.root), active: panes.active, maximized: panes.maximized },
       tabs: tabs.order.map(tabId => {
         const { id, kind, host, customTitle } = tabs.byId[tabId];
-        return { id, kind, host, customTitle };
+        return { id, kind, host: wellFormed(host), customTitle: customTitle === null ? null : wellFormed(customTitle) };
       })
     }))
-  });
+  };
 }
+
+export const writeWorkspaces = (state: Workspaces): string => JSON.stringify(workspaceSnapshot(state));
 
 const validId = (id: unknown): id is number =>
   typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && id < Number.MAX_SAFE_INTEGER;

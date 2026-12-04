@@ -25,12 +25,15 @@
     togglePaneMaximized, type PaneLayout, type SplitAxis } from '../lib/terminal-panes';
   import { activateWorkspace, closeWorkspacePane, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
     mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
-    updateWorkspacePanes, updateWorkspaceTabs, workspacesKey, workspaceTabCount, writeWorkspaces, type Workspaces } from '../lib/workspaces';
+    updateWorkspacePanes, updateWorkspaceTabs, workspaceSnapshot, workspacesKey, workspaceTabCount,
+    type Workspaces, type WorkspaceSnapshot } from '../lib/workspaces';
+  import { decideWorkspaces, pendingWorkspaces, readWorkspaceTransfers, receiveBackupWorkspaces, receiveSyncedWorkspaces,
+    syncWorkspaceInput, writeWorkspaceStorage, type WorkspaceTransfers } from '../lib/workspace-transfer';
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
 
-  import { DashboardMonitor, failure, intervals, readPreferences, readSample, sampleKey, settingsKey,
+  import { DashboardMonitor, failure, intervals, readPreferences, readSample, restoreMonitoring, sampleKey, settingsKey,
     type HostState, type Interval, type Metrics } from '../lib/monitor';
 
   let servers = $state<string[]>([]);
@@ -61,6 +64,7 @@
   // Алиас, который станет выбранным после перечитывания SSH config.
   let selectAfterImport = '';
   let workspaces = $state.raw<Workspaces>(defaultWorkspaces());
+  let workspaceTransfers = $state.raw<WorkspaceTransfers>({});
   let workspacesLoaded = $state(false);
   let workspaceStorageError = $state(false);
   let movingTabId = $state<number | null>(null);
@@ -101,21 +105,8 @@
     : 0);
   let enabled = $derived(new Set(prefs.enabled));
   let locked = $derived(new Set(prefs.locked));
+  let paused = $derived(new Set(prefs.paused));
   let monitor: DashboardMonitor | undefined;
-  let dashboard = $derived({
-    ready: discovered && !importing && localSettingsReady,
-    stateToken,
-    discovered: discoveredHosts.filter(h => !prefs.manual.includes(h)),
-    profiles: servers.map(alias => ({ alias, ...(org.members[alias] ? { group: org.members[alias] } : {}) })),
-    groups: org.groups.map(g => ({ id: g.id, name: g.name, ...(g.parentId ? { parent: g.parentId } : {}) })),
-    favourites: [...org.favourites],
-    settings: {
-      theme: light ? 'light' : 'dark',
-      monitor_interval: prefs.interval,
-      monitor_enabled: [...prefs.enabled]
-    }
-  });
-
   const states = new SvelteMap<string, HostState>();
   const workspace = $derived(getWorkspace(workspaces, workspaces.activeId) ?? workspaces.items[0]);
   const tabs = $derived(workspace.tabs);
@@ -131,7 +122,27 @@
   const movingTab = $derived(movingTabId === null ? undefined : findWorkspaceTab(workspaces, movingTabId));
   const pendingClose = $derived(findWorkspaceTab(workspaces, closingPane?.tabId ?? closingTab ?? 0)?.tab);
   const canUseTerminals = $derived(!!lockState && !lockState.locked);
-  const savedWorkspaces = $derived(writeWorkspaces(workspaces));
+  const savedWorkspaces = $derived(workspaceSnapshot(workspaces));
+  const pending = $derived(pendingWorkspaces(workspaceTransfers));
+  const canReplaceWorkspaces = $derived(canUseTerminals && workspacesLoaded && !mountedTabs.length
+    && !openingSsh && !openingLocal && !hostKeyBusy && !hostKeyPrompt);
+  let dashboard = $derived({
+    ready: discovered && !importing && localSettingsReady,
+    stateToken,
+    workspaces: workspacesLoaded ? savedWorkspaces : undefined,
+    syncWorkspaces: workspacesLoaded ? syncWorkspaceInput(savedWorkspaces, workspaceTransfers) : undefined,
+    pendingWorkspaces: pending,
+    canReplaceWorkspaces,
+    discovered: discoveredHosts.filter(h => !prefs.manual.includes(h)),
+    profiles: servers.map(alias => ({ alias, ...(org.members[alias] ? { group: org.members[alias] } : {}) })),
+    groups: org.groups.map(g => ({ id: g.id, name: g.name, ...(g.parentId ? { parent: g.parentId } : {}) })),
+    favourites: [...org.favourites],
+    settings: {
+      theme: light ? 'light' : 'dark',
+      monitor_interval: prefs.interval,
+      monitor_enabled: [...prefs.enabled]
+    }
+  });
   // Терминал показан только в Dashboard-виде: настройки, SFTP и история его скрывают, сессии живут.
   let showTerminal = $derived(terminalVisible && hasTerminalArea && !settingsVisible && !sftpHost && !(historyVisible && selected));
   let monitorVisible = $derived(monitorShown(layout, enabled.size > 0));
@@ -204,7 +215,9 @@
 
   onMount(() => {
     try {
-      workspaces = readWorkspaces(localStorage.getItem(workspacesKey));
+      const raw = localStorage.getItem(workspacesKey);
+      workspaces = readWorkspaces(raw);
+      workspaceTransfers = readWorkspaceTransfers(raw);
       terminalVisible = hasTerminalArea;
       workspacesLoaded = true;
     } catch { workspaceStorageError = true; }
@@ -283,7 +296,7 @@
   });
 
   function configureMonitor() {
-    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h)), prefs.interval);
+    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h) && !paused.has(h)), prefs.interval);
   }
 
   function saveOrganisation(next: Organisation | null) {
@@ -326,6 +339,7 @@
   }
 
   function toggleMonitoring(host: string) {
+    prefs.paused = prefs.paused?.filter(h => h !== host);
     const disable = enabled.has(host);
     prefs.enabled = disable ? prefs.enabled.filter(h => h !== host) : [...prefs.enabled, host];
     save();
@@ -333,6 +347,12 @@
       try { localStorage.removeItem(sampleKey(host)); }
       catch { storageError = t('page.removeSample'); }
     }
+    configureMonitor();
+  }
+
+  function resumeMonitoring(host: string) {
+    prefs.paused = prefs.paused?.filter(h => h !== host);
+    save();
     configureMonitor();
   }
 
@@ -359,9 +379,11 @@
     groups: { id: string; name: string; parent?: string | null }[];
     favourites?: string[];
     settings: Record<string, unknown>;
+    workspaces?: WorkspaceSnapshot;
   };
 
-  function applySynced(state: SyncedState, token: string | null, recovering = false, choice?: Choice) {
+  function applySynced(state: SyncedState, token: string | null, recovering = false, choice?: Choice,
+    submitted?: WorkspaceSnapshot) {
     const aliases = [...new Set(state.profiles.map(p => p.alias)
       .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)))];
     const localAliases = new Set(discoveredHosts);
@@ -377,6 +399,8 @@
     };
     const view = recovering ? replay(syncBase, current, saved, choice) : saved;
     if (!view) return false;
+    stageSyncedWorkspaces(state.workspaces, submitted);
+    const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
     localStorage.setItem('theme', view.theme);
     light = view.theme === 'light';
     prefs.manual = view.manual;
@@ -384,9 +408,10 @@
     servers = [...new Set([...discoveredHosts, ...prefs.manual])];
     const available = new Set(servers);
     prefs.enabled = view.enabled.filter(n => available.has(n));
+    prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled);
     if (!servers.includes(selected)) {
       selected = servers[0] ?? '';
-      if (!selected) { historyVisible = false; terminalVisible = false; sftpHost = ''; }
+      if (!selected) historyVisible = false;
     }
     if (!save(token, saved)) throw Error(storageError);
     if (!recovering) applySyncedOrganisation(state);
@@ -396,7 +421,13 @@
 
   function applyImport(result: { profiles: { alias: string; group?: string }[];
     groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
-    settings: Record<string, unknown> }) {
+    settings: Record<string, unknown>; workspaces?: WorkspaceSnapshot | null;
+    written: string[]; keys_written: string[] }) {
+    const transfers = receiveBackupWorkspaces(savedWorkspaces, workspaceTransfers, result.workspaces);
+    if (transfers !== workspaceTransfers && !saveWorkspaceStorage(workspaces, transfers)) {
+      throw Error(t('workspaces.storageError'));
+    }
+    const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
     const imported = result.profiles.map(profile => profile.alias)
       .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name));
     // Groups and favourites from the archive are merged into the current organisation:
@@ -437,6 +468,8 @@
       const available = new Set(servers);
       prefs.enabled = monitor_enabled.filter((name): name is string => typeof name === 'string' && available.has(name));
     }
+    prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled,
+      result.written.length > 0 || result.keys_written.length > 0);
     if (!servers.includes(selected)) selected = servers[0] ?? '';
     save();
     configureMonitor();
@@ -623,10 +656,43 @@
   $effect(() => {
     if (!workspacesLoaded) return;
     try {
-      localStorage.setItem(workspacesKey, savedWorkspaces);
+      localStorage.setItem(workspacesKey, writeWorkspaceStorage(workspaces, workspaceTransfers));
       workspaceStorageError = false;
     } catch { workspaceStorageError = true; }
   });
+
+  function saveWorkspaceStorage(next: Workspaces, transfers: WorkspaceTransfers) {
+    // Persist the applied layout and its receipt together before advancing the sync token.
+    try {
+      localStorage.setItem(workspacesKey, writeWorkspaceStorage(next, transfers));
+    } catch {
+      workspaceStorageError = true;
+      return false;
+    }
+    workspaces = next;
+    workspaceTransfers = transfers;
+    workspacesLoaded = true;
+    return true;
+  }
+
+  function stageSyncedWorkspaces(incoming?: WorkspaceSnapshot, submitted?: WorkspaceSnapshot) {
+    const transfers = receiveSyncedWorkspaces(savedWorkspaces, workspaceTransfers, incoming, submitted);
+    if (transfers !== workspaceTransfers && !saveWorkspaceStorage(workspaces, transfers)) {
+      throw Error(t('workspaces.storageError'));
+    }
+  }
+
+  function applyWorkspaceDecision(replace: boolean) {
+    if (!canUseTerminals || (replace && !canReplaceWorkspaces)) return;
+    const next = decideWorkspaces(workspaces, workspaceTransfers, replace);
+    if (!next || !saveWorkspaceStorage(next.workspaces, next.transfers) || !replace) return;
+    lockEpoch++;
+    movingTabId = null;
+    paneMoveTabId = null;
+    closingTab = null;
+    closingPane = null;
+    terminalVisible = hasTerminalArea;
+  }
 
   function showWorkspaceTerminal() {
     applyPanel({ ...closeView(panel()), terminal: hasTerminalArea });
@@ -983,7 +1049,7 @@
     <TerminalArea bind:layout monitoringActive={enabled.size > 0} {showTerminal}>
       {#snippet monitor()}
         {#if settingsVisible}
-          <SettingsPanel {dashboard} apply={applySynced} {applyImport} bind:busy={settingsBusy}
+          <SettingsPanel {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
             {appearanceColor} onColor={setAppearanceColor} />
         {:else if sftpHost}
           {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
@@ -1024,6 +1090,10 @@
                   </label>
                   <Button type="button" variant="unstyled" class={['fr-btn-workspace unlock', { concealed: !locked.has(host) }]}
                     disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>{t('card.unlock')}</Button>
+                  {#if paused.has(host) && enabled.has(host)}
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace action"
+                      onclick={() => resumeMonitoring(host)}>{t('card.resumeMonitoring')}</Button>
+                  {/if}
                 </div>
                 {#if keyHost === host && locked.has(host)}
                   <div class="actions">
