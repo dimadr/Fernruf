@@ -85,16 +85,28 @@ test('storage restores structure and titles with every session idle until explic
   assert.equal(openWorkspaceTab(started, 2, 'fixture-c', 'ssh').nextTabId, 5);
 });
 
-test('the tab limit is global and moving tabs never consumes another slot', () => {
+test('four terminals per workspace, twelve sessions in all, and a move consumes no slot', () => {
   let state = createWorkspace(defaultWorkspaces(), 'Other');
-  for (let i = 0; i < TAB_MAX; i++) state = openWorkspaceTab(state, i % 2 + 1, 'zsh', 'local');
-  assert.equal(workspaceTabCount(state), TAB_MAX);
-  assert.equal(openWorkspaceTab(state, 2, 'fixture-limit', 'ssh'), state);
-  state = moveWorkspaceTab(state, 1, 2);
-  assert.equal(workspaceTabCount(state), TAB_MAX);
-  state = updateWorkspaceTabs(state, 2, tabs => closeTab(tabs, 1));
-  state = openWorkspaceTab(state, 1, 'fixture-limit', 'ssh');
-  assert.equal(findWorkspaceTab(state, TAB_MAX + 1).workspace.id, 1);
+  state = createWorkspace(state, 'Third');
+  // Four terminals fit in each of the three workspaces: twelve sessions, the global limit.
+  for (const workspace of [1, 2, 3]) {
+    for (let i = 0; i < 4; i++) state = openWorkspaceTab(state, workspace, 'zsh', 'local');
+  }
+  assert.equal(workspaceTabCount(state), 12);
+  // Every workspace is full, so nothing can be added anywhere.
+  for (const workspace of [1, 2, 3]) assert.equal(openWorkspaceTab(state, workspace, 'fixture-limit', 'ssh'), state);
+  // A move into a full workspace is refused; a freed place can be taken by an existing session.
+  assert.equal(moveWorkspaceTab(state, 1, 2), state);
+  state = updateWorkspaceTabs(state, 2, tabs => closeTab(tabs, 5));
+  const moved = moveWorkspaceTab(state, 1, 2);
+  assert.notEqual(moved, state);
+  assert.equal(workspaceTabCount(moved), 11, 'a move consumes no slot');
+  assert.equal(findWorkspaceTab(moved, 1).workspace.id, 2);
+  // Workspace 1 now has a free window: a new terminal fits there, and nowhere else.
+  const added = openWorkspaceTab(moved, 1, 'fixture-limit', 'ssh');
+  assert.equal(findWorkspaceTab(added, 13).workspace.id, 1);
+  assert.equal(workspaceTabCount(added), 12);
+  assert.equal(openWorkspaceTab(added, 2, 'fixture-limit', 'ssh'), added);
 });
 
 test('invalid saved structures fall back or skip corrupt records and duplicate IDs', () => {

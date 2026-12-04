@@ -250,4 +250,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn four_window_layout_validates_and_its_broken_forms_do_not() {
+        // The layout the application writes for four terminals in one workspace: three
+        // inactive ones in a row on top, the active one below. Produced by the frontend.
+        let fixed = json!({
+            "version": 2, "activeId": 1, "items": [{
+                "id": 1, "name": null, "activeTabId": 4,
+                "tabs": [
+                    {"id": 1, "kind": "ssh", "host": "web-1", "customTitle": null},
+                    {"id": 2, "kind": "ssh", "host": "db-1", "customTitle": null},
+                    {"id": 3, "kind": "ssh", "host": "cache", "customTitle": null},
+                    {"id": 4, "kind": "ssh", "host": "logs", "customTitle": null}
+                ],
+                "panes": {
+                    "root": {
+                        "kind": "split", "id": 9, "axis": "y", "ratio": 0.5,
+                        "first": {"kind": "split", "id": 6, "axis": "x", "ratio": 0.3333333333333333,
+                            "first": {"kind": "pane", "id": 2, "tabId": 1},
+                            "second": {"kind": "split", "id": 7, "axis": "x", "ratio": 0.5,
+                                "first": {"kind": "pane", "id": 3, "tabId": 2},
+                                "second": {"kind": "pane", "id": 5, "tabId": 3}}},
+                        "second": {"kind": "pane", "id": 8, "tabId": 4}
+                    },
+                    "active": 8, "maximized": false
+                }
+            }]
+        });
+        serde_json::from_value::<WorkspaceSnapshot>(fixed.clone()).unwrap().validate().unwrap();
+
+        // The active terminal must be the one shown in the active window.
+        let mut other_active = fixed.clone();
+        other_active["items"][0]["activeTabId"] = json!(1);
+        assert!(serde_json::from_value::<WorkspaceSnapshot>(other_active).unwrap().validate().is_err());
+        // A terminal may not be shown in two windows.
+        let mut duplicated = fixed.clone();
+        duplicated["items"][0]["panes"]["root"]["first"]["first"]["tabId"] = json!(4);
+        assert!(serde_json::from_value::<WorkspaceSnapshot>(duplicated).unwrap().validate().is_err());
+        // Equal thirds are inside the accepted ratio range; a fourth of the row would not be.
+        let mut too_narrow = fixed.clone();
+        too_narrow["items"][0]["panes"]["root"]["first"]["ratio"] = json!(0.1);
+        assert!(serde_json::from_value::<WorkspaceSnapshot>(too_narrow).unwrap().validate().is_err());
+    }
 }

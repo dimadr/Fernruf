@@ -21,8 +21,8 @@
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
   import { activateTab, closeTab, customTitle, needsConfirmation, renameTab, setTabState, TAB_MAX, type Tab, type TabKind, type Tabs } from '../lib/terminal-tabs';
-  import { getPane, listPanes, MAX_PANES, movePaneTab, resizeSplit, selectPane, selectedPane, splitSelectedPane,
-    togglePaneMaximized, type PaneLayout, type SplitAxis } from '../lib/terminal-panes';
+  import { activateWindow, canAddWindow, getPane, listPanes, MAX_WINDOWS, resizeSplit, selectPane, selectedPane,
+    togglePaneMaximized, type PaneLayout } from '../lib/terminal-panes';
   import { activateWorkspace, closeWorkspacePane, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
     mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
     updateWorkspacePanes, updateWorkspaceTabs, workspaceSnapshot, workspacesKey, workspaceTabCount,
@@ -32,6 +32,8 @@
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
+  import { readDrag, type Dragged } from '../lib/drag-payload';
+  import type { TerminalGroup } from '../lib/Sidebar.svelte';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, restoreMonitoring, sampleKey, settingsKey,
     type HostState, type Interval, type Metrics } from '../lib/monitor';
@@ -51,7 +53,7 @@
   let appearanceColor = $state<string | null>(null);
   let newHostOpen = $state(false);
   // TOFU: подтверждение ключа хоста до первой SSH-сессии (неизвестный или изменившийся ключ).
-  type TabLaunch = { workspaceId: number; paneId: number; tabId?: number; lockEpoch: number };
+  type TabLaunch = { workspaceId: number; tabId?: number; lockEpoch: number };
   type HostKey = { kind: string; fingerprint: string; line: string };
   let hostKeyPrompt = $state<{ alias: string; keys: HostKey[]; launch: TabLaunch } | null>(null);
   let hostKeyChanged = $state<string | null>(null);
@@ -68,8 +70,9 @@
   let workspacesLoaded = $state(false);
   let workspaceStorageError = $state(false);
   let movingTabId = $state<number | null>(null);
-  let paneMoveTabId = $state<number | null>(null);
-  let paneMoveChoice = $state<number | undefined>();
+  // Message shown when a terminal cannot be added or moved (a full workspace, a legacy layout).
+  let windowLimit = $state('');
+  let dragOverWorkspace = $state(false);
   let org = $state<Organisation>(emptyOrganisation());
   let hostDetails = $state<Record<string, HostDetails>>({});
   let closingTab = $state<number | null>(null);
@@ -114,10 +117,12 @@
   let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
   const panes = $derived(listPanes(workspace.panes.root));
   const hasTerminalArea = $derived(tabs.order.length > 0 || panes.length > 1);
-  const paneMoveTargets = $derived(paneMoveTabId === null ? [] : panes
-    .map((pane, index) => ({ pane, number: index + 1 })).filter(({ pane }) => pane.tabId !== paneMoveTabId));
-  const paneMoveDestination = $derived(paneMoveTargets.find(({ pane }) => pane.id === paneMoveChoice)?.pane.id
-    ?? paneMoveTargets[0]?.pane.id);
+  const canAddTerminal = $derived(canAddWindow(workspace.panes));
+  // Every open session of every workspace, for the "Terminals" section of the sidebar.
+  const terminalGroups = $derived<TerminalGroup[]>(workspaces.items.map(item => ({
+    id: item.id, name: item.name, current: item.id === workspace.id,
+    tabs: item.tabs.order.map(id => item.tabs.byId[id])
+  })).filter(group => group.tabs.length > 0));
   const mountedTabs = $derived(mountedWorkspaceTabs(workspaces));
   const movingTab = $derived(movingTabId === null ? undefined : findWorkspaceTab(workspaces, movingTabId));
   const pendingClose = $derived(findWorkspaceTab(workspaces, closingPane?.tabId ?? closingTab ?? 0)?.tab);
@@ -485,7 +490,6 @@
       hostKeyPrompt = null;
       hostKeyChanged = null;
       movingTabId = null;
-      paneMoveTabId = null;
       closingTab = null;
       closingPane = null;
     }
@@ -688,7 +692,6 @@
     if (!next || !saveWorkspaceStorage(next.workspaces, next.transfers) || !replace) return;
     lockEpoch++;
     movingTabId = null;
-    paneMoveTabId = null;
     closingTab = null;
     closingPane = null;
     terminalVisible = hasTerminalArea;
@@ -702,8 +705,61 @@
     const next = activateWorkspace(workspaces, id);
     if (next === workspaces) return;
     workspaces = next;
-    paneMoveTabId = null;
     showWorkspaceTerminal();
+  }
+
+  // ---- Drag-and-drop from the sidebar ---------------------------------------------
+  // A click on a session in the sidebar shows it: its workspace opens and the session
+  // becomes the active window. Nothing is started or reconnected.
+  function showTerminalTab(tabId: number) {
+    const found = findWorkspaceTab(workspaces, tabId);
+    if (!found) return;
+    if (found.workspace.id !== workspaces.activeId) switchWorkspace(found.workspace.id);
+    selectTab(tabId);
+  }
+
+  // A session dropped on a workspace heading of the sidebar.
+  function dropTerminalOn(tabId: number, workspaceId: number) {
+    const found = findWorkspaceTab(workspaces, tabId);
+    if (!found || !canUseTerminals) return;
+    if (found.workspace.id === workspaceId) { showTerminalTab(tabId); return; }
+    const next = moveWorkspaceTab(workspaces, tabId, workspaceId);
+    if (next === workspaces) {
+      // The destination is full or keeps an older layout: the session stays where it is.
+      windowLimit = t('windows.moveRefused', { max: MAX_WINDOWS });
+      return;
+    }
+    windowLimit = '';
+    workspaces = next;
+    if (workspaceId === workspaces.activeId) showWorkspaceTerminal();
+  }
+
+  // The workspace area accepts a server (a new SSH session) or a session of another
+  // workspace (moved here). Anything else is left alone.
+  function workspaceAccepts(event: DragEvent): boolean {
+    const item = readDrag(event.dataTransfer);
+    if (!item || !canUseTerminals) return false;
+    dragOverWorkspace = true;
+    return true;
+  }
+
+  function workspaceDrop(event: DragEvent) {
+    event.preventDefault();
+    dragOverWorkspace = false;
+    const item = readDrag(event.dataTransfer);
+    if (!item || !canUseTerminals) return;
+    if (item.kind === 'server') {
+      // Say why nothing happens before any network check runs: a full workspace, or one
+      // that keeps an older layout, gets no new terminal, and nothing is closed for it.
+      if (!canAddTerminal) { windowLimit = t('windows.limit', { max: MAX_WINDOWS }); return; }
+      void openTerminal(item.alias);
+      return;
+    }
+    const found = findWorkspaceTab(workspaces, item.tabId);
+    if (!found) return;
+    // A session of another workspace is moved here; one of this workspace is only shown.
+    if (found.workspace.id !== workspaces.activeId) dropTerminalOn(item.tabId, workspace.id);
+    else showTerminalTab(item.tabId);
   }
 
   function addWorkspace(name: string) {
@@ -729,20 +785,13 @@
     if (canUseTerminals) workspaces = updateWorkspacePanes(workspaces, workspace.id, update);
   }
 
-  function splitPane(axis: SplitAxis) {
-    changePanes(layout => splitSelectedPane(layout, axis));
+  // A top-row terminal becomes the active one: the two windows swap their tabs.
+  function activatePane(windowId: number) {
+    changePanes(layout => activateWindow(layout, windowId));
   }
 
-  function beginPaneMove() {
-    paneMoveChoice = undefined;
-    paneMoveTabId = tabs.active;
-  }
-
-  function applyPaneMove() {
-    const id = paneMoveTabId;
-    const destination = paneMoveDestination;
-    if (id !== null && destination !== undefined) changePanes(layout => movePaneTab(layout, id, destination));
-    paneMoveTabId = null;
+  function dismissLimit() {
+    windowLimit = '';
   }
 
   function requestClosePane() {
@@ -757,18 +806,14 @@
   }
 
   function newTabLaunch(): TabLaunch {
-    return { workspaceId: workspace.id, paneId: workspace.panes.active, lockEpoch };
+    return { workspaceId: workspace.id, lockEpoch };
   }
 
   // Resolve a restored tab by its global ID, even if it moved during preflight.
   // A new connection stays in the workspace from which it was requested.
   function launchWorkspace(launch: TabLaunch) {
     if (!canUseTerminals || launch.lockEpoch !== lockEpoch) return;
-    if (launch.tabId === undefined) {
-      const target = getWorkspace(workspaces, launch.workspaceId);
-      if (target && getPane(target.panes, launch.paneId)) return target;
-      return;
-    }
+    if (launch.tabId === undefined) return getWorkspace(workspaces, launch.workspaceId);
     const found = findWorkspaceTab(workspaces, launch.tabId);
     if (found?.tab.state === 'idle') return found.workspace;
   }
@@ -777,10 +822,15 @@
     const target = launchWorkspace(launch);
     if (!target) return;
     const next = launch.tabId === undefined
-      ? openWorkspaceTab(workspaces, target.id, host, kind, launch.paneId)
+      ? openWorkspaceTab(workspaces, target.id, host, kind)
       : startRestoredTab(workspaces, launch.tabId, host);
-    if (next === workspaces) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
-    storageError = '';
+    if (next === workspaces) {
+      // A new terminal has nowhere to go: the workspace is full or keeps an older layout.
+      // An existing session is never closed or replaced to make room.
+      windowLimit = t('windows.limit', { max: MAX_WINDOWS });
+      return;
+    }
+    windowLimit = '';
     workspaces = next;
     if (target.id === workspaces.activeId) showWorkspaceTerminal();
   }
@@ -794,6 +844,11 @@
     }
     if (launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX) {
       storageError = t('page.tabLimit', { max: TAB_MAX });
+      return;
+    }
+    // At most four terminals per workspace; nothing is closed to make room for a new one.
+    if (launch.tabId === undefined && !canAddWindow(getWorkspace(workspaces, launch.workspaceId)!.panes)) {
+      windowLimit = t('windows.limit', { max: MAX_WINDOWS });
       return;
     }
     openingSsh = true;
@@ -884,6 +939,10 @@
   // Local terminals use the current system shell even for restored descriptors.
   async function openLocalTerminal(launch: TabLaunch = newTabLaunch()) {
     if (openingLocal || !launchWorkspace(launch)) return;
+    if (launch.tabId === undefined && !canAddTerminal) {
+      windowLimit = t('windows.limit', { max: MAX_WINDOWS });
+      return;
+    }
     openingLocal = true;
     try {
       if (!shell) shell = await invoke<string>('terminal_shell');
@@ -975,7 +1034,9 @@
 
     {#if !collapsed}
       <input placeholder={t('nav.search')} bind:value={query} aria-label={t('nav.searchLabel')} />
-      <Sidebar {servers} {org} {filtered} {selected} {collapsed} {query} {info}
+      <Sidebar {servers} {org} {filtered} {selected} {collapsed} {query} {info} terminals={terminalGroups}
+        selectedTabId={tabs.active} terminalDraggable={canUseTerminals && workspaces.items.length > 1}
+        onShowTerminal={showTerminalTab} onDropTerminal={dropTerminalOn}
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} />
 
       <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
@@ -1046,7 +1107,11 @@
     {/key}
 
     <!-- Both halves stay mounted: navigation never unmounts a live terminal. -->
-    <TerminalArea bind:layout monitoringActive={enabled.size > 0} {showTerminal}>
+    <TerminalArea bind:layout monitoringActive={enabled.size > 0} {showTerminal}
+      dragOver={dragOverWorkspace}
+      onDragover={workspaceAccepts}
+      onDragleave={() => { dragOverWorkspace = false; }}
+      onDrop={workspaceDrop}>
       {#snippet monitor()}
         {#if settingsVisible}
           <SettingsPanel {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
@@ -1145,26 +1210,20 @@
             <Button type="button" variant="unstyled" class="fr-btn-workspace toolbar" title={t('term.collapseHint')} onclick={collapseTerminal}>{t('term.collapse')}</Button>
           </div>
           <div class="pane-actions">
-            <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || panes.length >= MAX_PANES}
-              onclick={() => splitPane('x')}>{t('panes.splitSide')}</Button>
-            <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || panes.length >= MAX_PANES}
-              onclick={() => splitPane('y')}>{t('panes.splitStack')}</Button>
             {#if panes.length > 1}
-              <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || !activeTab}
-                onclick={beginPaneMove}>{t('panes.move')}</Button>
               <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals}
                 onclick={() => changePanes(togglePaneMaximized)}>
                 {t(workspace.panes.maximized ? 'panes.restore' : 'panes.maximize')}
               </Button>
-              <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals}
-                onclick={requestClosePane}>{t('panes.close')}</Button>
             {/if}
+            <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || !activeTab}
+              onclick={requestClosePane}>{t('panes.close')}</Button>
           </div>
         {/if}
 
         <TerminalStage workspaceId={workspace.id} layout={workspace.panes} {tabs} mounted={mountedTabs}
           visible={showTerminal} locked={!!lockState?.locked} canResume={canResumeTab}
-          onSelect={id => changePanes(layout => selectPane(layout, id))}
+          onSelect={id => changePanes(layout => selectPane(layout, id))} onActivate={activatePane}
           onResize={(id, ratio) => changePanes(layout => resizeSplit(layout, id, ratio))}
           onResume={resumeTab} onState={tabState} />
       {/snippet}
@@ -1175,6 +1234,13 @@
       <span>{t('footer.hosts', { hosts: servers.length, online })}</span>
     </footer>
   </main>
+
+  {#if windowLimit}
+    <p class="window-limit" role="status">{windowLimit}
+      <Button type="button" variant="unstyled" class="fr-btn-workspace toolbar" onclick={dismissLimit}
+        aria-label={t('app.cancel')}>{t('app.cancel')}</Button>
+    </p>
+  {/if}
 
   <!-- Диалоги живут внутри `.app`: наследуют переменные темы и читаемы в обеих темах. -->
   {#if pendingClose}
@@ -1189,25 +1255,6 @@
         <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => confirmClose(pending.id)}>
           {t(closingPane ? 'panes.close' : 'confirm.close')}
         </Button>
-      {/snippet}
-    </Dialog>
-  {/if}
-
-  {#if paneMoveTabId !== null && canUseTerminals}
-    <Dialog title={t('panes.move')} onClose={() => { paneMoveTabId = null; }}>
-      <label class="pane-move-field">
-        {t('panes.destination')}
-        <select value={paneMoveDestination} onchange={event => { paneMoveChoice = Number(event.currentTarget.value); }}>
-          {#each paneMoveTargets as { pane, number } (pane.id)}
-            <option value={pane.id}>{t('panes.number', { number })}</option>
-          {/each}
-        </select>
-      </label>
-      <p>{t('panes.swapHint')}</p>
-      {#snippet footer()}
-        <Button variant="unstyled" class="fr-btn-workspace" onclick={() => { paneMoveTabId = null; }}>{t('app.cancel')}</Button>
-        <Button variant="unstyled" class="fr-btn-workspace active" disabled={paneMoveDestination === undefined}
-          onclick={applyPaneMove}>{t('panes.move')}</Button>
       {/snippet}
     </Dialog>
   {/if}
@@ -1429,8 +1476,12 @@
   .terminal-bar strong { white-space: nowrap; }
   .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
+  .window-limit {
+    display: flex; align-items: center; gap: 10px; margin: 0;
+    padding: 8px 12px; border: 1px solid var(--warning); border-radius: 12px;
+    color: var(--foreground); font-size: 12px; flex-shrink: 0;
+  }
   .pane-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; flex-shrink: 0; }
-  .pane-move-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }
 

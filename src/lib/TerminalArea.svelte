@@ -7,13 +7,27 @@
   import { clampRatio, monitorShown, ratioFromDrag, type TerminalLayout } from './terminal-layout';
   import type { Snippet } from 'svelte';
 
-  let { layout = $bindable(), monitoringActive, showTerminal, monitor, terminal }: {
+  let { layout = $bindable(), monitoringActive, showTerminal, monitor, terminal,
+    dragOver = false, onDragover, onDragleave, onDrop }: {
     layout: TerminalLayout;
     monitoringActive: boolean;
     showTerminal: boolean;
     monitor: Snippet;
     terminal: Snippet;
+    // A drag from the sidebar is over the terminal area.
+    dragOver?: boolean;
+    // The page decides what it accepts: true for a server or an open session, and the
+    // browser then allows the drop. Anything else passes through untouched.
+    onDragover?: (event: DragEvent) => boolean;
+    onDragleave?: () => void;
+    // Something from the sidebar was dropped on the terminal area.
+    onDrop?: (event: DragEvent) => void;
   } = $props();
+
+  function over(event: DragEvent) {
+    if (onDragover?.(event) !== true) return;
+    event.preventDefault();
+  }
 
   let area: HTMLDivElement;
   let dragging = $state(false);
@@ -59,8 +73,13 @@
       {@render monitor()}
     </section>
   {/if}
-  <section class="terminals" class:hidden={!showTerminal} class:fill={showTerminal && !shown}
-    style:flex-grow={shown ? 1 - layout.ratio : 1} aria-label={t('tabs.terminal')}>
+  <section class="terminals" class:hidden={!showTerminal} class:fill={showTerminal && !shown} class:drop-target={dragOver}
+    style:flex-grow={shown ? 1 - layout.ratio : 1} aria-label={t('tabs.terminal')}
+    ondragover={over} ondragleave={() => onDragleave?.()}
+    ondrop={e => { if (!onDrop) return; e.preventDefault(); onDragleave?.(); onDrop(e); }}>
+    {#if dragOver}
+      <div class="drop-hint" aria-hidden="true">{t('windows.dropHint')}</div>
+    {/if}
     {@render terminal()}
   </section>
 </div>
@@ -83,6 +102,13 @@
   .monitor.fill { flex: 1 1 0; }
   .terminals.hidden { display: none; }
   .terminals.fill { flex: 1 1 0; }
+  /* While a server or a session is dragged over the area, show where it will land. */
+  .terminals.drop-target { position: relative; outline: 2px dashed var(--ring); outline-offset: -4px; border-radius: 12px; }
+  .drop-hint {
+    position: absolute; inset: 0; z-index: 5; display: grid; place-items: center;
+    background: color-mix(in srgb, var(--background) 72%, transparent);
+    color: var(--foreground); font-size: 12px; pointer-events: none; border-radius: 12px;
+  }
   .splitter {
     flex-shrink: 0;
     height: 10px;

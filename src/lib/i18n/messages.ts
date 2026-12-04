@@ -127,6 +127,27 @@ export const messages = {
   'workspaces.hostUnavailable': ['SSH-алиас {host} отсутствует в списке серверов.', 'SSH alias {host} is missing from the server list.', 'Der SSH-Alias {host} fehlt in der Serverliste.', '服务器列表中没有 SSH 别名 {host}。'],
   'workspaces.storageError': ['Не удалось загрузить или сохранить рабочие пространства.', 'Could not load or save workspaces.', 'Arbeitsbereiche konnten nicht geladen oder gespeichert werden.', '无法加载或保存工作区。'],
 
+  // ---- Рабочие окна терминалов и перетаскивание ---------------------------------------
+  'windows.limit': ['В этом пространстве уже открыто {max} терминалов. Закройте один из них, чтобы добавить новый.',
+    'This workspace already has {max} terminals. Close one before adding another.',
+    'In diesem Arbeitsbereich sind bereits {max} Terminals offen. Schließen Sie eines, bevor Sie ein weiteres hinzufügen.',
+    '此工作区已打开 {max} 个终端。请先关闭一个再添加新的。'],
+  'windows.moveRefused': ['Перенос не выполнен: в целевом пространстве уже {max} терминалов.',
+    'Not moved: the target workspace already has {max} terminals.',
+    'Nicht verschoben: der Zielarbeitsbereich hat bereits {max} Terminals.',
+    '未移动：目标工作区已有 {max} 个终端。'],
+  'windows.dropHint': ['Отпустите, чтобы добавить сервер или перенести терминал',
+    'Drop to add a server or move a terminal',
+    'Loslassen, um einen Server hinzuzufügen oder ein Terminal zu verschieben',
+    '松开以添加服务器或移动终端'],
+  'panes.activateHint': ['Сделать этот терминал активным', 'Make this terminal active', 'Dieses Terminal aktivieren', '激活此终端'],
+  'sidebar.terminals': ['Терминалы', 'Terminals', 'Terminals', '终端'],
+  'sidebar.current': ['текущее', 'current', 'aktuell', '当前'],
+  'sidebar.terminalHint': ['Показать терминал или перетащить в другое пространство',
+    'Show the terminal or drag it to another workspace',
+    'Terminal anzeigen oder in einen anderen Arbeitsbereich ziehen',
+    '显示终端或拖动到其他工作区'],
+
   // ---- Разделение терминалов ------------------------------------------------------------
   'panes.emptyTitle': ['Терминальная область', 'Terminal pane', 'Terminalbereich', '终端窗格'],
   'panes.emptyHint': ['Откройте SSH или локальный терминал в этой области либо переместите сюда вкладку.', 'Open SSH or a local terminal in this pane, or move a tab here.', 'Öffnen Sie SSH oder ein lokales Terminal in diesem Bereich oder verschieben Sie einen Tab hierher.', '在此窗格中打开 SSH 或本地终端，或将标签页移到此处。'],

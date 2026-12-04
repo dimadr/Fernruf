@@ -1,6 +1,7 @@
 import { appendTab, closeTab, emptyTabs, needsConfirmation, openTab, TAB_MAX,
   type Tab, type TabKind, type Tabs } from './terminal-tabs.ts';
-import { clearClosedTabs, closePane, getPane, placeNewTab, readPaneLayout, selectedPane, showTabInPanes, singlePane,
+import { activateWindow, addTabWindow, canAddWindow, clearClosedTabs, closePane, closeWindow, getPane, listPanes,
+  MAX_WINDOWS, readPaneLayout, rowWindows, selectedPane, showTabInPanes, singlePane,
   type PaneLayout, type PaneNode } from './terminal-panes.ts';
 
 // Workspace order and selection are separate from the globally unique tab IDs.
@@ -58,9 +59,35 @@ export function updateWorkspaceTabs(state: Workspaces, id: number, update: (tabs
   if (!workspace) return state;
   const tabs = update(workspace.tabs);
   if (tabs === workspace.tabs) return state;
+  // A closed tab leaves an empty window only for a moment: the layout is packed right after.
   let panes = clearClosedTabs(workspace.panes, tabs.order);
-  if (tabs.active !== workspace.tabs.active && tabs.active !== null) panes = showTabInPanes(panes, tabs.active);
+  // Selecting another tab brings it to the active window by swapping, never by replacing.
+  // A tab that is not shown yet (one just moved here) waits for its own window.
+  if (tabs.active !== workspace.tabs.active && tabs.active !== null) panes = showTerminal(panes, tabs.active);
+  panes = packEmptyWindow(panes);
   return replaceWorkspace(state, workspace, tabs, panes);
+}
+
+// Bring an already shown tab to the active window: on the fixed shape its window and the
+// active one swap their tabs, so no mounted session is replaced. Tabs that are not shown
+// (in a legacy tree) and already active windows are left alone.
+function showTerminal(layout: PaneLayout, tabId: number): PaneLayout {
+  const row = rowWindows(layout);
+  const chosen = row.find(item => item.tabId === tabId);
+  return chosen ? activateWindow(layout, chosen.id) : layout;
+}
+
+// A window whose tab was closed must not stay as an empty placeholder: the row shrinks.
+// The only window of an empty workspace stays, and legacy trees are left as they were.
+function packEmptyWindow(layout: PaneLayout): PaneLayout {
+  const panes = listPanes(layout.root);
+  if (panes.length <= 1) return layout;
+  let next = layout;
+  // Close from right to left so that windows closed earlier do not shift the rest.
+  for (const { id, tabId } of [...panes].reverse()) {
+    if (tabId === null) next = closeWindow(next, id) ?? next;
+  }
+  return next;
 }
 
 export function activateWorkspace(state: Workspaces, id: number): Workspaces {
@@ -98,17 +125,17 @@ export function deleteWorkspace(state: Workspaces, id: number, confirmed = false
   return { ...state, items, activeId };
 }
 
-export function openWorkspaceTab(state: Workspaces, workspaceId: number, host: string, kind: TabKind, paneId?: number): Workspaces {
+export function openWorkspaceTab(state: Workspaces, workspaceId: number, host: string, kind: TabKind): Workspaces {
   // Match the existing Rust session limit across all workspaces.
   if (workspaceTabCount(state) >= TAB_MAX) return state;
   const workspace = getWorkspace(state, workspaceId);
-  if (!workspace) return state;
-  const target = paneId ?? workspace.panes.active;
-  if (!getPane(workspace.panes, target)) return state;
+  // At most four terminals per workspace, and a legacy tree is never rebuilt by an addition.
+  if (!workspace || !canAddWindow(workspace.panes)) return state;
   const id = state.nextTabId;
   const tabs = openTab(workspace.tabs, host, { id, kind });
   if (!tabs) return state;
-  const next = replaceWorkspace(state, workspace, tabs, placeNewTab(workspace.panes, target, id));
+  // The new terminal gets a window of its own and becomes the active one.
+  const next = replaceWorkspace(state, workspace, tabs, addTabWindow(workspace.panes, id));
   return { ...next, nextTabId: id + 1 };
 }
 
@@ -123,9 +150,12 @@ export function startRestoredTab(state: Workspaces, id: number, host: string): W
 
 export function moveWorkspaceTab(state: Workspaces, id: number, destination: number): Workspaces {
   const found = findWorkspaceTab(state, id);
-  if (!found || found.workspace.id === destination || !getWorkspace(state, destination)) return state;
+  const target = getWorkspace(state, destination);
+  // A session belongs to one workspace; a full or legacy destination refuses it untouched.
+  if (!found || found.workspace.id === destination || !target || !canAddWindow(target.panes)) return state;
   const withoutTab = updateWorkspaceTabs(state, found.workspace.id, tabs => closeTab(tabs, id));
-  return updateWorkspaceTabs(withoutTab, destination, tabs => appendTab(tabs, found.tab));
+  const moved = updateWorkspaceTabs(withoutTab, destination, tabs => appendTab(tabs, found.tab));
+  return updateWorkspacePanes(moved, destination, layout => addTabWindow(layout, id));
 }
 
 export function closeWorkspacePane(state: Workspaces, workspaceId: number, paneId: number, confirmed = false): Workspaces {
@@ -135,6 +165,10 @@ export function closeWorkspacePane(state: Workspaces, workspaceId: number, paneI
   const tabId = pane.tabId;
   if (tabId !== null && !confirmed && needsConfirmation(workspace.tabs.byId[tabId])) return state;
   const tabs = tabId === null ? workspace.tabs : closeTab(workspace.tabs, tabId);
+  // On the fixed shape the window goes away and the row takes its space back.
+  const packed = closeWindow(workspace.panes, paneId);
+  if (packed !== null) return replaceWorkspace(state, workspace, tabs, packed);
+  // Legacy tree: unchanged behaviour.
   let panes = closePane(workspace.panes, paneId);
   if (panes.root.kind === 'pane' && panes.root.tabId === null && tabs.order.length) {
     panes = showTabInPanes(panes, tabs.active ?? tabs.order[0]);

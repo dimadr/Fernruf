@@ -3,10 +3,10 @@
   import TerminalPane from './TerminalPane.svelte';
   import { t } from './i18n/index.svelte';
   import { paneGeometry, type Divider } from './pane-geometry';
-  import { listPanes, type PaneLayout, type SplitAxis } from './terminal-panes';
-  import type { Tab, Tabs } from './terminal-tabs';
+  import { listPanes, rowWindows, type PaneLayout, type SplitAxis } from './terminal-panes';
+  import { customTitle, type Tab, type Tabs } from './terminal-tabs';
 
-  let { workspaceId, layout, tabs, mounted, visible, locked, canResume, onSelect, onResize, onResume, onState }: {
+  let { workspaceId, layout, tabs, mounted, visible, locked, canResume, onSelect, onActivate, onResize, onResume, onState }: {
     workspaceId: number;
     layout: PaneLayout;
     tabs: Tabs;
@@ -14,7 +14,10 @@
     visible: boolean;
     locked: boolean;
     canResume: (tab: Tab) => boolean;
+    // Legacy layouts: select a window as the active area.
     onSelect: (id: number) => void;
+    // Fixed layout: make a top-row terminal the active one (the two windows swap their tabs).
+    onActivate: (windowId: number) => void;
     onResize: (id: number, ratio: number) => void;
     onResume: (id: number) => void;
     onState: (id: number, state: 'connected' | 'exited', exitCode: number | null) => void;
@@ -28,6 +31,9 @@
   const slots = $derived(new Map(geometry.panes.filter(({ pane }) => pane.tabId !== null)
     .map(slot => [slot.pane.tabId, slot])));
   const header = $derived(layout.root.kind === 'split' ? 28 : 0);
+  // Windows of the fixed top row, where a heading names the terminal it shows.
+  const row = $derived(new Set(rowWindows(layout).map(pane => pane.id)));
+  const title = (tab: Tab): string => customTitle(tab) ?? t('tabs.localTitle', { shell: tab.host });
 
   const coordinate = (event: PointerEvent, axis: SplitAxis) => axis === 'x' ? event.clientX : event.clientY;
 
@@ -67,8 +73,10 @@
         {#if header > 0}
           <div class="pane-heading" style:height={`${header}px`}>
             <Button variant="unstyled" class="fr-btn-workspace toolbar"
-              aria-pressed={layout.active === pane.id} onclick={() => onSelect(pane.id)}>
-              {t('panes.number', { number: numbers.get(pane.id) ?? 1 })}
+              aria-pressed={layout.active === pane.id} disabled={!!tab && locked}
+              title={row.has(pane.id) ? (tab ? t('panes.activateHint') : t('panes.emptyHint')) : undefined}
+              onclick={() => (row.has(pane.id) ? onActivate(pane.id) : onSelect(pane.id))}>
+              {row.has(pane.id) && tab ? title(tab) : t('panes.number', { number: numbers.get(pane.id) ?? 1 })}
             </Button>
           </div>
         {/if}
