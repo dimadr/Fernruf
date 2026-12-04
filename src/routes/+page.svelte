@@ -40,6 +40,10 @@
   // Цвет левой панели (HEX) или null для стандартного цвета темы.
   let sidebarColor = $state<string | null>(null);
   let newHostOpen = $state(false);
+  // TOFU: подтверждение ключа хоста до первой SSH-сессии (неизвестный или изменившийся ключ).
+  let hostKeyPrompt = $state<{ alias: string; keys: { kind: string; fingerprint: string; line: string }[] } | null>(null);
+  let hostKeyChanged = $state<string | null>(null);
+  let hostKeyBusy = $state(false);
   // Имя системной оболочки для заголовков локальных терминалов.
   let shell = '';
   // Алиас, который станет выбранным после перечитывания SSH config.
@@ -573,7 +577,7 @@
 
   // ---- SSH tabs -------------------------------------------------------------
   // Opening a tab starts an independent session; nothing else is touched.
-  function openTerminal(host: string) {
+  function openTerminalNow(host: string) {
     if (!servers.includes(host)) return;
     const next = openTab(tabs, host);
     if (!next) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
@@ -583,6 +587,45 @@
     settingsVisible = false;
     sftpHost = '';
     historyVisible = false;
+  }
+
+  // Первое подключение к неизвестному серверу спрашивает подтверждение отпечатка (TOFU):
+  // подтверждённый ключ пишется в known_hosts, повторные подключения не спрашивают,
+  // изменившийся известный ключ — отказ. StrictHostKeyChecking не ослабляется: предпроверка
+  // лишь пополняет known_hosts, решает по-прежнему сам OpenSSH.
+  async function openTerminal(host: string) {
+    if (!servers.includes(host)) return;
+    type HostKeyReport = { status: string; detail: string | null; keys: { kind: string; fingerprint: string; line: string }[] };
+    let report: HostKeyReport | null = null;
+    try {
+      report = await invoke<HostKeyReport>('ssh_host_test', { alias: host });
+    } catch {
+      // App Lock или сбой проверки: сессия откроется и покажет состояние сама.
+    }
+    if (report && report.status === 'hostkey' && report.keys.length) {
+      hostKeyPrompt = { alias: host, keys: report.keys };
+      return;
+    }
+    if (report && report.status === 'changed') {
+      hostKeyChanged = host;
+      return;
+    }
+    openTerminalNow(host);
+  }
+
+  async function acceptHostKey() {
+    if (!hostKeyPrompt || hostKeyBusy) return;
+    hostKeyBusy = true;
+    try {
+      await invoke('ssh_host_accept', { lines: hostKeyPrompt.keys.map(key => key.line) });
+      const alias = hostKeyPrompt.alias;
+      hostKeyPrompt = null;
+      openTerminalNow(alias);
+    } catch (e) {
+      storageError = backend(String(e));
+    } finally {
+      hostKeyBusy = false;
+    }
   }
 
   function tabState(id: number, state: 'connected' | 'exited', exitCode: number | null) {
@@ -885,6 +928,33 @@
     </Dialog>
   {/if}
 
+  {#if hostKeyPrompt}
+    <!-- Первый контакт с сервером: отпечатки показываются до открытия сессии. -->
+    <Dialog title={t('tofu.title')} onClose={() => { hostKeyPrompt = null; }} busy={hostKeyBusy}>
+      <p class="strong">{t('tofu.heading', { host: hostKeyPrompt.alias })}</p>
+      <p>{t('tofu.hint')}</p>
+      <ul class="fingerprints">
+        {#each hostKeyPrompt.keys as key (key.line)}
+          <li><strong>{key.kind}</strong> <code>{key.fingerprint}</code></li>
+        {/each}
+      </ul>
+      {#snippet footer()}
+        <Button type="button" class="fr-btn fr-btn-page" onclick={() => { hostKeyPrompt = null; }}>{t('app.cancel')}</Button>
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" disabled={hostKeyBusy}
+          onclick={() => void acceptHostKey()}>{t('tofu.accept')}</Button>
+      {/snippet}
+    </Dialog>
+  {:else if hostKeyChanged}
+    <!-- Известный ключ изменился: подключение запрещено, подтверждение не предлагается. -->
+    <Dialog title={t('tofu.changedTitle')} onClose={() => { hostKeyChanged = null; }}>
+      <p class="strong">{t('tofu.changedHeading', { host: hostKeyChanged })}</p>
+      <p>{t('tofu.changedHint')}</p>
+      {#snippet footer()}
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { hostKeyChanged = null; }}>{t('app.close')}</Button>
+      {/snippet}
+    </Dialog>
+  {/if}
+
   {#if newHostOpen}
     <NewHostDialog onClose={() => { newHostOpen = false; }} onSaved={afterHostSaved} />
   {/if}
@@ -1080,6 +1150,8 @@
   .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
   .terminal-bar button { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
+  .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
+  .fingerprints code { overflow-wrap: anywhere; }
 
   footer {
     flex-shrink: 0;

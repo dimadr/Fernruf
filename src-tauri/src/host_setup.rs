@@ -97,7 +97,8 @@ pub struct HostKey {
 
 #[derive(Debug, Serialize)]
 pub struct TestReport {
-    /// `ok`, `hostkey` (unknown server key), `auth`, `unreachable` or `error`.
+    /// `ok`, `hostkey` (unknown server key), `changed` (known key differs),
+    /// `auth`, `unreachable` or `error`.
     pub status: String,
     pub detail: Option<String>,
     pub keys: Vec<HostKey>,
@@ -454,9 +455,15 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
 
 fn classify(stderr: &str) -> &'static str {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("host key verification failed")
-        || lower.contains("remote host identification has changed")
-        || lower.contains("offending ecdsa key")
+    // A changed key of a known server is not an unknown server: the interface refuses
+    // the connection and never offers the fingerprint confirmation.
+    if lower.contains("remote host identification has changed")
+        || (lower.contains("offending") && lower.contains("key in"))
+        || (lower.contains("host key for") && lower.contains("has changed"))
+    {
+        "changed"
+    } else if lower.contains("host key verification failed")
+        || lower.contains("host key is known")
     {
         "hostkey"
     } else if lower.contains("permission denied") || lower.contains("authentication failed") {
@@ -658,12 +665,20 @@ fn test(alias: &str) -> Result<TestReport, Failure> {
     } else {
         Vec::new()
     };
+    // The changed-key banner hides the reason: show the line that names it.
+    let detail = match &output {
+        Ok(_) if status == "changed" => stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| line.contains("has changed"))
+            .map(String::from)
+            .or_else(|| first_message(&stderr)),
+        Ok(_) => first_message(&stderr),
+        Err(detail) => Some(detail.clone()),
+    };
     Ok(TestReport {
         status,
-        detail: match &output {
-            Ok(_) => first_message(&stderr),
-            Err(detail) => Some(detail.clone()),
-        },
+        detail,
         keys,
     })
 }
@@ -883,6 +898,9 @@ mod tests {
         assert_eq!(classify("ssh: Could not resolve hostname db: nodename nor servname"), "unreachable");
         assert_eq!(classify("deploy@db: Permission denied (publickey)."), "auth");
         assert_eq!(classify("Host key verification failed."), "hostkey");
+        // Слова лабораторного sshd (порт 2299): неизвестный сервер и изменившийся ключ.
+        assert_eq!(classify("No ED25519 host key is known for [db]:2299 and you have requested strict checking.\nHost key verification failed."), "hostkey");
+        assert_eq!(classify("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nOffending ED25519 key in /Users/a/.ssh/known_hosts:1\nHost key for [db]:2299 has changed and you have requested strict checking.\nHost key verification failed."), "changed");
         assert_eq!(classify("something else"), "error");
         assert_eq!(first_message("\n  ssh: exit status 2  \n").as_deref(), Some("ssh: exit status 2"));
     }
