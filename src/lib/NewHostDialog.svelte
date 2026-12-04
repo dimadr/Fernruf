@@ -180,7 +180,7 @@
         <label class="wide check"><input type="checkbox" bind:checked={draft.addToAgent} /> {t('newhost.addToAgent')}</label>
       </div>
       <p>{t('newhost.passphraseHint')}</p>
-      <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
         const made = await invoke<{ path: string; public_key: string; agent: boolean }>('ssh_key_generate', {
           request: { name: draft.newKeyName.trim(), comment: draft.comment.trim(), passphrase: draft.passphrase, add_to_agent: draft.addToAgent }
         });
@@ -197,7 +197,7 @@
         <textarea bind:this={publicKeyField} readonly rows="2" value={publicKey}></textarea>
       </label>
       <div class="row">
-        <Button type="button" class="fr-btn fr-btn-dialog" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</Button>
+        <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</Button>
       </div>
       <p>{t('newhost.publicHint')}</p>
     </div>
@@ -209,7 +209,7 @@
 
   {#if savedAlias}
     <div class="test">
-      <Button type="button" class="fr-btn fr-btn-dialog" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</Button>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</Button>
       <span class:ok={report?.status === 'ok'} class:bad={!!report && report.status !== 'ok'} role="status">
         {report ? reportText + (report.detail ? ` (${report.detail})` : '') : t('newhost.testHint')}
       </span>
@@ -219,8 +219,8 @@
   {#if error}<p class="bad" role="alert">{error}</p>{/if}
 
   {#snippet footer()}
-    <Button type="button" class="fr-btn fr-btn-dialog" onclick={onClose}>{t('app.close')}</Button>
-    <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
+    <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={onClose}>{t('app.close')}</Button>
+    <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
       {t('newhost.save')}
     </Button>
   {/snippet}
@@ -231,8 +231,8 @@
     <p class="strong">{t('newhost.saveConfirm', { alias: draft.alias })}</p>
     <pre class="preview">{preview}</pre>
     {#snippet footer()}
-      <Button type="button" class="fr-btn fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
-      <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</Button>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</Button>
     {/snippet}
   </Dialog>
 {:else if confirming === 'accept'}
@@ -244,8 +244,8 @@
       {/each}
     </ul>
     {#snippet footer()}
-      <Button type="button" class="fr-btn fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
-      <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</Button>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</Button>
     {/snippet}
   </Dialog>
 {/if}

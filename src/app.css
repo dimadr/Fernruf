@@ -160,7 +160,12 @@
 	outline: revert;
 }
 .fr-btn:disabled { pointer-events: auto; }
-/* Кнопки страницы (раньше — button в +page.svelte). */
+.fr-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+/* Бывшие кнопки панелей настроек: подсветка, блокировка и контур фокуса у них общие. */
+.fr-btn-controls:hover { filter: brightness(1.13); }
+.fr-btn-controls:disabled { opacity: .5; cursor: default; }
+.fr-btn-controls:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+/* Страница (было: button в +page.svelte). */
 .fr-btn-page {
 	border: 1px solid var(--border);
 	border-radius: 9px;
@@ -172,8 +177,7 @@
 }
 .fr-btn-page:hover { filter: brightness(1.13); }
 .fr-btn-page:disabled { opacity: .5; }
-.fr-btn-page.fr-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
-/* Кнопки диалога «Новый SSH Host» (раньше — button в NewHostDialog.svelte). */
+/* Диалог «Новый SSH Host» (было: button в NewHostDialog.svelte). */
 .fr-btn-dialog {
 	border: 1px solid var(--border);
 	border-radius: 10px;
@@ -182,7 +186,23 @@
 	color: var(--foreground);
 	font-size: 12px;
 }
-.fr-btn-dialog:hover { filter: brightness(1.13); }
-.fr-btn-dialog:disabled { opacity: .5; cursor: default; }
-.fr-btn-dialog:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
-.fr-btn-dialog.fr-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+/* Карточка «Оформление» (было: button и .color-row button в AppearanceSettings.svelte). */
+.fr-btn-settings {
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	padding: 7px 10px;
+	min-width: 0;
+	background: var(--secondary);
+	color: var(--foreground);
+	font-size: 12px;
+}
+/* Панель App Lock (было: button в AppLockPanel.svelte). */
+.fr-btn-applock {
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	padding: 6px 11px;
+	min-width: 0;
+	background: var(--secondary);
+	color: var(--foreground);
+	font-size: 12px;
+}

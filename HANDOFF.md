@@ -29,7 +29,7 @@ Button и Dialog из shadcn-svelte с проверкой совместимос
 `TerminalTabs`, `terminal*.ts`) не затрагиваются. Без push; тег `v0.7.2` — только
 после практической приёмки.
 
-**Статус.** В работе.
+**Статус.** В работе, остановлено после блока 5. Следующий шаг — блок 6.
 
 | Блок | Содержание | Статус |
 | --- | --- | --- |
@@ -38,7 +38,8 @@ Button и Dialog из shadcn-svelte с проверкой совместимос
 | 2 | Единая система переменных: семантические токены в `src/app.css` для `:root` и `.dark`, класс `.dark` на `<html>`, старые имена — алиасы, цвет панели через семантические имена | выполнен, коммит «0.7.2 stage 2: unified theme variables» |
 | 3 | Компоненты `button` и `dialog` из shadcn-svelte; проверка `tailwind-variants` | выполнен, коммит «0.7.2 stage 2: Button and Dialog from shadcn-svelte» |
 | 4 | Диалог на shadcn Dialog с прежней геометрией; переключить `NewHostDialog` и подтверждение закрытия вкладки; кнопки внутри диалогов | выполнен, коммит «0.7.2 stage 2: dialogs on the design-system Dialog» |
-| 5 | Кнопки остальных экранов отдельными блоками: настройки, боковая панель, шапка и карточки, App Lock, история | не начат |
+| 5 | Кнопки карточки «Оформление» (1) и панели App Lock (3) | выполнен, коммит «0.7.2 stage 2: settings and App Lock buttons» |
+| 6 | Остальные кнопки отдельными блоками: `HistoryPanel` (1), `SettingsPanel` (13), `Sidebar` (9), `+page` (27). `SftpPanel` (12) и `TerminalTabs` (4) не трогать до решения приёмки | не начат |
 
 **Правила замены.** Новый компонент добавляется рядом со старым; старый удаляется
 только после проверки нового. Кнопка и диалог обязаны повторять прежние размеры,
@@ -85,7 +86,10 @@ Button и Dialog из shadcn-svelte с проверкой совместимос
   размеры бывших `<button>` страницы и диалога «Новый SSH Host», `.fr-btn-primary` — бывший
   `class="primary"`. Локальные правила `button` в `NewHostDialog.svelte` и
   `button.primary` в `+page.svelte` удалены как неприменимые к элементу дочернего компонента.
-- Заменены кнопки: 9 в `NewHostDialog.svelte`, 2 в подтверждении закрытия вкладки.
+- Заменены кнопки: 9 в `NewHostDialog.svelte`, 2 в подтверждении закрытия вкладки, 1 в
+  `AppearanceSettings.svelte`, 3 в `AppLockPanel.svelte`. Кожи `.fr-btn-settings` и
+  `.fr-btn-applock` переносят правила этих панелей; `.fr-btn-controls` — общие для панелей
+  настроек подсветку, блокировку и контур фокуса; `.fr-btn-primary` — бывший `class="primary"`.
 - Алиас `$lib`: SvelteKit 3 удалил встроенный `$lib`, и сборка падала на импортах
   `\$lib/...` внутри компонентов shadcn. В `vite.config.js` в опции плагина `sveltekit(...)`
   добавлено `alias: { "$lib": "src/lib" }` — так предлагает сама ошибка сборки; вложенное
@@ -95,6 +99,19 @@ Button и Dialog из shadcn-svelte с проверкой совместимос
   возврата (коммит 96f313c был сделан при упавшей сборке и заменён исправленным).
 - Устаревшие файлы `src/lib/ui/Dialog.svelte` и `src/lib/ui/dialog-stack.ts` больше не
   используются; удалить после практической приёмки.
+
+**Рецепт для блока 6 (на каждый компонент — отдельный коммит).**
+1. Выписать правила `button` из локальных стилей компонента и перенести их значения в новый
+   класс кожи `.fr-btn-<имя>` в `src/app.css`; общее поведение — через `.fr-btn-controls`.
+2. Заменить `<button …>` на `<Button type="button" class="fr-btn fr-btn-…">`; бывший
+   `class="primary"` — добавить `fr-btn-primary`; атрибуты `onclick`, `disabled`, `title`,
+   `aria-*` и `class` с прочими классами передаются как есть.
+3. Удалить ставшие лишними локальные правила (`npm run check` покажет неиспользуемые
+   селекторы). Особые случаи в `+page.svelte`: `.actions button` (радиус 20px, 11px),
+   `.monitor-controls button` (11px, отступы 4px 8px, радиус 12px), `.bottom button`
+   (ширина 100 %), `.host-title` (как ссылка), `.active`, `.terminal-bar button`,
+   `.unlock`, кнопка отправки PIN в форме (`type="submit"`).
+4. Коммит только при коде возврата 0 у `npm run check`, `npm run build` и `node --test tests/`.
 
 **Проверка.** `npm run check`, `npm run build` и разбор собранного CSS после каждого
 блока; `node --test tests/` для изменённых чистых модулей. Визуальная проверка в

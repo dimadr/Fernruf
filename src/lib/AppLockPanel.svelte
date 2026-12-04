@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { lockTimeouts, timeoutForm, validPin, type LockStatus } from './app-lock';
   import { backend, t } from './i18n/index.svelte';
+  import { Button } from '$lib/components/ui/button';
 
   let status = $state<LockStatus>();
   let timeout = $state(300);
@@ -135,9 +136,9 @@
       <p class="note">{t('applock.note1')}</p>
     {/if}
     <div class="actions">
-      <button class="primary" disabled={busy || !validPin(pin) || pin !== confirmation} onclick={setup}>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !validPin(pin) || pin !== confirmation} onclick={setup}>
         {busy ? t('app.saving') : t('applock.enable')}
-      </button>
+      </Button>
     </div>
   {:else}
     <div class="grid">
@@ -165,10 +166,10 @@
     </div>
     <p class="note">{t('applock.note2')}</p>
     <div class="actions">
-      <button class="primary" disabled={busy || !current || (!!newPin && (!validPin(newPin) || newPin !== newConfirmation))} onclick={update}>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !current || (!!newPin && (!validPin(newPin) || newPin !== newConfirmation))} onclick={update}>
         {busy ? t('app.saving') : t('applock.saveChanges')}
-      </button>
-      <button disabled={busy || !current} onclick={disable}>{t('applock.disable')}</button>
+      </Button>
+      <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock" disabled={busy || !current} onclick={disable}>{t('applock.disable')}</Button>
     </div>
   {/if}
 
@@ -187,19 +188,15 @@
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
   label { display:flex; flex-direction:column; gap:5px; color:var(--muted-foreground); font-size:11px; }
   label.wide { grid-column:1/-1; }
-  input:not([type="checkbox"]), select, button {
+  input:not([type="checkbox"]), select {
     font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line);
     border-radius:12px; padding:7px 10px; min-width:0;
   }
-  input:focus-visible, button:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
+  input:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
   .check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:12px; align-self:end; }
   .check input { accent-color:var(--ring); }
   .note { margin:14px 0 0; line-height:1.5; }
   .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
-  button { cursor:pointer; font-size:12px; padding:6px 11px; }
-  button:hover { filter:brightness(1.13); }
-  button:disabled { opacity:.5; cursor:default; }
-  button.primary { color:var(--active-text); background:var(--active); border-color:var(--active); }
   .ok { color:var(--ring); font-size:11px; margin:10px 0 0; }
   .error { color:var(--error); font-size:11px; margin:10px 0 0; }
 </style>

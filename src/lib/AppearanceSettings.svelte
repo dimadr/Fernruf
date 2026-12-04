@@ -3,6 +3,7 @@
   // Обе настройки локальные: действуют сразу и не уходят в синхронизацию.
   import { locales, getLocale, setLocale, t, type Locale } from './i18n/index.svelte';
   import { normalizeHex, sidebarStyle } from './appearance';
+  import { Button } from '$lib/components/ui/button';
 
   let { color, onChange }: {
     // Сохранённое значение: HEX или null для стандартного цвета темы.
@@ -53,7 +54,7 @@
         <input class="hex" autocomplete="off" spellcheck="false" placeholder="#2f4858" bind:this={hexField}
           aria-label={t('appearance.colorValue')} aria-invalid={invalid} bind:value={text}
           oninput={event => commit(event.currentTarget.value)} />
-        <button type="button" disabled={!color && !text} onclick={() => commit('')}>{t('appearance.reset')}</button>
+        <Button type="button" class="fr-btn fr-btn-controls fr-btn-settings" disabled={!color && !text} onclick={() => commit('')}>{t('appearance.reset')}</Button>
       </div>
       <small class:bad={invalid}>{invalid ? t('appearance.colorInvalid') : t('appearance.colorHelp')}</small>
     </label>
@@ -76,11 +77,11 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
   label { display: flex; flex-direction: column; gap: 5px; color: var(--muted-foreground); font-size: 11px; }
   label.wide { grid-column: 1 / -1; }
-  select, input.hex, button {
+  select, input.hex {
     font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
     border-radius: 12px; padding: 7px 10px; min-width: 0;
   }
-  select:focus-visible, input:focus-visible, button:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+  select:focus-visible, input:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
   input.hex { width: 130px; font-family: ui-monospace, Menlo, monospace; }
   input.hex[aria-invalid="true"] { border-color: var(--error); }
   input[type="color"] {
@@ -88,9 +89,6 @@
     border: 1px solid var(--line); border-radius: 10px; background: var(--surface); cursor: pointer;
   }
   .color-row { display: flex; align-items: center; gap: 8px; }
-  .color-row button { cursor: pointer; font-size: 12px; }
-  button:hover { filter: brightness(1.13); }
-  button:disabled { opacity: .5; cursor: default; }
   .bad { color: var(--error); }
   .sample {
     margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
