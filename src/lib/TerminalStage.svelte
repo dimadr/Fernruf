@@ -14,9 +14,10 @@
     visible: boolean;
     locked: boolean;
     canResume: (tab: Tab) => boolean;
-    // Legacy layouts: select a window as the active area.
+    // Legacy layouts: focus selects a window as the active area.
     onSelect: (id: number) => void;
     // Fixed layout: make a top-row terminal the active one (the two windows swap their tabs).
+    // Its heading and the focus inside it both select it.
     onActivate: (windowId: number) => void;
     onResize: (id: number, ratio: number) => void;
     onResume: (id: number) => void;
@@ -102,7 +103,7 @@
         style:height={slot ? `${slot.rectangle.height - header}px` : undefined}>
         <TerminalPane tabId={tab.id} kind={tab.kind} host={tab.host} {locked}
           visible={visible && !!slot} focused={slot?.pane.id === layout.active}
-          onFocus={() => { if (!locked && visible && slot && slot.pane.id !== layout.active) onSelect(slot.pane.id); }}
+          onFocus={() => { if (!locked && visible && slot && slot.pane.id !== layout.active) (row.has(slot.pane.id) ? onActivate(slot.pane.id) : onSelect(slot.pane.id)); }}
           {onState} />
       </div>
     {/each}
