@@ -1,9 +1,11 @@
 import { appendTab, closeTab, emptyTabs, needsConfirmation, openTab, TAB_MAX,
   type Tab, type TabKind, type Tabs } from './terminal-tabs.ts';
+import { clearClosedTabs, closePane, getPane, placeNewTab, readPaneLayout, selectedPane, showTabInPanes, singlePane,
+  type PaneLayout } from './terminal-panes.ts';
 
 // Workspace order and selection are separate from the globally unique tab IDs.
-// A future split layout can reference these IDs without owning the terminal sessions.
-export type Workspace = { id: number; name: string | null; tabs: Tabs };
+// The pane tree references tab IDs without owning the terminal sessions.
+export type Workspace = { id: number; name: string | null; tabs: Tabs; panes: PaneLayout };
 export type Workspaces = {
   items: Workspace[];
   activeId: number;
@@ -14,7 +16,9 @@ export type Workspaces = {
 export const workspacesKey = 'fernruf.workspaces';
 export const workspaceNameMax = 64;
 
-const emptyWorkspace = (id: number, name: string | null = null): Workspace => ({ id, name, tabs: emptyTabs() });
+const emptyWorkspace = (id: number, name: string | null = null): Workspace => ({
+  id, name, tabs: emptyTabs(), panes: singlePane()
+});
 export const defaultWorkspaces = (): Workspaces => ({
   items: [emptyWorkspace(1)], activeId: 1, nextWorkspaceId: 2, nextTabId: 1
 });
@@ -36,12 +40,27 @@ export function mountedWorkspaceTabs(state: Workspaces): Tab[] {
 export const workspaceTabCount = (state: Workspaces): number =>
   state.items.reduce((count, item) => count + item.tabs.order.length, 0);
 
+function replaceWorkspace(state: Workspaces, workspace: Workspace, tabs: Tabs, panes: PaneLayout): Workspaces {
+  const active = selectedPane(panes).tabId;
+  const next = { ...workspace, tabs: tabs.active === active ? tabs : { ...tabs, active }, panes };
+  return { ...state, items: state.items.map(item => item === workspace ? next : item) };
+}
+
+export function updateWorkspacePanes(state: Workspaces, id: number, update: (panes: PaneLayout) => PaneLayout): Workspaces {
+  const workspace = getWorkspace(state, id);
+  if (!workspace) return state;
+  const panes = update(workspace.panes);
+  return panes === workspace.panes ? state : replaceWorkspace(state, workspace, workspace.tabs, panes);
+}
+
 export function updateWorkspaceTabs(state: Workspaces, id: number, update: (tabs: Tabs) => Tabs): Workspaces {
   const workspace = getWorkspace(state, id);
   if (!workspace) return state;
   const tabs = update(workspace.tabs);
   if (tabs === workspace.tabs) return state;
-  return { ...state, items: state.items.map(item => item === workspace ? { ...item, tabs } : item) };
+  let panes = clearClosedTabs(workspace.panes, tabs.order);
+  if (tabs.active !== workspace.tabs.active && tabs.active !== null) panes = showTabInPanes(panes, tabs.active);
+  return replaceWorkspace(state, workspace, tabs, panes);
 }
 
 export function activateWorkspace(state: Workspaces, id: number): Workspaces {
@@ -79,12 +98,18 @@ export function deleteWorkspace(state: Workspaces, id: number, confirmed = false
   return { ...state, items, activeId };
 }
 
-export function openWorkspaceTab(state: Workspaces, workspaceId: number, host: string, kind: TabKind): Workspaces {
+export function openWorkspaceTab(state: Workspaces, workspaceId: number, host: string, kind: TabKind, paneId?: number): Workspaces {
   // Match the existing Rust session limit across all workspaces.
   if (workspaceTabCount(state) >= TAB_MAX) return state;
+  const workspace = getWorkspace(state, workspaceId);
+  if (!workspace) return state;
+  const target = paneId ?? workspace.panes.active;
+  if (!getPane(workspace.panes, target)) return state;
   const id = state.nextTabId;
-  const next = updateWorkspaceTabs(state, workspaceId, tabs => openTab(tabs, host, { id, kind }) ?? tabs);
-  return next === state ? state : { ...next, nextTabId: id + 1 };
+  const tabs = openTab(workspace.tabs, host, { id, kind });
+  if (!tabs) return state;
+  const next = replaceWorkspace(state, workspace, tabs, placeNewTab(workspace.panes, target, id));
+  return { ...next, nextTabId: id + 1 };
 }
 
 export function startRestoredTab(state: Workspaces, id: number, host: string): Workspaces {
@@ -92,7 +117,7 @@ export function startRestoredTab(state: Workspaces, id: number, host: string): W
   if (!found || found.tab.state !== 'idle') return state;
   const tab: Tab = { ...found.tab, host, title: found.tab.customTitle ?? host, state: 'connecting' };
   return updateWorkspaceTabs(state, found.workspace.id, tabs => ({
-    ...tabs, active: id, byId: { ...tabs.byId, [id]: tab }
+    ...tabs, byId: { ...tabs.byId, [id]: tab }
   }));
 }
 
@@ -103,13 +128,28 @@ export function moveWorkspaceTab(state: Workspaces, id: number, destination: num
   return updateWorkspaceTabs(withoutTab, destination, tabs => appendTab(tabs, found.tab));
 }
 
+export function closeWorkspacePane(state: Workspaces, workspaceId: number, paneId: number, confirmed = false): Workspaces {
+  const workspace = getWorkspace(state, workspaceId);
+  const pane = workspace && getPane(workspace.panes, paneId);
+  if (!workspace || !pane) return state;
+  const tabId = pane.tabId;
+  if (tabId !== null && !confirmed && needsConfirmation(workspace.tabs.byId[tabId])) return state;
+  const tabs = tabId === null ? workspace.tabs : closeTab(workspace.tabs, tabId);
+  let panes = closePane(workspace.panes, paneId);
+  if (panes.root.kind === 'pane' && panes.root.tabId === null && tabs.order.length) {
+    panes = showTabInPanes(panes, tabs.active ?? tabs.order[0]);
+  }
+  return replaceWorkspace(state, workspace, tabs, panes);
+}
+
 // Store only the tab descriptors and ordering. Runtime state contains no disk-backed session.
 export function writeWorkspaces(state: Workspaces): string {
   return JSON.stringify({
-    version: 1,
+    version: 2,
     activeId: state.activeId,
-    items: state.items.map(({ id, name, tabs }) => ({
+    items: state.items.map(({ id, name, tabs, panes }) => ({
       id, name, activeTabId: tabs.active,
+      panes: { root: panes.root, active: panes.active, maximized: panes.maximized },
       tabs: tabs.order.map(tabId => {
         const { id, kind, host, customTitle } = tabs.byId[tabId];
         return { id, kind, host, customTitle };
@@ -125,7 +165,7 @@ export function readWorkspaces(raw: string | null): Workspaces {
   if (!raw) return defaultWorkspaces();
   try {
     const saved = JSON.parse(raw);
-    if (saved?.version !== 1 || !Array.isArray(saved.items)) return defaultWorkspaces();
+    if ((saved?.version !== 1 && saved?.version !== 2) || !Array.isArray(saved.items)) return defaultWorkspaces();
     const items: Workspace[] = [];
     const workspaceIds = new Set<number>();
     const tabIds = new Set<number>();
@@ -148,6 +188,8 @@ export function readWorkspaces(raw: string | null): Workspaces {
       }
       workspace.tabs.active = workspace.tabs.order.includes(item.activeTabId)
         ? item.activeTabId : workspace.tabs.order[0] ?? null;
+      workspace.panes = readPaneLayout(saved.version === 2 ? item.panes : null, workspace.tabs.order, workspace.tabs.active);
+      workspace.tabs.active = selectedPane(workspace.panes).tabId;
     }
     if (!items.length) return defaultWorkspaces();
     return {
