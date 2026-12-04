@@ -4,7 +4,8 @@
   // подтверждения, подключение проверяется по сохранённому алиасу.
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import Dialog from './ui/Dialog.svelte';
+  import Dialog from './design/Dialog.svelte';
+  import { Button } from '$lib/components/ui/button';
   import { failure, t } from './i18n/index.svelte';
   import { messages } from './i18n/messages';
   import { defaultKeyName, draftErrors, draftValid, emptyDraft, toEntry, type HostDraft } from './new-host';
@@ -179,14 +180,14 @@
         <label class="wide check"><input type="checkbox" bind:checked={draft.addToAgent} /> {t('newhost.addToAgent')}</label>
       </div>
       <p>{t('newhost.passphraseHint')}</p>
-      <button type="button" class="primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
+      <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
         const made = await invoke<{ path: string; public_key: string; agent: boolean }>('ssh_key_generate', {
           request: { name: draft.newKeyName.trim(), comment: draft.comment.trim(), passphrase: draft.passphrase, add_to_agent: draft.addToAgent }
         });
         publicKey = made.public_key;
         draft.passphrase = '';
         message = t('newhost.generated', { path: made.path }) + (made.agent ? t('newhost.generatedAgent') : '');
-      })}>{t('newhost.generate')}</button>
+      })}>{t('newhost.generate')}</Button>
     {/if}
   </fieldset>
 
@@ -196,7 +197,7 @@
         <textarea bind:this={publicKeyField} readonly rows="2" value={publicKey}></textarea>
       </label>
       <div class="row">
-        <button type="button" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</button>
+        <Button type="button" class="fr-btn fr-btn-dialog" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</Button>
       </div>
       <p>{t('newhost.publicHint')}</p>
     </div>
@@ -208,7 +209,7 @@
 
   {#if savedAlias}
     <div class="test">
-      <button type="button" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</button>
+      <Button type="button" class="fr-btn fr-btn-dialog" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</Button>
       <span class:ok={report?.status === 'ok'} class:bad={!!report && report.status !== 'ok'} role="status">
         {report ? reportText + (report.detail ? ` (${report.detail})` : '') : t('newhost.testHint')}
       </span>
@@ -218,10 +219,10 @@
   {#if error}<p class="bad" role="alert">{error}</p>{/if}
 
   {#snippet footer()}
-    <button type="button" onclick={onClose}>{t('app.close')}</button>
-    <button type="button" class="primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
+    <Button type="button" class="fr-btn fr-btn-dialog" onclick={onClose}>{t('app.close')}</Button>
+    <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
       {t('newhost.save')}
-    </button>
+    </Button>
   {/snippet}
 </Dialog>
 
@@ -230,8 +231,8 @@
     <p class="strong">{t('newhost.saveConfirm', { alias: draft.alias })}</p>
     <pre class="preview">{preview}</pre>
     {#snippet footer()}
-      <button type="button" onclick={() => { confirming = null; }}>{t('app.cancel')}</button>
-      <button type="button" class="primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</button>
+      <Button type="button" class="fr-btn fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
+      <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</Button>
     {/snippet}
   </Dialog>
 {:else if confirming === 'accept'}
@@ -243,8 +244,8 @@
       {/each}
     </ul>
     {#snippet footer()}
-      <button type="button" onclick={() => { confirming = null; }}>{t('app.cancel')}</button>
-      <button type="button" class="primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</button>
+      <Button type="button" class="fr-btn fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
+      <Button type="button" class="fr-btn fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</Button>
     {/snippet}
   </Dialog>
 {/if}
@@ -259,14 +260,7 @@
     border-radius: 10px; padding: 7px 10px; min-width: 0; box-sizing: border-box;
   }
   textarea { resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
-  button {
-    font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
-    border-radius: 10px; padding: 7px 12px; cursor: pointer; font-size: 12px;
-  }
-  button:hover { filter: brightness(1.13); }
-  button:disabled { opacity: .5; cursor: default; }
-  button.primary { color: var(--active-text); background: var(--active); border-color: var(--active); }
-  input:focus-visible, select:focus-visible, button:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+  input:focus-visible, select:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
   .keys { margin: 16px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 14px; display: grid; gap: 8px; }
   .keys legend { padding: 0 6px; color: var(--muted-foreground); font-size: 11px; }
   .choice { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; flex-wrap: wrap; }

@@ -12,7 +12,8 @@
   import TerminalArea from '../lib/TerminalArea.svelte';
   import NewHostDialog from '../lib/NewHostDialog.svelte';
   import Sidebar from '../lib/Sidebar.svelte';
-  import Dialog from '../lib/ui/Dialog.svelte';
+  import Dialog from '../lib/design/Dialog.svelte';
+  import { Button } from '$lib/components/ui/button';
   import { backend, t } from '../lib/i18n/index.svelte';
   import { readSidebarColor, sidebarColorKey, sidebarStyle } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
@@ -878,8 +879,8 @@
         ? t('confirm.local', { shell: pending.host })
         : t('confirm.ssh', { host: pending.host })}</p>
       {#snippet footer()}
-        <button type="button" onclick={cancelClose}>{t('app.cancel')}</button>
-        <button type="button" class="primary" onclick={() => closeTabNow(pending.id)}>{t('confirm.close')}</button>
+        <Button type="button" class="fr-btn fr-btn-page" onclick={cancelClose}>{t('app.cancel')}</Button>
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => closeTabNow(pending.id)}>{t('confirm.close')}</Button>
       {/snippet}
     </Dialog>
   {/if}
@@ -1079,7 +1080,6 @@
   .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
   .terminal-bar button { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
-  button.primary { background: var(--active); color: var(--active-text); border-color: var(--active); }
 
   footer {
     flex-shrink: 0;

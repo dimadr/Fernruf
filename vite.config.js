@@ -18,7 +18,9 @@ export default defineConfig(() => ({
   plugins: [
     sveltekit({
       preprocess: vitePreprocess(),
-      adapter: adapter({ fallback: "index.html" })
+      adapter: adapter({ fallback: "index.html" }),
+      // SvelteKit 3 removed the built-in $lib alias; the design-system components use it.
+      alias: { "$lib": "src/lib" }
     }),
     // Tailwind v4 для дизайн-системы shadcn-svelte (стили — в src/app.css).
     tailwindcss()

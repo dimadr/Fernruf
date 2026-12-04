@@ -147,3 +147,42 @@
 		--active-text: var(--primary-foreground);
 	}
 }
+
+/* Кожи кнопок дизайн-системы. Переносят размеры и цвета бывших элементов <button> из
+   локальных стилей компонентов. Правила вне слоёв, поэтому они сильнее утилит Tailwind. */
+.fr-btn {
+	font: inherit;
+	transition: none;
+	transform: none;
+	box-shadow: none;
+	-webkit-user-select: auto;
+	user-select: auto;
+	outline: revert;
+}
+.fr-btn:disabled { pointer-events: auto; }
+/* Кнопки страницы (раньше — button в +page.svelte). */
+.fr-btn-page {
+	border: 1px solid var(--border);
+	border-radius: 9px;
+	padding: 8px 12px;
+	box-sizing: border-box;
+	min-width: 0;
+	background: var(--secondary);
+	color: var(--foreground);
+}
+.fr-btn-page:hover { filter: brightness(1.13); }
+.fr-btn-page:disabled { opacity: .5; }
+.fr-btn-page.fr-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+/* Кнопки диалога «Новый SSH Host» (раньше — button в NewHostDialog.svelte). */
+.fr-btn-dialog {
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	padding: 7px 12px;
+	background: var(--secondary);
+	color: var(--foreground);
+	font-size: 12px;
+}
+.fr-btn-dialog:hover { filter: brightness(1.13); }
+.fr-btn-dialog:disabled { opacity: .5; cursor: default; }
+.fr-btn-dialog:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+.fr-btn-dialog.fr-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
