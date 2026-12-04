@@ -163,9 +163,9 @@ export const messages = {
 
   // ---- Настройки: оформление -------------------------------------------------------------
   'appearance.title': ['Оформление', 'Appearance', 'Darstellung', '外观'],
-  'appearance.hint': ['Язык интерфейса и цвет левой панели. Действуют сразу и сохраняются на этом устройстве.', 'Interface language and the colour of the left panel. Applied at once and stored on this device.', 'Sprache der Oberfläche und Farbe der linken Leiste. Sofort aktiv, gespeichert auf diesem Gerät.', '界面语言和左侧面板颜色。立即生效并保存在本设备。'],
+  'appearance.hint': ['Язык и цвет интерфейса. Действуют сразу и сохраняются на этом устройстве.', 'Interface language and colour. Applied at once and stored on this device.', 'Sprache und Farbe der Oberfläche. Sofort aktiv, gespeichert auf diesem Gerät.', '界面语言和颜色。立即生效并保存在本设备。'],
   'appearance.language': ['Язык', 'Language', 'Sprache', '语言'],
-  'appearance.sidebarColor': ['Цвет левой панели', 'Left panel colour', 'Farbe der linken Leiste', '左侧面板颜色'],
+  'appearance.sidebarColor': ['Цвет интерфейса', 'Interface colour', 'Farbe der Oberfläche', '界面颜色'],
   'appearance.colorValue': ['HEX', 'HEX', 'HEX', 'HEX'],
   'appearance.colorHelp': ['Выберите цвет пипеткой или введите HEX, например #2f4858.', 'Pick a colour or enter a HEX value such as #2f4858.', 'Farbe wählen oder HEX eingeben, z. B. #2f4858.', '选择颜色或输入 HEX 值，例如 #2f4858。'],
   'appearance.colorInvalid': ['Нужен цвет в формате #rgb или #rrggbb', 'Use a colour in the #rgb or #rrggbb format', 'Farbe im Format #rgb oder #rrggbb angeben', '请使用 #rgb 或 #rrggbb 格式的颜色'],

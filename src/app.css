@@ -18,31 +18,33 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-	--background: #f4f4f4;
+	/* A custom tint keeps the lightness of each surface anchored to its theme. */
+	--background: color-mix(in srgb, var(--appearance-color, #f4f4f4) 18%, #f4f4f4);
 	--foreground: #242424;
-	--card: #ffffff;
-	--card-foreground: #242424;
-	--popover: #ffffff;
-	--popover-foreground: #242424;
-	--primary: #333333;
+	--card: color-mix(in srgb, var(--appearance-color, #ffffff) 18%, #ffffff);
+	--card-foreground: var(--foreground);
+	--popover: var(--card);
+	--popover-foreground: var(--foreground);
+	--primary: color-mix(in srgb, var(--appearance-color, #333333) 20%, #333333);
 	--primary-foreground: #ffffff;
-	--secondary: #ececec;
-	--secondary-foreground: #242424;
-	--muted: #ececec;
-	--muted-foreground: #686868;
-	--accent: #ececec;
-	--accent-foreground: #242424;
-	--destructive: #a63e3e;
-	--border: #d8d8d8;
-	--input: #d8d8d8;
-	--ring: #43835c;
+	--secondary: color-mix(in srgb, var(--appearance-color, #ececec) 18%, #ececec);
+	--secondary-foreground: var(--foreground);
+	--muted: var(--secondary);
+	--muted-foreground: #4e4e4e;
+	--accent: var(--secondary);
+	--accent-foreground: var(--foreground);
+	--destructive: #832d2d;
+	--warning: #66480e;
+	--border: color-mix(in srgb, var(--appearance-color, #d8d8d8) 20%, #d8d8d8);
+	--input: var(--border);
+	--ring: #245638;
 	--chart-1: oklch(0.87 0 0);
 	--chart-2: oklch(0.556 0 0);
 	--chart-3: oklch(0.439 0 0);
 	--chart-4: oklch(0.371 0 0);
 	--chart-5: oklch(0.269 0 0);
 	--radius: 0.625rem;
-	--sidebar: oklch(0.985 0 0);
+	--sidebar: color-mix(in srgb, var(--appearance-color, #ffffff) 24%, #ffffff);
 	--sidebar-foreground: oklch(0.145 0 0);
 	--sidebar-primary: oklch(0.205 0 0);
 	--sidebar-primary-foreground: oklch(0.985 0 0);
@@ -50,33 +52,35 @@
 	--sidebar-accent-foreground: oklch(0.205 0 0);
 	--sidebar-border: oklch(0.922 0 0);
 	--sidebar-ring: oklch(0.708 0 0);
-	--track: #ddd;}
+	--track: color-mix(in srgb, var(--appearance-color, #dddddd) 18%, #dddddd);
+}
 
 .dark {
-	--background: #191919;
+	--background: color-mix(in srgb, var(--appearance-color, #191919) 18%, #191919);
 	--foreground: #e6e6e6;
-	--card: #232323;
-	--card-foreground: #e6e6e6;
-	--popover: #232323;
-	--popover-foreground: #e6e6e6;
-	--primary: #e2e2e2;
+	--card: color-mix(in srgb, var(--appearance-color, #232323) 18%, #232323);
+	--card-foreground: var(--foreground);
+	--popover: var(--card);
+	--popover-foreground: var(--foreground);
+	--primary: color-mix(in srgb, var(--appearance-color, #e2e2e2) 20%, #e2e2e2);
 	--primary-foreground: #222222;
-	--secondary: #2b2b2b;
-	--secondary-foreground: #e6e6e6;
-	--muted: #2b2b2b;
-	--muted-foreground: #9c9c9c;
-	--accent: #2b2b2b;
-	--accent-foreground: #e6e6e6;
-	--destructive: #d78c8c;
-	--border: #414141;
-	--input: #414141;
-	--ring: #85b99a;
+	--secondary: color-mix(in srgb, var(--appearance-color, #2b2b2b) 18%, #2b2b2b);
+	--secondary-foreground: var(--foreground);
+	--muted: var(--secondary);
+	--muted-foreground: #d0d0d0;
+	--accent: var(--secondary);
+	--accent-foreground: var(--foreground);
+	--destructive: #ffc7c7;
+	--warning: #ebd18a;
+	--border: color-mix(in srgb, var(--appearance-color, #414141) 20%, #414141);
+	--input: var(--border);
+	--ring: #b2dec3;
 	--chart-1: oklch(0.87 0 0);
 	--chart-2: oklch(0.556 0 0);
 	--chart-3: oklch(0.439 0 0);
 	--chart-4: oklch(0.371 0 0);
 	--chart-5: oklch(0.269 0 0);
-	--sidebar: oklch(0.205 0 0);
+	--sidebar: color-mix(in srgb, var(--appearance-color, #232323) 24%, #232323);
 	--sidebar-foreground: oklch(0.985 0 0);
 	--sidebar-primary: oklch(0.488 0.243 264.376);
 	--sidebar-primary-foreground: oklch(0.985 0 0);
@@ -84,7 +88,8 @@
 	--sidebar-accent-foreground: oklch(0.985 0 0);
 	--sidebar-border: oklch(1 0 0 / 10%);
 	--sidebar-ring: oklch(0.556 0 0);
-	--track: #161616;}
+	--track: color-mix(in srgb, var(--appearance-color, #161616) 18%, #161616);
+}
 
 @theme inline {
 	/* Системный шрифт — тот же, что у текущего интерфейса (body в +page.svelte). */
@@ -129,14 +134,9 @@
 	--radius-4xl: calc(var(--radius) * 2.6);
 }
 
-/* Старые имена интерфейса — алиасы семантических токенов. Имена --muted и --accent у
-   дизайн-системы заняты (фон), поэтому старый интерфейс ссылается прямо на --muted-foreground
-   и --ring. Правило повторено для aside:
-   пользовательский цвет панели задаётся семантическими именами в inline-стиле, и алиасы
-   должны вычисляться уже на самом aside. */
+/* Старые имена вычисляются на корне, где также задан цвет пользователя. */
 @layer base {
-	:root,
-	aside {
+	:root {
 		--bg: var(--background);
 		--panel: var(--card);
 		--surface: var(--secondary);
@@ -147,6 +147,8 @@
 		--active-text: var(--primary-foreground);
 	}
 }
+
+::placeholder { color: var(--muted-foreground); opacity: 1; }
 
 /* Кожи кнопок дизайн-системы. Переносят размеры и цвета бывших элементов <button> из
    локальных стилей компонентов. Правила вне слоёв, поэтому они сильнее утилит Tailwind. */

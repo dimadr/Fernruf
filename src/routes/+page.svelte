@@ -15,7 +15,7 @@
   import Dialog from '../lib/design/Dialog.svelte';
   import { Button } from '$lib/components/ui/button';
   import { backend, t } from '../lib/i18n/index.svelte';
-  import { readSidebarColor, sidebarColorKey, sidebarStyle } from '../lib/appearance';
+  import { appearanceColorKey, normalizeHex } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
@@ -39,8 +39,7 @@
   let sftpHost = $state('');
   // Рабочая область: пропорции мониторинга и терминала, развёрнутый терминал.
   let layout = $state<TerminalLayout>(defaultLayout());
-  // Цвет левой панели (HEX) или null для стандартного цвета темы.
-  let sidebarColor = $state<string | null>(null);
+  let appearanceColor = $state<string | null>(null);
   let newHostOpen = $state(false);
   // TOFU: подтверждение ключа хоста до первой SSH-сессии (неизвестный или изменившийся ключ).
   let hostKeyPrompt = $state<{ alias: string; keys: { kind: string; fingerprint: string; line: string }[] } | null>(null);
@@ -184,7 +183,7 @@
       light = localStorage.getItem('theme') === 'light';
       org = readOrganisation(localStorage.getItem(organisationKey));
       layout = readLayout(localStorage.getItem(layoutKey));
-      sidebarColor = readSidebarColor(localStorage.getItem(sidebarColorKey));
+      appearanceColor = normalizeHex(localStorage.getItem(appearanceColorKey));
       localSettingsReady = true;
       for (const host of prefs.enabled) {
         const sample = readSample(localStorage.getItem(sampleKey(host)));
@@ -689,19 +688,22 @@
     applyPanel(closeView(panel()));
   }
 
-  // Раскладка и цвет панели — локальные настройки: действуют сразу и не синхронизируются.
+  // Раскладка и цвет приложения — локальные настройки.
   $effect(() => {
     try { localStorage.setItem(layoutKey, writeLayout(layout)); } catch { /* Storage is optional. */ }
   });
   $effect(() => {
+    const root = document.documentElement.style;
+    if (appearanceColor) root.setProperty('--appearance-color', appearanceColor);
+    else root.removeProperty('--appearance-color');
     try {
-      if (sidebarColor) localStorage.setItem(sidebarColorKey, sidebarColor);
-      else localStorage.removeItem(sidebarColorKey);
+      if (appearanceColor) localStorage.setItem(appearanceColorKey, appearanceColor);
+      else localStorage.removeItem(appearanceColorKey);
     } catch { /* Storage is optional. */ }
   });
 
-  function setSidebarColor(next: string | null) {
-    sidebarColor = next;
+  function setAppearanceColor(next: string | null) {
+    appearanceColor = next;
   }
 
   // Запись сохранена в SSH config: список серверов перечитывается, новый алиас выбирается.
@@ -724,8 +726,8 @@
   }
 </script>
 
-<div class="app" class:light class:collapsed inert={!!lockState?.locked}>
-  <aside style={sidebarStyle(sidebarColor)}>
+<div class="app" class:collapsed inert={!!lockState?.locked}>
+  <aside>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
       <button onclick={() => collapsed = !collapsed}
@@ -807,7 +809,7 @@
       {#snippet monitor()}
         {#if settingsVisible}
           <SettingsPanel {dashboard} apply={applySynced} {applyImport} bind:busy={settingsBusy}
-            sidebarColor={sidebarColor} onColor={setSidebarColor} />
+            {appearanceColor} onColor={setAppearanceColor} />
         {:else if sftpHost}
           {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
         {:else if historyVisible && selected}
@@ -962,7 +964,7 @@
 </div>
 
 {#if lockState?.locked}
-  <div class="lock-screen" class:light role="dialog" aria-modal="true" aria-label={t('lock.label')}>
+  <div class="lock-screen" role="dialog" aria-modal="true" aria-label={t('lock.label')}>
     <div class="lock-card">
       <div class="lock-mark" aria-hidden="true">🔒</div>
       <h2>{t('lock.title')}</h2>
@@ -1011,7 +1013,7 @@
     padding: 14px;
     gap: 8px;
     box-sizing: border-box;
-    background: var(--panel);
+    background: var(--sidebar);
     border-right: 1px solid var(--line);
   }
 
@@ -1161,15 +1163,14 @@
     font-size: 11px;
   }
 
-  i.locked { background: #d5b66a; }
+  i.locked { background: var(--warning); }
 
   .unlock {
-    color: #d5b66a;
+    color: var(--warning);
     border-color: #9c8248;
   }
 
-  .auth { color: #d5b66a; }
-  .light .auth, .light .unlock { color: #85621c; }
+  .auth { color: var(--warning); }
   .actions { flex-wrap: wrap; }
   .hostname, .host-title, .details p {
     display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

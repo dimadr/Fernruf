@@ -1,8 +1,8 @@
 <script lang="ts">
-  // Карточка «Оформление» в настройках: язык интерфейса и цвет левой панели.
+  // Карточка «Оформление» в настройках: язык и цвет интерфейса.
   // Обе настройки локальные: действуют сразу и не уходят в синхронизацию.
   import { locales, getLocale, setLocale, t, type Locale } from './i18n/index.svelte';
-  import { normalizeHex, sidebarStyle } from './appearance';
+  import { normalizeHex } from './appearance';
   import { Button } from '$lib/components/ui/button';
 
   let { color, onChange }: {
@@ -61,8 +61,7 @@
   </div>
 
   {#if color}
-    <!-- Образец показывает контраст текста на выбранном цвете. -->
-    <div class="sample" style={sidebarStyle(color)} aria-hidden="true">
+    <div class="sample" aria-hidden="true">
       <span>{t('appearance.preview')}</span>
       <small>Ω {t('nav.search')}</small>
     </div>
@@ -92,7 +91,7 @@
   .bad { color: var(--error); }
   .sample {
     margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
-    background: var(--panel); color: var(--text); display: flex; flex-direction: column; gap: 6px;
+    background: var(--sidebar); color: var(--text); display: flex; flex-direction: column; gap: 6px;
   }
   .sample small { color: var(--muted-foreground); }
 </style>

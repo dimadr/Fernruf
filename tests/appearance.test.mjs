@@ -1,56 +1,81 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import {
-  contrast, normalizeHex, readSidebarColor, readableText, sidebarColorKey, sidebarPalette, sidebarStyle
-} from '../src/lib/appearance.ts';
+import { appearanceColorKey, normalizeHex } from '../src/lib/appearance.ts';
 
-test('the sidebar colour accepts only HEX values', () => {
-  assert.equal(normalizeHex('#2f4858'), '#2f4858');
+const css = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8');
+const page = readFileSync(new URL('../src/routes/+page.svelte', import.meta.url), 'utf8');
+const theme = selector => {
+  const block = css.split(`${selector} {`)[1].split('}')[0];
+  return Object.fromEntries([...block.matchAll(/--([\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value]));
+};
+
+const rgb = hex => [1, 3, 5].map(offset => parseInt(hex.slice(offset, offset + 2), 16) / 255);
+const luminance = channels => channels
+  .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+  .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+
+function resolve(tokens, name, tint) {
+  const value = tokens[name];
+  if (/^#[0-9a-f]{6}$/.test(value)) return rgb(value);
+  const alias = /^var\(--([\w-]+)\)$/.exec(value);
+  if (alias) return resolve(tokens, alias[1], tint);
+  const mix = /^color-mix\(in srgb, var\(--appearance-color, (#[0-9a-f]{6})\) (\d+)%, (#[0-9a-f]{6})\)$/.exec(value);
+  assert.ok(mix, `unhandled colour token ${name} = ${value}`);
+  const weight = Number(mix[2]) / 100;
+  const custom = rgb(tint ?? mix[1]);
+  return rgb(mix[3]).map((channel, index) => channel * (1 - weight) + custom[index] * weight);
+}
+
+test('the appearance colour normalizes existing preferences and resets at the document root', () => {
+  assert.equal(appearanceColorKey, 'fernruf.sidebarColor');
   assert.equal(normalizeHex('2F4858'), '#2f4858');
   assert.equal(normalizeHex(' #abc '), '#aabbcc');
   for (const bad of ['', null, undefined, '#12345', 'zzzzzz', 'red', '#1234567', 'rgb(1,2,3)']) {
     assert.equal(normalizeHex(bad), null);
   }
-  assert.equal(readSidebarColor('#123456'), '#123456');
-  assert.equal(readSidebarColor('broken'), null);
-  assert.equal(sidebarColorKey, 'fernruf.sidebarColor');
+  assert.match(page, /normalizeHex\(localStorage.getItem\(appearanceColorKey\)\)/);
+  assert.match(page, /const root = document.documentElement.style/);
+  assert.match(page, /root.setProperty\('--appearance-color', appearanceColor\)/);
+  assert.match(page, /root.removeProperty\('--appearance-color'\)/);
+  assert.match(page, /localStorage.removeItem\(appearanceColorKey\)/);
 });
 
-test('text on a custom sidebar stays readable for every colour', () => {
-  assert.equal(sidebarPalette(null), null);
-  assert.equal(sidebarPalette('nope'), null);
-  // 4913 samples of the colour cube: text and secondary text keep a contrast of at least 4.5.
-  for (let r = 0; r < 256; r += 16) {
-    for (let g = 0; g < 256; g += 16) {
-      for (let b = 0; b < 256; b += 16) {
-        const hex = '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
-        const palette = sidebarPalette(hex);
-        assert.equal(palette.background, hex);
-        assert.ok(contrast(palette.text, hex) >= 4.5, `${hex}: text ${palette.text}`);
-        assert.ok(contrast(palette.muted, hex) >= 4.5, `${hex}: muted ${palette.muted}`);
-        assert.notEqual(palette.line, hex);
+test('both themes tint the sidebar, workspace, cards, dialogs and controls', () => {
+  for (const selector of [':root', '.dark']) {
+    const tokens = theme(selector);
+    const tint = '#2f4858';
+    const surfaces = ['background', 'sidebar', 'card', 'popover', 'secondary', 'primary', 'track', 'border'];
+    for (const name of surfaces) {
+      assert.notDeepEqual(resolve(tokens, name, tint), resolve(tokens, name, null), `${selector} ${name}`);
+    }
+    const [background, sidebar, card, , secondary] = surfaces.map(name => resolve(tokens, name, tint));
+    assert.equal(new Set([background, sidebar, card, secondary].map(String)).size, 4);
+  }
+});
+
+test('both themes maintain 4.5:1 text contrast across the full tint range', () => {
+  const surfaces = ['background', 'sidebar', 'card', 'popover', 'secondary', 'muted', 'accent'];
+  for (const selector of [':root', '.dark']) {
+    const tokens = theme(selector);
+    const dark = selector === '.dark';
+    const pairs = [
+      ...surfaces.flatMap(surface => ['foreground', 'muted-foreground', 'ring', 'destructive', 'warning']
+        .map(ink => [surface, ink])),
+      ['card', 'card-foreground'], ['popover', 'popover-foreground'],
+      ['secondary', 'secondary-foreground'], ['accent', 'accent-foreground'],
+      ['primary', 'primary-foreground']
+    ];
+    // Every sRGB channel of a tinted surface lies between its black and white tint limits.
+    // The text stays on the same side of both luminance limits, so the worst limit suffices.
+    for (const tint of [null, '#000000', '#ffffff']) {
+      for (const [surface, ink] of pairs) {
+        const bg = luminance(resolve(tokens, surface, tint));
+        const fg = luminance(resolve(tokens, ink, tint));
+        const lightInk = surface === 'primary' ? !dark : dark;
+        const ratio = lightInk ? (fg + 0.05) / (bg + 0.05) : (bg + 0.05) / (fg + 0.05);
+        assert.ok(ratio >= 4.5, `${selector} ${tint}: ${ink} on ${surface} is ${ratio.toFixed(2)}:1`);
       }
     }
   }
-});
-
-test('dark sidebars get light text and light ones dark text', () => {
-  assert.equal(readableText('#101010'), '#ffffff');
-  assert.equal(readableText('#f4f4f4'), '#141414');
-  // Text shades are mixed from the background itself, so they keep a contrast above 15.
-  assert.ok(contrast('#101010', sidebarPalette('#101010').text) > 15);
-  assert.ok(contrast('#f4f4f4', sidebarPalette('#f4f4f4').text) > 15);
-});
-
-test('the sidebar style is applied only for a custom colour', () => {
-  assert.equal(sidebarStyle(null), undefined);
-  assert.equal(sidebarStyle('nope'), undefined);
-  const style = sidebarStyle('#2f4858');
-  // The palette is expressed through the semantic tokens of the design system.
-  assert.match(style, /--card: #2f4858/);
-  for (const name of ['foreground', 'muted-foreground', 'border', 'secondary', 'background']) {
-    assert.match(style, new RegExp(`--${name}: #[0-9a-f]{6}`));
-  }
-  assert.ok(!/--(panel|text|surface|line): /.test(style));
-  assert.equal(sidebarStyle('#2F4858'), style);
 });

@@ -69,7 +69,7 @@
     config: string[]; keys: string[];
   };
 
-  let { dashboard, apply, applyImport, sidebarColor, onColor, busy = $bindable(false) }: {
+  let { dashboard, apply, applyImport, appearanceColor, onColor, busy = $bindable(false) }: {
     dashboard: Dashboard;
     apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice) => boolean;
     applyImport: (result: { profiles: { alias: string; group?: string }[];
@@ -77,7 +77,7 @@
       settings: Record<string, unknown> }) => void;
     busy?: boolean;
     // Цвет левой панели — локальная настройка; хранит страница, чтобы применить его сразу.
-    sidebarColor: string | null;
+    appearanceColor: string | null;
     onColor: (next: string | null) => void;
   } = $props();
 
@@ -441,7 +441,7 @@
 </script>
 
 <section class="settings" aria-label={t('settings.title')}>
-  <AppearanceSettings color={sidebarColor} onChange={onColor} />
+  <AppearanceSettings color={appearanceColor} onChange={onColor} />
 
   <AppLockPanel />
 
@@ -750,7 +750,7 @@
   .check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:12px; }
   .check input { accent-color:var(--ring); }
   .note { margin:14px 0 0; line-height:1.5; }
-  .warning { color:#d5b66a; font-size:11px; margin:10px 0 0; }
+  .warning { color:var(--warning); font-size:11px; margin:10px 0 0; }
   .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
   button { cursor:pointer; font-size:12px; padding:6px 11px; }
   button:hover { filter:brightness(1.13); }

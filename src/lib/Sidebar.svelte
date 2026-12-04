@@ -216,7 +216,7 @@
   button.server:hover, .group:hover { background: color-mix(in srgb, var(--surface) 60%, transparent); }
 
   .star { margin-left: auto; color: var(--muted-foreground); font-size: 12px; padding: 0 2px; cursor: pointer; }
-  .star.on { color: #d5b66a; }
+  .star.on { color: var(--warning); }
   .fav-head { border-radius: 8px; padding: 4px 6px; }
   .fav-head.over { background: color-mix(in srgb, #d5b66a 25%, transparent); outline: 1px dashed #9c8248; }
   .group.over { background: color-mix(in srgb, var(--ring) 22%, transparent); outline: 1px dashed var(--ring); }

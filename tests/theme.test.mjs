@@ -31,7 +31,7 @@ test('theme variables live only in the design-system stylesheet', () => {
   for (const [path, text] of sources) {
     for (const name of LEGACY) assert.ok(!declared(text).has(name), `${path} still declares ${name}`);
   }
-  const aliases = declared(block(':root,\n\taside'));
+  const aliases = declared(block('\t:root'));
   for (const name of LEGACY) assert.ok(aliases.has(name), `missing alias ${name}`);
   for (const name of SHARED) {
     // An alias would silently lose against the unlayered token of the same name.
@@ -47,7 +47,9 @@ test('the interface does not read shared names with their former meaning', () =>
 });
 
 test('every variable used by the interface is defined', () => {
-  const defined = new Set([...declared(app)]);
+  const declaredAtRuntime = sources.flatMap(([, text]) =>
+    [...text.matchAll(/\.setProperty\('(--[a-z0-9-]+)'/g)].map(match => match[1]));
+  const defined = new Set([...declared(app), ...declaredAtRuntime]);
   for (const [, text] of sources) for (const name of declared(text)) defined.add(name);
   for (const [path, text] of sources) {
     for (const name of used(text)) {
