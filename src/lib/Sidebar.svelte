@@ -5,6 +5,7 @@
   import { createGroup, deleteGroup, groupPath, isFavourite, moveGroup, moveServer,
     renameGroup, tree, type Group, type Organisation, type TreeNode } from './organisation';
   import { backend, t } from './i18n/index.svelte';
+  import { Button } from '$lib/components/ui/button';
   import type { HostState } from './monitor';
 
   let { servers, org, filtered, selected, collapsed, info, query, onOrganisation, onSelect,
@@ -131,18 +132,19 @@
       <input placeholder={creating === null ? t('sidebar.newGroupName') : t('sidebar.newSubgroupName')} bind:value={createName}
         maxlength="128" aria-label={t('sidebar.newGroupName')} />
       <div class="row">
-        <button type="submit" disabled={!createName.trim()}>{t('sidebar.create')}</button>
-        <button type="button" onclick={() => { creating = undefined; error = ''; }}>{t('app.cancel')}</button>
+        <Button type="submit" variant="unstyled" class="fr-btn-sidebar-form" disabled={!createName.trim()}>{t('sidebar.create')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn-sidebar-form" onclick={() => { creating = undefined; error = ''; }}>{t('app.cancel')}</Button>
       </div>
     </form>
   {:else}
-    <button class="add-group" onclick={() => { creating = null; createName = ''; error = ''; }}>{t('sidebar.addGroup')}</button>
+    <Button type="button" variant="unstyled" class="fr-btn-sidebar-form fr-btn-sidebar-add"
+      onclick={() => { creating = null; createName = ''; error = ''; }}>{t('sidebar.addGroup')}</Button>
   {/if}
   {#if error}<small class="error" role="alert">{backend(error)}</small>{/if}
 {/if}
 
 {#snippet server(host: string, draggable: boolean)}
-  <button class:selected={selected === host} class="server" {draggable}
+  <Button type="button" variant="unstyled" class={['fr-btn-sidebar-server', { selected: selected === host }]} {draggable}
     onclick={() => onSelect(host)}
     ondragstart={e => dragServer(e, host)}>
     <i class:ok={dot(host) === 'ok'} class:locked={dot(host) === 'locked'} class:failed={dot(host) === 'offline'}></i>
@@ -153,7 +155,7 @@
       onkeydown={e => { if (e.key === 'Enter') { e.stopPropagation(); onToggleFavourite(host); } }}>
       {isFavourite(org, host) ? '★' : '☆'}
     </span>
-  </button>
+  </Button>
 {/snippet}
 
 {#snippet branch(node: TreeNode, depth: number)}
@@ -167,21 +169,26 @@
       ondragover={e => { if ((dragAlias || dragGroup) && dragGroup !== id) { e.preventDefault(); dropOver = id; } }}
       ondragleave={() => { if (dropOver === id) dropOver = ''; }}
       ondrop={e => { e.preventDefault(); e.stopPropagation(); dropOn(id); }}>
-      <button class="twist" class:open={open} aria-label={open ? t('sidebar.collapse') : t('sidebar.expand')}
-        onclick={() => { folded[id] = !folded[id]; }}>▸</button>
+      <Button type="button" variant="unstyled" class={['fr-btn-sidebar-twist', { open }]}
+        aria-label={open ? t('sidebar.collapse') : t('sidebar.expand')}
+        onclick={() => { folded[id] = !folded[id]; }}>▸</Button>
       {#if renaming === id}
         <input class="rename" bind:value={renameDraft} maxlength="128" aria-label={t('sidebar.newGroupTitle')}
           onkeydown={e => { if (e.key === 'Enter') { e.preventDefault(); submitRename(); } if (e.key === 'Escape') renaming = null; }}
           onblur={submitRename} />
       {:else}
-        <button class="name" title={groupPath(org.groups, id)} onclick={() => { folded[id] = !folded[id]; }}>
+        <Button type="button" variant="unstyled" class="fr-btn-sidebar-name" title={groupPath(org.groups, id)}
+          onclick={() => { folded[id] = !folded[id]; }}>
           {node.group.name}
           <small>{node.servers.length}</small>
-        </button>
+        </Button>
         <span class="tools">
-          <button title={t('sidebar.nestedGroup')} onclick={() => { creating = id; createName = ''; }}>+</button>
-          <button title={t('sidebar.rename')} onclick={() => { renaming = id; renameDraft = node.group.name; }}>✎</button>
-          <button title={t('sidebar.deleteGroup')} onclick={() => commit(deleteGroup(org, id), '')}>×</button>
+          <Button type="button" variant="unstyled" class="fr-btn-sidebar-tool" title={t('sidebar.nestedGroup')}
+            onclick={() => { creating = id; createName = ''; }}>+</Button>
+          <Button type="button" variant="unstyled" class="fr-btn-sidebar-tool" title={t('sidebar.rename')}
+            onclick={() => { renaming = id; renameDraft = node.group.name; }}>✎</Button>
+          <Button type="button" variant="unstyled" class="fr-btn-sidebar-tool" title={t('sidebar.deleteGroup')}
+            onclick={() => commit(deleteGroup(org, id), '')}>×</Button>
         </span>
       {/if}
     </div>
@@ -206,14 +213,12 @@
   .hint { font-size: 10px; padding: 2px 0 2px 6px; display: block; }
   .error { color: var(--error); font-size: 11px; }
 
-  button.server, .group {
+  .group {
     display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
     border: 1px solid transparent; background: transparent; color: var(--text);
     text-align: left; font: inherit; border-radius: 9px; padding: 6px 8px; box-sizing: border-box;
   }
-  button.server { cursor: pointer; }
-  button.server.selected { background: var(--surface); border-color: var(--line); }
-  button.server:hover, .group:hover { background: color-mix(in srgb, var(--surface) 60%, transparent); }
+  .group:hover { background: color-mix(in srgb, var(--surface) 60%, transparent); }
 
   .star { margin-left: auto; color: var(--muted-foreground); font-size: 12px; padding: 0 2px; cursor: pointer; }
   .star.on { color: var(--warning); }
@@ -222,20 +227,12 @@
   .group.over { background: color-mix(in srgb, var(--ring) 22%, transparent); outline: 1px dashed var(--ring); }
 
   .node { margin-bottom: 2px; }
-  .twist { border: 0; background: transparent; color: var(--muted-foreground); padding: 0 4px; cursor: pointer; font-size: 11px; transition: transform .12s; }
-  .twist.open { transform: rotate(90deg); }
-  .group .name { flex: 1; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; text-align: left; cursor: pointer; padding: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .group .name small { color: var(--muted-foreground); font-weight: 400; margin-left: 4px; }
   .tools { display: none; gap: 2px; }
   .group:hover .tools { display: flex; }
-  .tools button { border: 0; background: transparent; color: var(--muted-foreground); padding: 0 5px; cursor: pointer; font-size: 12px; border-radius: 6px; }
-  .tools button:hover { color: var(--text); background: var(--surface); filter: none; }
   .group .rename { flex: 1; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; min-width: 0; }
   .children { display: flex; flex-direction: column; gap: 2px; }
 
   .group-form { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
   .group-form .row { display: flex; gap: 6px; }
-  .group-form button, .add-group { font-size: 11px; padding: 5px 10px; }
-  .add-group { text-align: left; }
   .ungrouped-label { margin-top: 8px; }
 </style>
