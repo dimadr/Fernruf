@@ -4,6 +4,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { joinDirectory, parentDirectory } from './backup-path';
+  import { Button } from '$lib/components/ui/button';
   import AppLockPanel from './AppLockPanel.svelte';
   import AppearanceSettings from './AppearanceSettings.svelte';
   import { backend, t } from './i18n/index.svelte';
@@ -491,21 +492,21 @@
     {/if}
 
     <div class="actions">
-      <button disabled={busy || !host || !username || !remotePath} onclick={test}>{t('settings.test')}</button>
-      <button disabled={busy || !loaded} onclick={save}>{t('app.save')}</button>
-      <button class="primary" disabled={busy || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !host || !username || !remotePath} onclick={test}>{t('settings.test')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !loaded} onclick={save}>{t('app.save')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
         {busy ? t('app.working') : t('settings.syncNow')}
-      </button>
+      </Button>
       {#if status?.passphrase_cached}
-        <button disabled={busy} onclick={forget}>{t('settings.forget')}</button>
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy} onclick={forget}>{t('settings.forget')}</Button>
       {/if}
     </div>
 
     {#if viewConflict && status}
       <p class="warning" role="alert">{t('settings.conflictPrompt')}</p>
       <div class="actions">
-        <button disabled={busy} onclick={() => restore(status!, 'local')}>{t('settings.fromWindow')}</button>
-        <button disabled={busy} onclick={() => restore(status!, 'saved')}>{t('settings.fromSaved')}</button>
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy} onclick={() => restore(status!, 'local')}>{t('settings.fromWindow')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy} onclick={() => restore(status!, 'saved')}>{t('settings.fromSaved')}</Button>
       </div>
     {/if}
     {#if message}<p class="ok" role="status">{message}</p>{/if}
@@ -542,8 +543,8 @@
               <div><small>{t('app.onServer')}</small><p>{describe(conflict.remote, conflict.remote_deleted)}</p></div>
             </div>
             <div class="actions">
-              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>{t('settings.keepLocal')}</button>
-              <button disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>{t('settings.takeRemote')}</button>
+              <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, false)}>{t('settings.keepLocal')}</Button>
+              <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || dirty || !status?.enabled || !dashboard.ready || dashboard.stateToken !== status?.state_token} onclick={() => resolve(conflict, true)}>{t('settings.takeRemote')}</Button>
             </div>
           </div>
         {/each}
@@ -568,7 +569,7 @@
         <div class="path-row">
           <input disabled={backupBusy} bind:value={backupPath} placeholder="~/fernruf-backup.fernbackup"
             autocomplete="off" spellcheck="false" />
-          <button type="button" disabled={backupBusy || busy} onclick={chooseExportPath}>{t('settings.choose')}</button>
+          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-settings-path" disabled={backupBusy || busy} onclick={chooseExportPath}>{t('settings.choose')}</Button>
         </div>
       </label>
       <label class="wide">{t('settings.backupPassphrase')}
@@ -610,9 +611,9 @@
     {/if}
 
     <div class="actions">
-      <button class="primary" disabled={backupBusy || busy || !backupPath.trim() || backupPassphrase.length < 20 || backupPassphrase !== backupConfirmation} onclick={doExport}>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || !backupPath.trim() || backupPassphrase.length < 20 || backupPassphrase !== backupConfirmation} onclick={doExport}>
         {backupBusy ? t('app.working') : t('settings.exportAction')}
-      </button>
+      </Button>
     </div>
     {#if exportMessage}<p class="ok" role="status">{exportMessage}</p>{/if}
     {#if exportError}<p class="error" role="alert">{backend(exportError)}</p>{/if}
@@ -623,7 +624,7 @@
         <div class="path-row">
           <input disabled={backupBusy} bind:value={importPath} placeholder="~/fernruf-backup.fernbackup"
             autocomplete="off" spellcheck="false" />
-          <button type="button" disabled={backupBusy || busy} onclick={chooseImportPath}>{t('settings.choose')}</button>
+          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-settings-path" disabled={backupBusy || busy} onclick={chooseImportPath}>{t('settings.choose')}</Button>
         </div>
       </label>
       <label class="wide">{t('settings.passphrase')}
@@ -632,9 +633,9 @@
       </label>
     </div>
     <div class="actions">
-      <button disabled={backupBusy || busy || !importPath.trim() || importPassphrase.length < 20} onclick={inspectArchive}>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={backupBusy || busy || !importPath.trim() || importPassphrase.length < 20} onclick={inspectArchive}>
         {t('settings.checkArchive')}
-      </button>
+      </Button>
     </div>
     {#if importMessage}<p class="ok" role="status">{importMessage}</p>{/if}
     {#if importError}<p class="error" role="alert">{backend(importError)}</p>{/if}
@@ -719,9 +720,9 @@
         {/if}
 
         <div class="actions">
-          <button class="primary" disabled={backupBusy || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
+          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
             {backupBusy ? t('app.working') : t('settings.importSelected')}
-          </button>
+          </Button>
         </div>
       </div>
     {/if}
@@ -741,21 +742,16 @@
   label.wide { grid-column:1/-1; }
   .path-row { display:flex; gap:8px; }
   .path-row input { flex:1; }
-  .path-row button { flex-shrink:0; }
-  input:not([type="checkbox"]), button {
+  input:not([type="checkbox"]) {
     font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line);
     border-radius:12px; padding:7px 10px; min-width:0;
   }
-  input:focus-visible, button:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
+  input:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
   .check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:12px; }
   .check input { accent-color:var(--ring); }
   .note { margin:14px 0 0; line-height:1.5; }
   .warning { color:var(--warning); font-size:11px; margin:10px 0 0; }
   .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
-  button { cursor:pointer; font-size:12px; padding:6px 11px; }
-  button:hover { filter:brightness(1.13); }
-  button:disabled { opacity:.5; cursor:default; }
-  button.primary { color:var(--active-text); background:var(--active); border-color:var(--active); }
   .ok { color:var(--ring); font-size:11px; margin:10px 0 0; }
   .error { color:var(--error); font-size:11px; margin:10px 0 0; }
   .summary { display:grid; grid-template-columns:auto 1fr; gap:5px 16px; margin:16px 0 0; font-size:11px; }

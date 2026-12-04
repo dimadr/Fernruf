@@ -162,7 +162,11 @@
 	outline: revert;
 }
 .fr-btn:disabled { pointer-events: auto; }
-.fr-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+.fr-btn-primary, .fr-btn-settings-action.fr-btn-primary {
+	background: var(--primary);
+	color: var(--primary-foreground);
+	border-color: var(--primary);
+}
 /* Бывшие кнопки панелей настроек: подсветка, блокировка и контур фокуса у них общие. */
 .fr-btn-controls:hover { filter: brightness(1.13); }
 .fr-btn-controls:disabled { opacity: .5; cursor: default; }
@@ -198,6 +202,8 @@
 	color: var(--foreground);
 	font-size: 12px;
 }
+.fr-btn-settings-action { font: inherit; font-size: 12px; padding: 6px 11px; cursor: pointer; }
+.fr-btn-settings-path { flex-shrink: 0; }
 /* Панель App Lock (было: button в AppLockPanel.svelte). */
 .fr-btn-applock {
 	border: 1px solid var(--border);
