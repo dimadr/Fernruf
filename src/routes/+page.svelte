@@ -730,16 +730,16 @@
   <aside>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
-      <button onclick={() => collapsed = !collapsed}
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => collapsed = !collapsed}
         aria-label={t('nav.toggleSidebar')} title={t('nav.toggleSidebar')}>
         {collapsed ? '»' : '«'}
-      </button>
+      </Button>
     </div>
 
-    <button class="nav active"
+    <Button type="button" variant="unstyled" class="fr-btn-workspace nav active"
       onclick={() => applyPanel(closeView(panel()))}>
       {collapsed ? '▦' : t('nav.dashboard')}
-    </button>
+    </Button>
 
     {#if !collapsed}
       <input placeholder={t('nav.search')} bind:value={query} aria-label={t('nav.searchLabel')} />
@@ -747,9 +747,9 @@
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} />
 
       <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
-      <button disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</button>
-      <button onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</button>
-      <button disabled={importing} onclick={importServers}>{t('nav.refresh')}</button>
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={importing} onclick={importServers}>{t('nav.refresh')}</Button>
       {#if importError}
         <small>{backend(importError)}</small>
       {/if}
@@ -762,12 +762,12 @@
           {collapsed ? '🔒' : t('nav.lock')}
         </button>
       {/if}
-      <button class:active={settingsVisible} onclick={openSettings}>
+      <Button type="button" variant="unstyled" class={['fr-btn-workspace wide', { active: settingsVisible }]} onclick={openSettings}>
         {collapsed ? '⚙' : t('nav.settings')}
-      </button>
-      <button onclick={toggleTheme} aria-label={t('nav.toggleTheme')} title={t('nav.toggleTheme')}>
+      </Button>
+      <Button type="button" variant="unstyled" class="fr-btn-workspace wide" onclick={toggleTheme} aria-label={t('nav.toggleTheme')} title={t('nav.toggleTheme')}>
         {collapsed ? '◐' : light ? t('nav.themeDark') : t('nav.themeLight')}
-      </button>
+      </Button>
     </div>
   </aside>
 
@@ -779,9 +779,9 @@
       </div>
 
       {#if settingsVisible}
-        <button disabled={settingsBusy} onclick={() => applyPanel(closeView(panel()))}>{t('header.dashboard')}</button>
+        <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={settingsBusy} onclick={() => applyPanel(closeView(panel()))}>{t('header.dashboard')}</Button>
       {:else if sftpHost || (historyVisible && selected)}
-        <button onclick={() => applyPanel(closeView(panel()))}>{t('header.dashboard')}</button>
+        <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => applyPanel(closeView(panel()))}>{t('header.dashboard')}</Button>
       {:else if !showTerminal}
         <label class="interval">{t('header.interval')}
           <select aria-label={t('header.intervalLabel')} value={prefs.interval}
@@ -789,10 +789,10 @@
             {#each intervals as seconds}<option value={seconds}>{t('header.seconds', { seconds })}</option>{/each}
           </select>
         </label>
-        <button disabled={!selected || info(selected).busy}
+        <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={!selected || info(selected).busy}
           onclick={() => refresh(selected)}>
           ↻ {selected || t('header.refresh')}
-        </button>
+        </Button>
       {/if}
     </header>
 
@@ -823,8 +823,8 @@
                 <div class="card-title">
                   <i class:ok={h.state === 'ok'}
                      class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
-                  <button class="host-title" title={t('card.historyOf', { host })}
-                    onclick={() => choose(host, paneView.history)}>{host}</button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace host-title" title={t('card.historyOf', { host })}
+                    onclick={() => choose(host, paneView.history)}>{host}</Button>
                   <span class="status">
                     {h.state === 'ok' ? t('card.online') :
                       h.state === 'locked' ? t('card.locked') :
@@ -835,11 +835,11 @@
                 <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? t('card.opensshHost')}</small>
 
                 <div class="actions">
-                  <button onclick={() => choose(host, paneView.terminal)}>{t('card.terminal')}</button>
-                  <button disabled={h.busy} onclick={() => check(host)}>{t('card.ssh')}</button>
-                  <button disabled={h.busy} onclick={() => refresh(host)}>{t('card.metrics')}</button>
-                  <button onclick={() => choose(host, paneView.history)}>{t('card.history')}</button>
-                  <button onclick={() => choose(host, paneView.sftp)}>{t('card.sftp')}</button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.terminal)}>{t('card.terminal')}</Button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={h.busy} onclick={() => check(host)}>{t('card.ssh')}</Button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={h.busy} onclick={() => refresh(host)}>{t('card.metrics')}</Button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.history)}>{t('card.history')}</Button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.sftp)}>{t('card.sftp')}</Button>
                 </div>
                 <div class="monitor-controls">
                   <label class="auto">
@@ -847,16 +847,16 @@
                       aria-label={t('card.autoLabel', { host })} onchange={() => toggleMonitoring(host)} />
                     {t('card.auto')}
                   </label>
-                  <button class="unlock" class:concealed={!locked.has(host)}
-                    disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>{t('card.unlock')}</button>
+                  <Button type="button" variant="unstyled" class={['fr-btn-workspace unlock', { concealed: !locked.has(host) }]}
+                    disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>{t('card.unlock')}</Button>
                 </div>
                 {#if keyHost === host && locked.has(host)}
                   <div class="actions">
                     <select bind:value={key} aria-label={t('card.key')}>
                       {#each keys as path}<option value={path}>{path}</option>{/each}
                     </select>
-                    <button disabled={h.busy} onclick={() => unlockKey(host)}>{t('card.addKey')}</button>
-                    <button onclick={() => keyHost = ''}>{t('app.cancel')}</button>
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={h.busy} onclick={() => unlockKey(host)}>{t('card.addKey')}</Button>
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => keyHost = ''}>{t('app.cancel')}</Button>
                   </div>
                 {/if}
 
@@ -893,11 +893,11 @@
               <span class="summary">{t('term.summary', { cpu: m.cpu, ram: m.ram, disk: m.disk })}</span>
             {/if}
             <span class="gap"></span>
-            <button aria-pressed={monitorVisible} title={monitorVisible ? t('term.hideMonitor') : t('term.showMonitor')}
-              onclick={toggleMonitor}>{t('term.monitor')}</button>
-            <button aria-pressed={layout.size === 'full'} title={layout.size === 'full' ? t('term.restore') : t('term.maximize')}
-              onclick={toggleMaximize}>{layout.size === 'full' ? t('term.restore') : t('term.maximize')}</button>
-            <button title={t('term.collapseHint')} onclick={collapseTerminal}>{t('term.collapse')}</button>
+            <Button type="button" variant="unstyled" class="fr-btn-workspace toolbar" aria-pressed={monitorVisible} title={monitorVisible ? t('term.hideMonitor') : t('term.showMonitor')}
+              onclick={toggleMonitor}>{t('term.monitor')}</Button>
+            <Button type="button" variant="unstyled" class="fr-btn-workspace toolbar" aria-pressed={layout.size === 'full'} title={layout.size === 'full' ? t('term.restore') : t('term.maximize')}
+              onclick={toggleMaximize}>{layout.size === 'full' ? t('term.restore') : t('term.maximize')}</Button>
+            <Button type="button" variant="unstyled" class="fr-btn-workspace toolbar" title={t('term.collapseHint')} onclick={collapseTerminal}>{t('term.collapse')}</Button>
           </div>
         {/if}
 
@@ -1042,8 +1042,6 @@
   button { cursor: pointer; }
   button:hover { filter: brightness(1.13); }
   button:disabled { opacity: .5; cursor: default; }
-  .nav { text-align: left; }
-  .active { background: var(--active); color: var(--active-text); }
     small { color: var(--muted-foreground); }
 
   .bottom { margin-top: auto; }
@@ -1087,7 +1085,6 @@
   }
   article.chosen .status { color: var(--ring); font-weight: 600; }
   .card-title { justify-content: flex-start; margin-bottom: 7px; }
-  .host-title { font-size:16px; font-weight:700; border:0; padding:0; background:transparent; text-align:left; }
   .status { margin-left: auto; color: var(--muted-foreground); font-size: 10px; }
 
   i {
@@ -1102,7 +1099,6 @@
   i.failed { background: var(--error); }
 
   .actions { display: flex; gap: 7px; margin: 16px 0; }
-  .actions button { border-radius: 20px; font-size: 11px; }
 
   .metric {
     display: grid;
@@ -1152,7 +1148,6 @@
   .terminal-bar strong { white-space: nowrap; }
   .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
-  .terminal-bar button { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }
 
@@ -1165,23 +1160,17 @@
 
   i.locked { background: var(--warning); }
 
-  .unlock {
-    color: var(--warning);
-    border-color: #9c8248;
-  }
-
   .auth { color: var(--warning); }
   .actions { flex-wrap: wrap; }
-  .hostname, .host-title, .details p {
+  .hostname, .details p {
     display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .details { display: grid; grid-template-rows: repeat(4, 1.5em); }
   .details p { margin: 0; }
   .interval, .auto, .monitor-controls { display: flex; align-items: center; gap: 6px; }
   .interval, .auto { color: var(--muted-foreground); font-size: 11px; }
-  .interval select, .monitor-controls button { font-size: 11px; padding: 4px 8px; border-radius: 12px; }
+  .interval select { font-size: 11px; padding: 4px 8px; border-radius: 12px; }
   .monitor-controls { justify-content: space-between; }
-  .concealed { visibility: hidden; }
   .auto { cursor: pointer; }
   .auto input {
     appearance: none; width: 26px; height: 16px; padding: 2px; margin: 0;

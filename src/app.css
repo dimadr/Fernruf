@@ -172,7 +172,7 @@
 .fr-btn-controls:disabled { opacity: .5; cursor: default; }
 .fr-btn-controls:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
 /* Страница (было: button в +page.svelte). */
-.fr-btn-page {
+.fr-btn-page, .fr-btn-workspace {
 	border: 1px solid var(--border);
 	border-radius: 9px;
 	padding: 8px 12px;
@@ -181,8 +181,35 @@
 	background: var(--secondary);
 	color: var(--foreground);
 }
-.fr-btn-page:hover { filter: brightness(1.13); }
-.fr-btn-page:disabled { opacity: .5; }
+.fr-btn-page:hover, .fr-btn-workspace:hover { filter: brightness(1.13); }
+.fr-btn-page:disabled, .fr-btn-workspace:disabled { opacity: .5; }
+.fr-btn-workspace { font: inherit; cursor: pointer; }
+.fr-btn-workspace:disabled { cursor: default; }
+.fr-btn-workspace.nav { text-align: left; }
+.fr-btn-workspace.active { background: var(--active); color: var(--active-text); }
+.fr-btn-workspace.wide { width: 100%; }
+.fr-btn-workspace.host-title {
+	display: block;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 16px;
+	font-weight: 700;
+	border: 0;
+	padding: 0;
+	background: transparent;
+	text-align: left;
+}
+.fr-btn-workspace.action { border-radius: 20px; font-size: 11px; }
+.fr-btn-workspace.toolbar { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
+.fr-btn-workspace.unlock {
+	font-size: 11px;
+	padding: 4px 8px;
+	border-radius: 12px;
+	color: var(--warning);
+	border-color: #9c8248;
+}
+.fr-btn-workspace.concealed { visibility: hidden; }
 /* Диалог «Новый SSH Host» (было: button в NewHostDialog.svelte). */
 .fr-btn-dialog {
 	border: 1px solid var(--border);
