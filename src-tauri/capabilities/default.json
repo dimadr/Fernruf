@@ -5,6 +5,8 @@
   "webviews": ["main"],
   "permissions": [
     "ssh-manager-commands",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "dialog:allow-open",
     "dialog:allow-save"
   ]
