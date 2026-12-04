@@ -9,12 +9,14 @@
   import { backend, failure, t } from './i18n/index.svelte';
   import '@xterm/xterm/css/xterm.css';
 
-  let { tabId, kind = 'ssh', host, locked = false, visible = false, onState }: {
+  let { tabId, kind = 'ssh', host, locked = false, visible = false, focused = visible, onFocus, onState }: {
     tabId: number;
     kind?: 'ssh' | 'local';
     host: string;
     locked?: boolean;
     visible?: boolean;
+    focused?: boolean;
+    onFocus?: () => void;
     onState?: (tabId: number, state: 'connected' | 'exited', exitCode: number | null) => void;
   } = $props();
 
@@ -80,12 +82,12 @@
     }, 40);
   }
 
-  // Показанная вкладка получает фокус: ввод продолжается без лишнего клика.
   $effect(() => {
-    if (visible && terminal && !locked && !ended) {
-      void refit();
-      terminal.focus();
-    }
+    if (visible && terminal && !locked && !ended) void refit();
+  });
+
+  $effect(() => {
+    if (visible && focused && terminal && !locked && !ended) terminal.focus();
   });
 
   type TerminalEvent =
@@ -212,7 +214,7 @@
       } else if (!ended) {
         term.options.disableStdin = false;
         phase = 'running';
-        if (visible) term.focus();
+        if (visible && focused) term.focus();
         emit('connected', null);
       }
 
@@ -260,7 +262,7 @@
   });
 </script>
 
-<div class="terminal-panel" class:hidden-tab={!visible}>
+<div class="terminal-panel" class:hidden-tab={!visible} onfocusin={onFocus}>
   <div class="terminal-header">
     <strong>{title}</strong>
     <span class:warning={!!(warning || notice)}>{notice || status}</span>
@@ -276,7 +278,7 @@
     display: flex;
     flex-direction: column;
     flex: 1 1 0;
-    min-height: 120px;
+    min-height: 0;
     background: #202020;
     border: 1px solid #454545;
     border-radius: 16px;

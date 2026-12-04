@@ -7,7 +7,7 @@
   import { readView, replay, type Choice, type View } from '../lib/sync-view';
   import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
-  import TerminalPane from '../lib/TerminalPane.svelte';
+  import TerminalStage from '../lib/TerminalStage.svelte';
   import TerminalTabs from '../lib/TerminalTabs.svelte';
   import TerminalArea from '../lib/TerminalArea.svelte';
   import WorkspaceBar from '../lib/WorkspaceBar.svelte';
@@ -20,10 +20,12 @@
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
   import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
-  import { activateTab, closeTab, customTitle, needsConfirmation, renameTab, setTabState, TAB_MAX, type TabKind, type Tabs } from '../lib/terminal-tabs';
-  import { activateWorkspace, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
+  import { activateTab, closeTab, customTitle, needsConfirmation, renameTab, setTabState, TAB_MAX, type Tab, type TabKind, type Tabs } from '../lib/terminal-tabs';
+  import { getPane, listPanes, MAX_PANES, movePaneTab, resizeSplit, selectPane, selectedPane, splitSelectedPane,
+    togglePaneMaximized, type PaneLayout, type SplitAxis } from '../lib/terminal-panes';
+  import { activateWorkspace, closeWorkspacePane, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
     mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
-    updateWorkspaceTabs, workspacesKey, workspaceTabCount, writeWorkspaces, type Workspaces } from '../lib/workspaces';
+    updateWorkspacePanes, updateWorkspaceTabs, workspacesKey, workspaceTabCount, writeWorkspaces, type Workspaces } from '../lib/workspaces';
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
@@ -46,7 +48,7 @@
   let appearanceColor = $state<string | null>(null);
   let newHostOpen = $state(false);
   // TOFU: подтверждение ключа хоста до первой SSH-сессии (неизвестный или изменившийся ключ).
-  type TabLaunch = { workspaceId: number; tabId?: number; lockEpoch: number };
+  type TabLaunch = { workspaceId: number; paneId: number; tabId?: number; lockEpoch: number };
   type HostKey = { kind: string; fingerprint: string; line: string };
   let hostKeyPrompt = $state<{ alias: string; keys: HostKey[]; launch: TabLaunch } | null>(null);
   let hostKeyChanged = $state<string | null>(null);
@@ -62,9 +64,12 @@
   let workspacesLoaded = $state(false);
   let workspaceStorageError = $state(false);
   let movingTabId = $state<number | null>(null);
+  let paneMoveTabId = $state<number | null>(null);
+  let paneMoveChoice = $state<number | undefined>();
   let org = $state<Organisation>(emptyOrganisation());
   let hostDetails = $state<Record<string, HostDetails>>({});
   let closingTab = $state<number | null>(null);
+  let closingPane = $state<{ workspaceId: number; paneId: number; tabId: number } | null>(null);
   let cardsElement: HTMLDivElement | undefined = $state();
   let historyVisible = $state(false);
   let settingsVisible = $state(false);
@@ -116,19 +121,25 @@
   const tabs = $derived(workspace.tabs);
   let tabList = $derived(tabs.order.map(id => tabs.byId[id]));
   let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
+  const panes = $derived(listPanes(workspace.panes.root));
+  const hasTerminalArea = $derived(tabs.order.length > 0 || panes.length > 1);
+  const paneMoveTargets = $derived(paneMoveTabId === null ? [] : panes
+    .map((pane, index) => ({ pane, number: index + 1 })).filter(({ pane }) => pane.tabId !== paneMoveTabId));
+  const paneMoveDestination = $derived(paneMoveTargets.find(({ pane }) => pane.id === paneMoveChoice)?.pane.id
+    ?? paneMoveTargets[0]?.pane.id);
   const mountedTabs = $derived(mountedWorkspaceTabs(workspaces));
   const movingTab = $derived(movingTabId === null ? undefined : findWorkspaceTab(workspaces, movingTabId));
-  const pendingClose = $derived(closingTab === null ? undefined : findWorkspaceTab(workspaces, closingTab)?.tab);
+  const pendingClose = $derived(findWorkspaceTab(workspaces, closingPane?.tabId ?? closingTab ?? 0)?.tab);
   const canUseTerminals = $derived(!!lockState && !lockState.locked);
   const savedWorkspaces = $derived(writeWorkspaces(workspaces));
   // Терминал показан только в Dashboard-виде: настройки, SFTP и история его скрывают, сессии живут.
-  let showTerminal = $derived(terminalVisible && !!activeTab && !settingsVisible && !sftpHost && !(historyVisible && selected));
+  let showTerminal = $derived(terminalVisible && hasTerminalArea && !settingsVisible && !sftpHost && !(historyVisible && selected));
   let monitorVisible = $derived(monitorShown(layout, enabled.size > 0));
   const tabTitle = (tab: NonNullable<typeof activeTab>) => customTitle(tab) ?? t('tabs.localTitle', { shell: tab.host });
   let heading = $derived(
     settingsVisible ? t('header.settings')
       : sftpHost ? 'SFTP'
-      : showTerminal && activeTab ? tabTitle(activeTab)
+      : showTerminal ? (activeTab ? tabTitle(activeTab) : t('panes.emptyTitle'))
       : historyVisible ? t('header.history')
       : selected || t('header.dashboard'));
   let headingHint = $derived(
@@ -194,7 +205,7 @@
   onMount(() => {
     try {
       workspaces = readWorkspaces(localStorage.getItem(workspacesKey));
-      terminalVisible = tabs.active !== null;
+      terminalVisible = hasTerminalArea;
       workspacesLoaded = true;
     } catch { workspaceStorageError = true; }
     try {
@@ -441,7 +452,9 @@
       hostKeyPrompt = null;
       hostKeyChanged = null;
       movingTabId = null;
+      paneMoveTabId = null;
       closingTab = null;
+      closingPane = null;
     }
     lockState = next;
     lockSyncAt = Date.now();
@@ -616,13 +629,14 @@
   });
 
   function showWorkspaceTerminal() {
-    applyPanel({ ...closeView(panel()), terminal: tabs.active !== null });
+    applyPanel({ ...closeView(panel()), terminal: hasTerminalArea });
   }
 
   function switchWorkspace(id: number) {
     const next = activateWorkspace(workspaces, id);
     if (next === workspaces) return;
     workspaces = next;
+    paneMoveTabId = null;
     showWorkspaceTerminal();
   }
 
@@ -642,14 +656,53 @@
   function moveTabToWorkspace(id: number, destination: number) {
     workspaces = moveWorkspaceTab(workspaces, id, destination);
     movingTabId = null;
-    if (tabs.active === null) terminalVisible = false;
+    if (!hasTerminalArea) terminalVisible = false;
+  }
+
+  function changePanes(update: (layout: PaneLayout) => PaneLayout) {
+    if (canUseTerminals) workspaces = updateWorkspacePanes(workspaces, workspace.id, update);
+  }
+
+  function splitPane(axis: SplitAxis) {
+    changePanes(layout => splitSelectedPane(layout, axis));
+  }
+
+  function beginPaneMove() {
+    paneMoveChoice = undefined;
+    paneMoveTabId = tabs.active;
+  }
+
+  function applyPaneMove() {
+    const id = paneMoveTabId;
+    const destination = paneMoveDestination;
+    if (id !== null && destination !== undefined) changePanes(layout => movePaneTab(layout, id, destination));
+    paneMoveTabId = null;
+  }
+
+  function requestClosePane() {
+    if (!canUseTerminals) return;
+    const pane = selectedPane(workspace.panes);
+    if (activeTab && needsConfirmation(activeTab)) {
+      closingPane = { workspaceId: workspace.id, paneId: pane.id, tabId: activeTab.id };
+    } else {
+      workspaces = closeWorkspacePane(workspaces, workspace.id, pane.id);
+    }
+    if (!hasTerminalArea) terminalVisible = false;
+  }
+
+  function newTabLaunch(): TabLaunch {
+    return { workspaceId: workspace.id, paneId: workspace.panes.active, lockEpoch };
   }
 
   // Resolve a restored tab by its global ID, even if it moved during preflight.
   // A new connection stays in the workspace from which it was requested.
   function launchWorkspace(launch: TabLaunch) {
     if (!canUseTerminals || launch.lockEpoch !== lockEpoch) return;
-    if (launch.tabId === undefined) return getWorkspace(workspaces, launch.workspaceId);
+    if (launch.tabId === undefined) {
+      const target = getWorkspace(workspaces, launch.workspaceId);
+      if (target && getPane(target.panes, launch.paneId)) return target;
+      return;
+    }
     const found = findWorkspaceTab(workspaces, launch.tabId);
     if (found?.tab.state === 'idle') return found.workspace;
   }
@@ -658,7 +711,7 @@
     const target = launchWorkspace(launch);
     if (!target) return;
     const next = launch.tabId === undefined
-      ? openWorkspaceTab(workspaces, target.id, host, kind)
+      ? openWorkspaceTab(workspaces, target.id, host, kind, launch.paneId)
       : startRestoredTab(workspaces, launch.tabId, host);
     if (next === workspaces) { storageError = t('page.tabLimit', { max: TAB_MAX }); return; }
     storageError = '';
@@ -667,7 +720,7 @@
   }
 
   // The same TOFU path handles new SSH tabs and explicit launches of restored tabs.
-  async function openTerminal(host: string, launch: TabLaunch = { workspaceId: workspaces.activeId, lockEpoch }) {
+  async function openTerminal(host: string, launch: TabLaunch = newTabLaunch()) {
     if (openingSsh || hostKeyBusy || hostKeyPrompt || hostKeyChanged || !launchWorkspace(launch)) return;
     if (!servers.includes(host)) {
       if (launch.tabId !== undefined) storageError = t('workspaces.hostUnavailable', { host });
@@ -742,17 +795,28 @@
   function closeTabNow(id: number) {
     closingTab = null;
     updateTab(id, tabs => closeTab(tabs, id));
-    if (tabs.order.length === 0) terminalVisible = false;
+    if (!hasTerminalArea) terminalVisible = false;
   }
 
   function cancelClose() {
+    if (closingPane) { closingPane = null; return; }
     const id = closingTab;
     closingTab = null;
     if (id !== null) selectTab(id);
   }
 
+  function confirmClose(id: number) {
+    const target = closingPane;
+    if (!target) { closeTabNow(id); return; }
+    closingPane = null;
+    const owner = getWorkspace(workspaces, target.workspaceId);
+    if (!canUseTerminals || !owner || getPane(owner.panes, target.paneId)?.tabId !== target.tabId) return;
+    workspaces = closeWorkspacePane(workspaces, owner.id, target.paneId, true);
+    if (!hasTerminalArea) terminalVisible = false;
+  }
+
   // Local terminals use the current system shell even for restored descriptors.
-  async function openLocalTerminal(launch: TabLaunch = { workspaceId: workspaces.activeId, lockEpoch }) {
+  async function openLocalTerminal(launch: TabLaunch = newTabLaunch()) {
     if (openingLocal || !launchWorkspace(launch)) return;
     openingLocal = true;
     try {
@@ -768,9 +832,14 @@
   function resumeTab(id: number) {
     const found = findWorkspaceTab(workspaces, id);
     if (!found || found.tab.state !== 'idle') return;
-    const launch = { workspaceId: found.workspace.id, tabId: id, lockEpoch };
+    selectTab(id);
+    const launch = { ...newTabLaunch(), tabId: id };
     if (found.tab.kind === 'local') void openLocalTerminal(launch);
     else void openTerminal(found.tab.host, launch);
+  }
+
+  function canResumeTab(tab: Tab) {
+    return canUseTerminals && !(tab.kind === 'ssh' ? openingSsh || hostKeyBusy : openingLocal);
   }
 
   // ---- Рабочая область: мониторинг над терминалом ----------------------------
@@ -1005,23 +1074,29 @@
               onclick={toggleMaximize}>{layout.size === 'full' ? t('term.restore') : t('term.maximize')}</Button>
             <Button type="button" variant="unstyled" class="fr-btn-workspace toolbar" title={t('term.collapseHint')} onclick={collapseTerminal}>{t('term.collapse')}</Button>
           </div>
-        {/if}
-
-        {#if showTerminal && activeTab?.state === 'idle'}
-          {@const id = activeTab.id}
-          <div class="restored-terminal">
-            <p>{t('workspaces.savedTab')}</p>
-            <Button variant="unstyled" class="fr-btn-workspace active"
-              disabled={!canUseTerminals || (activeTab.kind === 'ssh' ? openingSsh || hostKeyBusy : openingLocal)}
-              onclick={() => resumeTab(id)}>{t('workspaces.start')}</Button>
+          <div class="pane-actions">
+            <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || panes.length >= MAX_PANES}
+              onclick={() => splitPane('x')}>{t('panes.splitSide')}</Button>
+            <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || panes.length >= MAX_PANES}
+              onclick={() => splitPane('y')}>{t('panes.splitStack')}</Button>
+            {#if panes.length > 1}
+              <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals || !activeTab}
+                onclick={beginPaneMove}>{t('panes.move')}</Button>
+              <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals}
+                onclick={() => changePanes(togglePaneMaximized)}>
+                {t(workspace.panes.maximized ? 'panes.restore' : 'panes.maximize')}
+              </Button>
+              <Button variant="unstyled" class="fr-btn-workspace toolbar" disabled={!canUseTerminals}
+                onclick={requestClosePane}>{t('panes.close')}</Button>
+            {/if}
           </div>
         {/if}
 
-        <!-- One keyed list owns all panes, independent of workspace membership. -->
-        {#each mountedTabs as tab (tab.id)}
-          <TerminalPane tabId={tab.id} kind={tab.kind} host={tab.host} locked={!!lockState?.locked}
-            visible={showTerminal && tabs.active === tab.id} onState={tabState} />
-        {/each}
+        <TerminalStage workspaceId={workspace.id} layout={workspace.panes} {tabs} mounted={mountedTabs}
+          visible={showTerminal} locked={!!lockState?.locked} canResume={canResumeTab}
+          onSelect={id => changePanes(layout => selectPane(layout, id))}
+          onResize={(id, ratio) => changePanes(layout => resizeSplit(layout, id, ratio))}
+          onResume={resumeTab} onState={tabState} />
       {/snippet}
     </TerminalArea>
 
@@ -1034,14 +1109,35 @@
   <!-- Диалоги живут внутри `.app`: наследуют переменные темы и читаемы в обеих темах. -->
   {#if pendingClose}
     {@const pending = pendingClose}
-    <Dialog title={t('confirm.title')} onClose={cancelClose}>
+    <Dialog title={t(closingPane ? 'panes.close' : 'confirm.title')} onClose={cancelClose}>
       <p class="strong">{t('confirm.heading', { title: tabTitle(pending) })}</p>
       <p>{pending.kind === 'local'
         ? t('confirm.local', { shell: pending.host })
         : t('confirm.ssh', { host: pending.host })}</p>
       {#snippet footer()}
         <Button type="button" class="fr-btn fr-btn-page" onclick={cancelClose}>{t('app.cancel')}</Button>
-        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => closeTabNow(pending.id)}>{t('confirm.close')}</Button>
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => confirmClose(pending.id)}>
+          {t(closingPane ? 'panes.close' : 'confirm.close')}
+        </Button>
+      {/snippet}
+    </Dialog>
+  {/if}
+
+  {#if paneMoveTabId !== null && canUseTerminals}
+    <Dialog title={t('panes.move')} onClose={() => { paneMoveTabId = null; }}>
+      <label class="pane-move-field">
+        {t('panes.destination')}
+        <select value={paneMoveDestination} onchange={event => { paneMoveChoice = Number(event.currentTarget.value); }}>
+          {#each paneMoveTargets as { pane, number } (pane.id)}
+            <option value={pane.id}>{t('panes.number', { number })}</option>
+          {/each}
+        </select>
+      </label>
+      <p>{t('panes.swapHint')}</p>
+      {#snippet footer()}
+        <Button variant="unstyled" class="fr-btn-workspace" onclick={() => { paneMoveTabId = null; }}>{t('app.cancel')}</Button>
+        <Button variant="unstyled" class="fr-btn-workspace active" disabled={paneMoveDestination === undefined}
+          onclick={applyPaneMove}>{t('panes.move')}</Button>
       {/snippet}
     </Dialog>
   {/if}
@@ -1263,18 +1359,8 @@
   .terminal-bar strong { white-space: nowrap; }
   .terminal-bar .summary { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
   .terminal-bar .gap { flex: 1; }
-  .restored-terminal {
-    display: grid;
-    justify-items: center;
-    align-content: center;
-    flex: 1;
-    padding: 16px;
-    border: 1px solid var(--line);
-    border-radius: 16px;
-    background: var(--panel);
-    color: var(--muted-foreground);
-    text-align: center;
-  }
+  .pane-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; flex-shrink: 0; }
+  .pane-move-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }
 

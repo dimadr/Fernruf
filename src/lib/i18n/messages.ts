@@ -126,6 +126,20 @@ export const messages = {
   'workspaces.hostUnavailable': ['SSH-алиас {host} отсутствует в списке серверов.', 'SSH alias {host} is missing from the server list.', 'Der SSH-Alias {host} fehlt in der Serverliste.', '服务器列表中没有 SSH 别名 {host}。'],
   'workspaces.storageError': ['Не удалось загрузить или сохранить рабочие пространства.', 'Could not load or save workspaces.', 'Arbeitsbereiche konnten nicht geladen oder gespeichert werden.', '无法加载或保存工作区。'],
 
+  // ---- Разделение терминалов ------------------------------------------------------------
+  'panes.emptyTitle': ['Терминальная область', 'Terminal pane', 'Terminalbereich', '终端窗格'],
+  'panes.emptyHint': ['Откройте SSH или локальный терминал в этой области либо переместите сюда вкладку.', 'Open SSH or a local terminal in this pane, or move a tab here.', 'Öffnen Sie SSH oder ein lokales Terminal in diesem Bereich oder verschieben Sie einen Tab hierher.', '在此窗格中打开 SSH 或本地终端，或将标签页移到此处。'],
+  'panes.splitSide': ['Разделить рядом', 'Split side by side', 'Nebeneinander teilen', '左右拆分'],
+  'panes.splitStack': ['Разделить сверху и снизу', 'Split top and bottom', 'Übereinander teilen', '上下拆分'],
+  'panes.number': ['Область {number}', 'Pane {number}', 'Bereich {number}', '窗格 {number}'],
+  'panes.divider': ['Разделитель терминальных областей', 'Terminal pane divider', 'Trenner zwischen Terminalbereichen', '终端窗格分隔条'],
+  'panes.move': ['Переместить в область', 'Move to pane', 'In Bereich verschieben', '移动到窗格'],
+  'panes.destination': ['Куда переместить', 'Destination pane', 'Zielbereich', '目标窗格'],
+  'panes.swapHint': ['Если область занята, терминалы поменяются местами.', 'If the pane is occupied, the terminals swap places.', 'Ist der Bereich belegt, tauschen die Terminals ihre Plätze.', '如果目标窗格已被占用，两个终端将交换位置。'],
+  'panes.maximize': ['Развернуть область', 'Maximize pane', 'Bereich maximieren', '最大化窗格'],
+  'panes.restore': ['Восстановить компоновку', 'Restore layout', 'Anordnung wiederherstellen', '恢复布局'],
+  'panes.close': ['Закрыть область', 'Close pane', 'Bereich schließen', '关闭窗格'],
+
   // ---- Вкладки и терминал ----------------------------------------------------------------
   'tabs.list': ['Терминалы', 'Terminals', 'Terminals', '终端'],
   'tabs.active': ['Сессия активна', 'Session active', 'Sitzung aktiv', '会话活跃'],
