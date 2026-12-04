@@ -32,7 +32,7 @@
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
-  import { readDrag, type Dragged } from '../lib/drag-payload';
+  import { endDrag, readDrag, type Dragged } from '../lib/drag-payload';
   import type { TerminalGroup } from '../lib/Sidebar.svelte';
 
   import { DashboardMonitor, failure, intervals, readPreferences, readSample, restoreMonitoring, sampleKey, settingsKey,
@@ -1016,6 +1016,8 @@
     return { days: Math.floor(seconds / 86400), hours: Math.floor(seconds % 86400 / 3600) };
   }
 </script>
+
+<svelte:window ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} />
 
 <div class="app" class:collapsed inert={!!lockState?.locked}>
   <aside>

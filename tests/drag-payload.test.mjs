@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { acceptsDrag, readDrag, SERVER_MIME, SIDEBAR_MOVE, TERMINAL_MIME, writeDrag } from '../src/lib/drag-payload.ts';
+import {
+  acceptsDrag, endDrag, readDrag, SERVER_MIME, SIDEBAR_MOVE, TERMINAL_MIME, writeDrag
+} from '../src/lib/drag-payload.ts';
 
 // A minimal stand-in for DataTransfer: only what the payload module uses.
 class FakeTransfer {
@@ -39,6 +41,7 @@ test('a server named like a number is still a server, not a session', () => {
 });
 
 test('malformed or foreign payloads are refused instead of guessed', () => {
+  endDrag();
   const bad = transfer();
   bad.setData(TERMINAL_MIME, '{"tabId":"seven"}');
   assert.equal(readDrag(bad), undefined, 'a tab ID must be a positive integer');
@@ -53,6 +56,7 @@ test('malformed or foreign payloads are refused instead of guessed', () => {
   alias.setData(SERVER_MIME, JSON.stringify({ alias: '' }));
   assert.equal(readDrag(alias), undefined);
 
+  endDrag();
   const foreign = transfer();
   foreign.setData('text/plain', 'web-1');
   foreign.setData(SIDEBAR_MOVE, 'web-1');
@@ -70,4 +74,25 @@ test('targets accept only typed drags', () => {
   assert.equal(acceptsDrag(server), true);
   assert.equal(acceptsDrag(session), true);
   assert.equal(acceptsDrag(own), false, 'a drag inside the sidebar is left to the sidebar');
+});
+
+test('a target that cannot read the data yet still knows what the page is dragging', () => {
+  const source = transfer();
+  writeDrag(source, { kind: 'terminal', tabId: 5 });
+  // A `dragover` event: the target must accept or refuse before the data can be read.
+  const unreadable = transfer();
+  assert.deepEqual(readDrag(unreadable), { kind: 'terminal', tabId: 5 });
+  endDrag();
+  assert.equal(readDrag(unreadable), undefined, 'nothing is accepted once the drag is over');
+  assert.equal(readDrag(null), undefined);
+});
+
+test('data that can be read wins over the remembered drag', () => {
+  const server = transfer();
+  writeDrag(server, { kind: 'server', alias: 'web-1' });
+  const session = transfer();
+  writeDrag(session, { kind: 'terminal', tabId: 9 });
+  assert.deepEqual(readDrag(server), { kind: 'server', alias: 'web-1' });
+  endDrag();
+  assert.deepEqual(readDrag(server), { kind: 'server', alias: 'web-1' }, 'a dropped payload needs no memory');
 });

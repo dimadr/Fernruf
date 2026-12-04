@@ -8,6 +8,11 @@ export const SIDEBAR_MOVE = 'application/x-fernruf-sidebar';
 
 export type Dragged = { kind: 'server'; alias: string } | { kind: 'terminal'; tabId: number };
 
+// The drag that is going on in this page. A target must already say in `dragover` whether it
+// accepts a drag, and a drag's data cannot be read at that moment. So besides the payload the
+// sidebar announces the drag in the page, and a target falls back to that.
+let ongoing: Dragged | undefined;
+
 const aliasPattern = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/;
 const validId = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
@@ -15,6 +20,7 @@ const validId = (value: unknown): value is number =>
 // What the sidebar puts into a drag: both the typed payload and a plain-text fallback,
 // so a drop target that only reads text still gets something meaningful.
 export function writeDrag(data: DataTransfer | null, item: Dragged): void {
+  ongoing = item;
   if (!data) return;
   const text = item.kind === 'server' ? item.alias : String(item.tabId);
   data.setData(SIDEBAR_MOVE, text);
@@ -24,11 +30,25 @@ export function writeDrag(data: DataTransfer | null, item: Dragged): void {
   data.effectAllowed = 'move';
 }
 
+// The drag is over: dropped, cancelled or dropped nowhere.
+export function endDrag(): void {
+  ongoing = undefined;
+}
+
 // Read one drag as a typed item, or undefined when it is something else. A payload
 // of the wrong shape is treated as "nothing was dropped" rather than guessed at.
+// The data wins when it can be read; otherwise only a drag that this page started counts.
 export function readDrag(source: DataTransfer | null): Dragged | undefined {
   if (!source) return undefined;
-  const data = source;
+  const types = Array.from(source.types);
+  // Our payload is visible: it decides, even when it turns out malformed.
+  if (types.includes(TERMINAL_MIME) || types.includes(SERVER_MIME)) return readStored(source);
+  // Nothing of ours is visible: either the data stays hidden until the drop, or it is not our
+  // drag at all. Only a drag that this page started tells the two apart.
+  return ongoing;
+}
+
+function readStored(data: DataTransfer): Dragged | undefined {
   const types = Array.from(data.types);
   if (types.includes(TERMINAL_MIME)) {
     const parsed = parse(data.getData(TERMINAL_MIME));
