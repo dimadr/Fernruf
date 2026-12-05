@@ -10,6 +10,7 @@
 - Any server from the sidebar can be dropped onto the work area to open a new SSH session, with the same host key check as adding an SSH terminal.
 - Workspaces, tabs, terminal windows and their layout are carried through encrypted synchronization and backups. The layout is stored as one sync record, and its conflicts are resolved by the existing three-way merge. The binary containers and encryption parameters are unchanged, and earlier sync containers are read. After the layout has been published, every device needs support for sync schema 2.
 - New backups use schema 3 and contain the application data. SSH configuration and keys can still be restored from backups of schemas 1 and 2.
+- Deleting an SSH server. The button on the server's card opens a confirmation naming the server. Only that server's `Host` block is removed from `~/.ssh/config`, and a copy of the file is saved first. A block shared by several servers, or defined twice, is left alone with a message.
 
 ### Changed
 
@@ -25,7 +26,9 @@
 ### Fixed
 
 - Selecting a top-row terminal by clicking into it now makes it the active one, like its heading does: the two windows swap their places. Before, the focus turned the layout into one the app no longer recognised: headings showed numbers, and switching by heading or tab and the packing of windows after closing stopped working.
-- The drag-and-drop targets for the sidebar (the work area and the workspace headings) no longer depend on reading the drag's data while the drag is over them.
+- Drag and drop from the sidebar no longer depends on reading the drag's data while the drag is over a target: the browser lists the drag's type but hands out no data, so the targets — the work area and the workspace headings — take the drag that this page started.
+- The work area of an empty workspace takes the first server. Its only section with the drop handlers was hidden, so there was nowhere to drop the server.
+- After unlocking, each terminal says that the session goes on and sends its size again, so that a full-screen program repaints. The screen used to stay empty until new output arrived: App Lock clears the buffers, and nothing redrew them.
 - The page receives the backend's lock event, so a lock started by the backend, for example after the timeout, is shown at once. The subscription had been rejected by the permissions since 0.6.3.
 
 
