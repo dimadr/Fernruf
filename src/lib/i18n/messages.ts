@@ -187,6 +187,7 @@ export const messages = {
   'term.summary': ['CPU {cpu}% · RAM {ram}% · Disk {disk}%', 'CPU {cpu}% · RAM {ram}% · Disk {disk}%', 'CPU {cpu}% · RAM {ram}% · Festplatte {disk}%', 'CPU {cpu}% · 内存 {ram}% · 磁盘 {disk}%'],
   'term.collapse': ['Свернуть терминал', 'Collapse terminal', 'Terminal einklappen', '收起终端'],
   'term.collapseHint': ['Сессии остаются открытыми в фоне', 'Sessions stay open in the background', 'Sitzungen bleiben im Hintergrund offen', '会话在后台保持打开'],
+  'term.unlocked': ['Fernruf был заблокирован: вывод за это время сброшен, сессия продолжается — нажмите Enter.', 'Fernruf was locked: output from that time was discarded, the session continues — press Enter.', 'Fernruf war gesperrt: Ausgaben dieser Zeit wurden verworfen, die Sitzung läuft weiter – Eingabe drücken.', 'Fernruf 已锁定：期间的输出已丢弃，会话仍在继续 — 请按回车。'],
   'term.showMonitor': ['Показать мониторинг', 'Show monitoring', 'Überwachung anzeigen', '显示监控'],
   'term.hideMonitor': ['Скрыть мониторинг', 'Hide monitoring', 'Überwachung ausblenden', '隐藏监控'],
   'term.maximize': ['На всю область', 'Fill the area', 'Fläche füllen', '占满区域'],

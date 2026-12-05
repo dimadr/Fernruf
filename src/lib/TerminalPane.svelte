@@ -46,10 +46,12 @@
 
   const emit = (state: 'connected' | 'exited', code: number | null) => onState?.(tabId, state, code);
 
+  let wasLocked = false;
   $effect(() => {
     const term = terminal;
     if (!term) return;
     if (locked) {
+      wasLocked = true;
       lockEpoch++;
       term.blur();
       // Reset also drops the scrollback so no server output remains readable.
@@ -59,6 +61,14 @@
     } else if (!ended && sessionId !== undefined) {
       term.options.disableStdin = false;
       phase = 'running';
+      if (wasLocked) {
+        // The screen was cleared on lock and nothing redraws it by itself. Say that the
+        // session goes on, and announce the size again so that a full-screen program repaints.
+        wasLocked = false;
+        term.writeln(`\x1b[90m${t('term.unlocked')}\x1b[0m`);
+        sent = { cols: 0, rows: 0 };
+        void refit();
+      }
     }
   });
 
