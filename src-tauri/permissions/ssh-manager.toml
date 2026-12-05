@@ -11,5 +11,6 @@ commands.allow = [
   "terminal_generation", "terminal_open", "terminal_write", "terminal_ack",
   "terminal_resize", "terminal_close", "terminal_shell",
   "ssh_keys", "ssh_key_generate", "ssh_public_key",
-  "ssh_host_preview", "ssh_host_save", "ssh_host_test", "ssh_host_accept"
+  "ssh_host_preview", "ssh_host_save", "ssh_host_test", "ssh_host_accept",
+  "ssh_host_remove"
 ]

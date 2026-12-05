@@ -416,7 +416,24 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     text.extend_from_slice(block.as_bytes());
     text.push(b'\n');
 
-    // A copy of the previous configuration stays next to it; a reader never sees half a file.
+    let backup = replace_config(&dir, &config, &original, &text, mode)?;
+
+    Ok(SavedHost {
+        path: config.display().to_string(),
+        backup: backup.map(|path| path.display().to_string()),
+        block,
+    })
+}
+
+// Replaces the configuration file. A copy of the previous configuration stays next to it;
+// a reader never sees half a file. Returns the copy.
+fn replace_config(
+    dir: &Path,
+    config: &Path,
+    original: &[u8],
+    text: &[u8],
+    mode: u32,
+) -> Result<Option<PathBuf>, Failure> {
     let backup = (!original.is_empty()).then(|| {
         dir.join(format!(
             "config.fernruf-backup-{}",
@@ -428,7 +445,7 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     if let Some(backup) = &backup {
         let mut copy = local::private_file(backup, true)
             .map_err(|error| Failure::new("backup", error.to_string()))?;
-        copy.write_all(&original)
+        copy.write_all(original)
             .map_err(|error| Failure::new("backup", error.to_string()))?;
     }
     let staging = dir.join(format!(".fernruf-config-{}", std::process::id()));
@@ -437,14 +454,94 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
             .map_err(|error| Failure::new("config_write", error.to_string()))?;
         file.set_permissions(fs::Permissions::from_mode(mode | 0o600))
             .map_err(|error| Failure::new("config_write", error.to_string()))?;
-        file.write_all(&text)
+        file.write_all(text)
             .map_err(|error| Failure::new("config_write", error.to_string()))?;
-        fs::rename(&staging, &config).map_err(|error| Failure::new("config_write", error.to_string()))
+        fs::rename(&staging, config).map_err(|error| Failure::new("config_write", error.to_string()))
     })();
     if written.is_err() {
         let _ = fs::remove_file(&staging);
     }
     written?;
+
+    Ok(backup)
+}
+
+/// Takes the `Host` block of one alias out of the user's configuration. A block that names
+/// more than that alias is shared with other servers and is left alone.
+fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
+    if !crate::ssh_runner::valid_alias(alias) {
+        return Err(Failure::new("alias_invalid", alias.to_string()));
+    }
+    let dir = ssh_dir(home, false)?;
+    let config = dir.join("config");
+    let (original, mode) = match fs::symlink_metadata(&config) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => (
+            fs::read(&config).map_err(|error| Failure::new("config_read", error.to_string()))?,
+            metadata.permissions().mode() & 0o777,
+        ),
+        Ok(_) => return Err(Failure::new("config_symlink", config.display().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0o600),
+        Err(error) => return Err(Failure::new("config_read", error.to_string())),
+    };
+    let text = String::from_utf8_lossy(&original).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    // A block runs from its `Host` line up to the next `Host` or `Match` line.
+    let starts_block = |line: &str| {
+        let trimmed = line.trim_start();
+        !host_line(line).is_empty() || trimmed.starts_with("Match ") || trimmed.starts_with("Match\t")
+    };
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut current: Option<(usize, bool)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if !starts_block(line) {
+            continue;
+        }
+        if let Some((start, mine)) = current.take() {
+            if mine {
+                ranges.push((start, index));
+            }
+        }
+        let words = host_line(line);
+        let mine = words.iter().any(|word| word.eq_ignore_ascii_case(alias));
+        if mine && words.len() != 1 {
+            return Err(Failure::new("alias_shared", alias.to_string()));
+        }
+        current = Some((index, mine));
+    }
+    if let Some((start, mine)) = current.take() {
+        if mine {
+            ranges.push((start, lines.len()));
+        }
+    }
+    let Some(&(start, end)) = ranges.first() else {
+        return Err(Failure::new("alias_missing", alias.to_string()));
+    };
+    if ranges.len() > 1 {
+        return Err(Failure::new("alias_shared", alias.to_string()));
+    }
+    // The block ends before the blank line that separates it from the next one.
+    let mut block_end = end;
+    while block_end > start && lines[block_end - 1].trim().is_empty() {
+        block_end -= 1;
+    }
+    let block = lines[start..block_end].join("\n");
+    let mut kept: Vec<&str> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let blank = line.trim().is_empty();
+        let previous_blank = kept.is_empty() || kept.last().is_some_and(|last| last.trim().is_empty());
+        if (start..end).contains(&index) || (blank && previous_blank) {
+            continue;
+        }
+        kept.push(line);
+    }
+    while kept.last().is_some_and(|last| last.trim().is_empty()) {
+        kept.pop();
+    }
+    let mut text = kept.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let backup = replace_config(&dir, &config, &original, text.as_bytes(), mode)?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
@@ -730,6 +827,15 @@ pub async fn ssh_host_save(lock: State<'_, AppLock>, entry: HostEntry) -> Result
 }
 
 #[tauri::command]
+pub async fn ssh_host_remove(lock: State<'_, AppLock>, alias: String) -> Result<SavedHost, Failure> {
+    lock.guard(std::time::Instant::now())
+        .map_err(|detail| Failure::new("locked", detail))?;
+    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| remove(&home, &alias)))
+        .await
+        .map_err(|error| Failure::new("internal", error.to_string()))?
+}
+
+#[tauri::command]
 pub async fn ssh_host_test(lock: State<'_, AppLock>, alias: String) -> Result<TestReport, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
@@ -785,6 +891,37 @@ mod tests {
         });
         rx.recv_timeout(limit)
             .expect("the operation exceeded its time limit")
+    }
+
+    #[test]
+    fn remove_takes_one_block_out_and_keeps_the_rest() {
+        let f = Fixture::new();
+        let config = f.0.join(".ssh/config");
+        fs::write(
+            &config,
+            "Host keep\n    HostName old.example\n    User old\n\nHost gone\n    HostName example.invalid\n    User deploy\n    Port 2222\n\nHost last\n    HostName last.example\n",
+        )
+        .unwrap();
+        let removed = remove(&f.0, "gone").unwrap();
+        assert_eq!(removed.block, "Host gone\n    HostName example.invalid\n    User deploy\n    Port 2222");
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "Host keep\n    HostName old.example\n    User old\n\nHost last\n    HostName last.example\n"
+        );
+        let backup = PathBuf::from(removed.backup.expect("a backup of the previous config"));
+        assert!(fs::read_to_string(&backup).unwrap().contains("Host gone"));
+    }
+
+    #[test]
+    fn remove_leaves_what_it_does_not_own_alone() {
+        let f = Fixture::new();
+        let config = f.0.join(".ssh/config");
+        let original = "Host one two\n    HostName shared.example\n\nHost other\n    HostName other.example\n";
+        fs::write(&config, original).unwrap();
+        assert_eq!(remove(&f.0, "one").unwrap_err().code, "alias_shared", "a block that names several servers");
+        assert_eq!(remove(&f.0, "missing").unwrap_err().code, "alias_missing");
+        assert_eq!(remove(&f.0, "bad alias!").unwrap_err().code, "alias_invalid");
+        assert_eq!(fs::read_to_string(&config).unwrap(), original, "nothing was written");
     }
 
     fn entry(alias: &str) -> HostEntry {

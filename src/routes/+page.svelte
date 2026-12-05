@@ -30,6 +30,7 @@
   import { decideWorkspaces, pendingWorkspaces, readWorkspaceTransfers, receiveBackupWorkspaces, receiveSyncedWorkspaces,
     syncWorkspaceInput, writeWorkspaceStorage, type WorkspaceTransfers } from '../lib/workspace-transfer';
   import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
+    removeServer,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
   import { endDrag, readDrag, type Dragged } from '../lib/drag-payload';
@@ -492,6 +493,7 @@
       movingTabId = null;
       closingTab = null;
       closingPane = null;
+      deletingHost = '';
     }
     lockState = next;
     lockSyncAt = Date.now();
@@ -998,6 +1000,44 @@
   }
 
   // Запись сохранена в SSH config: список серверов перечитывается, новый алиас выбирается.
+  // ---- Deleting a server -------------------------------------------------------------
+  let deletingHost = $state('');
+
+  function requestDeleteServer(host: string) {
+    if (canUseTerminals) deletingHost = host;
+  }
+
+  // Takes the Host block out of the SSH configuration (the backend keeps a copy of the previous
+  // file), then forgets the alias in Fernruf's own lists.
+  async function confirmDeleteServer() {
+    const host = deletingHost;
+    if (!host || !canUseTerminals) return;
+    try {
+      await invoke('ssh_host_remove', { alias: host });
+    } catch (e) {
+      const code = (e as { code?: unknown })?.code;
+      storageError = code === 'alias_missing' ? t('card.deleteError.alias_missing', { host })
+        : code === 'alias_shared' ? t('card.deleteError.alias_shared', { host })
+        : code === 'alias_invalid' ? t('card.deleteError.alias_invalid', { host })
+        : backend(String(e));
+      return;
+    }
+    deletingHost = '';
+    prefs.manual = prefs.manual.filter(name => name !== host);
+    prefs.enabled = prefs.enabled.filter(name => name !== host);
+    prefs.paused = (prefs.paused ?? []).filter(name => name !== host);
+    save();
+    saveOrganisation(removeServer(org, host));
+    states.delete(host);
+    if (sftpHost === host) sftpHost = '';
+    if (selected === host) {
+      selected = servers.find(name => name !== host) ?? '';
+      if (!selected) historyVisible = false;
+    }
+    await importServers();
+    configureMonitor();
+  }
+
   function afterHostSaved(alias: string) {
     selectAfterImport = alias;
     void importServers();
@@ -1148,6 +1188,7 @@
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={h.busy} onclick={() => refresh(host)}>{t('card.metrics')}</Button>
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.history)}>{t('card.history')}</Button>
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.sftp)}>{t('card.sftp')}</Button>
+                  <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={!canUseTerminals} onclick={() => requestDeleteServer(host)}>{t('card.delete')}</Button>
                 </div>
                 <div class="monitor-controls">
                   <label class="auto">
@@ -1245,6 +1286,17 @@
   {/if}
 
   <!-- Диалоги живут внутри `.app`: наследуют переменные темы и читаемы в обеих темах. -->
+  {#if deletingHost}
+    <Dialog title={t('card.delete')} onClose={() => { deletingHost = ''; }}>
+      <p class="strong">{t('card.deletePrompt', { host: deletingHost })}</p>
+      {#if storageError}<p class="danger">{backend(storageError)}</p>{/if}
+      {#snippet footer()}
+        <Button type="button" class="fr-btn fr-btn-page" onclick={() => { deletingHost = ''; }}>{t('app.cancel')}</Button>
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => void confirmDeleteServer()}>{t('card.delete')}</Button>
+      {/snippet}
+    </Dialog>
+  {/if}
+
   {#if pendingClose}
     {@const pending = pendingClose}
     <Dialog title={t(closingPane ? 'panes.close' : 'confirm.title')} onClose={cancelClose}>

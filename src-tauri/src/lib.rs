@@ -140,6 +140,8 @@ pub fn run() {
             host_setup::ssh_host_test,
             #[cfg(unix)]
             host_setup::ssh_host_accept,
+            #[cfg(unix)]
+            host_setup::ssh_host_remove,
             metrics::ssh_metrics,
             history::history_series,
             history::history_set_retention,

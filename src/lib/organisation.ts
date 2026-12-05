@@ -143,6 +143,13 @@ export function moveServer(org: Organisation, alias: string, groupId: string | n
   return { ...org, members };
 }
 
+// Forgets a server that no longer exists; its group membership and favourite mark go with it.
+export function removeServer(org: Organisation, alias: string): Organisation {
+  const members = { ...org.members };
+  delete members[alias];
+  return { ...org, members, favourites: org.favourites.filter(host => host !== alias) };
+}
+
 export function toggleFavourite(org: Organisation, alias: string): Organisation {
   if (!validAlias(alias)) return org;
   const favourites = org.favourites.includes(alias)
