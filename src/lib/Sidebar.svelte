@@ -14,7 +14,7 @@
   export type TerminalGroup = { id: number; name: string | null; current: boolean; tabs: Tab[] };
 
   let { servers, org, filtered, selected, collapsed, info, query, terminals, selectedTabId = null, terminalDraggable = false,
-    onOrganisation, onSelect, onToggleFavourite, onShowTerminal, onDropTerminal }: {
+    onOrganisation, onSelect, onToggleFavourite, onShowTerminal, onDropTerminal, onContextMenu }: {
     servers: string[];
     org: Organisation;
     filtered: string[];
@@ -35,6 +35,8 @@
     onShowTerminal: (tabId: number) => void;
     // A session was dropped on a workspace heading.
     onDropTerminal: (tabId: number, workspaceId: number) => void;
+    // Right click on a server: the parent shows its menu.
+    onContextMenu?: (event: MouseEvent, host: string) => void;
   } = $props();
 
   let folded = $state<Record<string, boolean>>({});
@@ -208,6 +210,7 @@
 {#snippet server(host: string, draggable: boolean)}
   <Button type="button" variant="unstyled" class={['fr-btn-sidebar-server', { selected: selected === host }]} {draggable}
     onclick={() => onSelect(host)}
+    oncontextmenu={e => onContextMenu?.(e, host)}
     ondragstart={e => dragServer(e, host)}>
     <i class:ok={dot(host) === 'ok'} class:locked={dot(host) === 'locked'} class:failed={dot(host) === 'offline'}></i>
     {host}

@@ -10,7 +10,7 @@
 - Any server from the sidebar can be dropped onto the work area to open a new SSH session, with the same host key check as adding an SSH terminal.
 - Workspaces, tabs, terminal windows and their layout are carried through encrypted synchronization and backups. The layout is stored as one sync record, and its conflicts are resolved by the existing three-way merge. The binary containers and encryption parameters are unchanged, and earlier sync containers are read. After the layout has been published, every device needs support for sync schema 2.
 - New backups use schema 3 and contain the application data. SSH configuration and keys can still be restored from backups of schemas 1 and 2.
-- Deleting an SSH server. The button on the server's card opens a confirmation naming the server. Only that server's `Host` block is removed from `~/.ssh/config`, and a copy of the file is saved first. A block shared by several servers, or defined twice, is left alone with a message.
+- Deleting an SSH server. The button on the server's card opens a confirmation naming the server. Only that server's `Host` block is removed from `~/.ssh/config`, and a copy of the file is saved first. A block shared by several servers, or defined twice, is left alone with a message. The item “Delete server” is also in the context menu of a server in the sidebar and in the list.
 
 ### Changed
 

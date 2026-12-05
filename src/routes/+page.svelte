@@ -494,6 +494,7 @@
       closingTab = null;
       closingPane = null;
       deletingHost = '';
+      serverMenu = null;
     }
     lockState = next;
     lockSyncAt = Date.now();
@@ -1006,6 +1007,17 @@
   function requestDeleteServer(host: string) {
     if (canUseTerminals) deletingHost = host;
   }
+  // Right click on a server in the sidebar and on its card: one item, the same confirmation.
+  let serverMenu = $state<{ host: string; x: number; y: number } | null>(null);
+  function openServerMenu(event: MouseEvent, host: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!canUseTerminals) return;
+    serverMenu = { host, x: Math.min(event.clientX, window.innerWidth - 200), y: Math.min(event.clientY, window.innerHeight - 64) };
+  }
+  function closeServerMenu(event: PointerEvent) {
+    if (!(event.target instanceof Element && event.target.closest('.fr-server-menu'))) serverMenu = null;
+  }
 
   // Takes the Host block out of the SSH configuration (the backend keeps a copy of the previous
   // file), then forgets the alias in Fernruf's own lists.
@@ -1057,7 +1069,8 @@
   }
 </script>
 
-<svelte:window ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} />
+<svelte:window ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
+    onkeydown={e => { if (e.key === 'Escape') serverMenu = null; }} onblur={() => { serverMenu = null; }} />
 
 <div class="app" class:collapsed inert={!!lockState?.locked}>
   <aside>
@@ -1079,7 +1092,7 @@
       <Sidebar {servers} {org} {filtered} {selected} {collapsed} {query} {info} terminals={terminalGroups}
         selectedTabId={tabs.active} terminalDraggable={canUseTerminals && workspaces.items.length > 1}
         onShowTerminal={showTerminalTab} onDropTerminal={dropTerminalOn}
-        onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} />
+        onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} onContextMenu={openServerMenu} />
 
       <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
       <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</Button>
@@ -1167,7 +1180,8 @@
             {#each filtered as host (host)}
               {@const h = info(host)}
 
-              <article class:chosen={selected === host} data-host={host}>
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <article class:chosen={selected === host} data-host={host} oncontextmenu={e => openServerMenu(e, host)}>
                 <div class="card-title">
                   <i class:ok={h.state === 'ok'}
                      class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
@@ -1286,6 +1300,12 @@
   {/if}
 
   <!-- Диалоги живут внутри `.app`: наследуют переменные темы и читаемы в обеих темах. -->
+  {#if serverMenu}
+    <div class="fr-server-menu" style:left={`${serverMenu.x}px`} style:top={`${serverMenu.y}px`}>
+      <Button type="button" variant="unstyled" class="fr-server-menu-item"
+        onclick={() => { const host = serverMenu?.host ?? ''; serverMenu = null; if (host) requestDeleteServer(host); }}>{t('card.deleteServer')}</Button>
+    </div>
+  {/if}
   {#if deletingHost}
     <Dialog title={t('card.delete')} onClose={() => { deletingHost = ''; }}>
       <p class="strong">{t('card.deletePrompt', { host: deletingHost })}</p>
@@ -1611,4 +1631,33 @@
   .lock-card .biometric { width: 100%; margin-top: 6px; }
   .lock-card small { color: var(--muted-foreground); }
   .lock-error { color: var(--error) !important; margin: 10px 0 0; }
+
+  /* Context menu of a server. */
+  .fr-server-menu {
+    position: fixed;
+    z-index: 50;
+    min-width: 12rem;
+    padding: 0.25rem;
+    border: 1px solid var(--border, rgb(0 0 0 / 15%));
+    border-radius: 0.5rem;
+    background: var(--popover);
+    color: var(--popover-foreground);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
+  }
+  .fr-server-menu :global(.fr-server-menu-item) {
+    display: block;
+    width: 100%;
+    padding: 0.4rem 0.6rem;
+    border: 0;
+    border-radius: 0.375rem;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .fr-server-menu :global(.fr-server-menu-item):hover,
+  .fr-server-menu :global(.fr-server-menu-item):focus-visible {
+    background: var(--secondary);
+  }
 </style>

@@ -82,6 +82,7 @@ export const messages = {
   'card.history': ['История', 'History', 'Verlauf', '历史'],
   'card.sftp': ['SFTP', 'SFTP', 'SFTP', 'SFTP'],
   'card.delete': ['Удалить', 'Delete', 'Entfernen', '删除'],
+  'card.deleteServer': ['Удалить сервер', 'Delete server', 'Server löschen', '删除服务器'],
   'card.deletePrompt': ['Удалить сервер {host}? Его блок Host будет удалён из ~/.ssh/config. Предыдущая версия файла сохранится рядом как резервная копия.', 'Delete the server {host}? Its Host block is removed from ~/.ssh/config. The previous version of the file is kept next to it as a backup.', 'Server {host} entfernen? Sein Host-Block wird aus ~/.ssh/config entfernt. Die vorherige Fassung der Datei bleibt daneben als Sicherung.', '删除服务器 {host}？它的 Host 段会从 ~/.ssh/config 中移除，原文件会作为备份保留在旁边。'],
   'card.deleteError.alias_missing': ['У {host} нет своего блока Host в ~/.ssh/config.', '{host} has no Host block of its own in ~/.ssh/config.', '{host} hat keinen eigenen Host-Block in ~/.ssh/config.', '{host} 在 ~/.ssh/config 中没有自己的 Host 段。'],
   'card.deleteError.alias_shared': ['Блок Host для {host} описывает несколько серверов и не удаляется.', 'The Host block of {host} names several servers and is not removed.', 'Der Host-Block von {host} nennt mehrere Server und wird nicht entfernt.', '{host} 的 Host 段包含多个服务器，不会删除。'],
