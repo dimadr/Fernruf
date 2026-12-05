@@ -15,6 +15,8 @@
   import Sidebar from '../lib/Sidebar.svelte';
   import Dialog from '../lib/design/Dialog.svelte';
   import { Button } from '$lib/components/ui/button';
+  import MoonIcon from '@lucide/svelte/icons/moon';
+  import SunIcon from '@lucide/svelte/icons/sun';
   import { backend, t } from '../lib/i18n/index.svelte';
   import { appearanceColorKey, normalizeHex } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
@@ -1097,7 +1099,6 @@
       <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
       <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</Button>
-      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={importing} onclick={importServers}>{t('nav.refresh')}</Button>
       {#if importError}
         <small>{backend(importError)}</small>
       {/if}
@@ -1112,9 +1113,6 @@
       {/if}
       <Button type="button" variant="unstyled" class={['fr-btn-workspace wide', { active: settingsVisible }]} onclick={openSettings}>
         {collapsed ? '⚙' : t('nav.settings')}
-      </Button>
-      <Button type="button" variant="unstyled" class="fr-btn-workspace wide" onclick={toggleTheme} aria-label={t('nav.toggleTheme')} title={t('nav.toggleTheme')}>
-        {collapsed ? '◐' : light ? t('nav.themeDark') : t('nav.themeLight')}
       </Button>
     </div>
   </aside>
@@ -1143,6 +1141,13 @@
         </Button>
       {/if}
     </header>
+
+    <!-- The theme switch: under the selected server's button, above the terminal block. -->
+    <div class="theme-row">
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={toggleTheme} aria-label={t('nav.toggleTheme')} title={t('nav.toggleTheme')}>
+        {#if light}<MoonIcon size="1em" />{:else}<SunIcon size="1em" />{/if}
+      </Button>
+    </div>
 
     <WorkspaceBar items={workspaces.items} active={workspace} available={canUseTerminals}
       storageError={workspaceStorageError} moveSource={movingTab?.workspace.id}
@@ -1660,4 +1665,5 @@
   .fr-server-menu :global(.fr-server-menu-item):focus-visible {
     background: var(--secondary);
   }
+  .theme-row { display: flex; justify-content: flex-end; }
 </style>

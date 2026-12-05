@@ -128,19 +128,20 @@
 </script>
 
 {#if !collapsed}
-  <p class="label fav-head" class:over={dropOver === '__fav__'}
-    ondragover={e => { if (dragAlias) { e.preventDefault(); dropOver = '__fav__'; } }}
-    ondragleave={() => { if (dropOver === '__fav__') dropOver = ''; }}
-    ondrop={e => { e.preventDefault(); if (dragAlias) onToggleFavourite(dragAlias); endDrag(); }}>
-    {t('sidebar.favourites')} · {favourites.length}
-  </p>
-  <div class="hosts favourites">
-    {#each favourites as host (host)}
-      {@render server(host, true)}
-    {:else}
-      {#if !searching}<small class="hint">{t('sidebar.favouritesHint')}</small>{/if}
-    {/each}
-  </div>
+  <!-- Without a favourite the whole section gives its height back. -->
+  {#if favourites.length}
+    <p class="label fav-head" class:over={dropOver === '__fav__'}
+      ondragover={e => { if (dragAlias) { e.preventDefault(); dropOver = '__fav__'; } }}
+      ondragleave={() => { if (dropOver === '__fav__') dropOver = ''; }}
+      ondrop={e => { e.preventDefault(); if (dragAlias) onToggleFavourite(dragAlias); endDrag(); }}>
+      {t('sidebar.favourites')} · {favourites.length}
+    </p>
+    <div class="hosts favourites">
+      {#each favourites as host (host)}
+        {@render server(host, true)}
+      {/each}
+    </div>
+  {/if}
 
   {#if terminals.length}
     <p class="label">{t('sidebar.terminals')}</p>
@@ -166,7 +167,8 @@
     </div>
   {/if}
 
-  <p class="label">{t('sidebar.groups')} · {org.groups.length}</p>
+  <!-- The heading shows up with the first group. -->
+  {#if org.groups.length}<p class="label">{t('sidebar.groups')} · {org.groups.length}</p>{/if}
   <div class="tree" role="tree" aria-label={t('sidebar.groupsLabel')} tabindex="0" ondragend={endDrag}>
     {#if searching}
       <!-- While searching the tree is flattened so every match is visible at once. -->
@@ -177,7 +179,7 @@
       {#each view.roots as node (node.group.id)}
         {@render branch(node, 0)}
       {/each}
-      <p class="label ungrouped-label">{t('sidebar.ungrouped')} · {view.ungrouped.length}</p>
+      <p class="label" class:ungrouped-label={org.groups.length > 0}>{t('sidebar.ungrouped')} · {view.ungrouped.length}</p>
       <div class="hosts ungrouped" role="group" aria-label={t('sidebar.ungrouped')}
         ondragover={e => { if (dragAlias || dragGroup) { e.preventDefault(); dropOver = '__root__'; } }}
         ondragleave={() => { if (dropOver === '__root__') dropOver = ''; }}
