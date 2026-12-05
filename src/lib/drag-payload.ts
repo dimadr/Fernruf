@@ -40,26 +40,25 @@ export function endDrag(): void {
 // The data wins when it can be read; otherwise only a drag that this page started counts.
 export function readDrag(source: DataTransfer | null): Dragged | undefined {
   if (!source) return undefined;
-  const types = Array.from(source.types);
-  // Our payload is visible: it decides, even when it turns out malformed.
-  if (types.includes(TERMINAL_MIME) || types.includes(SERVER_MIME)) return readStored(source);
-  // Nothing of ours is visible: either the data stays hidden until the drop, or it is not our
-  // drag at all. Only a drag that this page started tells the two apart.
-  return ongoing;
+  const stored = readStored(source);
+  // The data decides once it can be read. Until then the browser hands out nothing, or hides
+  // the type altogether: only a drag that this page started tells that apart from a foreign drag.
+  return stored === null ? ongoing : stored;
 }
 
-function readStored(data: DataTransfer): Dragged | undefined {
+// The item stored in the drag: undefined when it is malformed, null while it cannot be read.
+function readStored(data: DataTransfer): Dragged | undefined | null {
   const types = Array.from(data.types);
-  if (types.includes(TERMINAL_MIME)) {
-    const parsed = parse(data.getData(TERMINAL_MIME));
-    return parsed && validId(parsed.tabId) ? { kind: 'terminal', tabId: parsed.tabId } : undefined;
-  }
-  if (types.includes(SERVER_MIME)) {
-    const parsed = parse(data.getData(SERVER_MIME));
-    return parsed && typeof parsed.alias === 'string' && aliasPattern.test(parsed.alias)
-      ? { kind: 'server', alias: parsed.alias } : undefined;
-  }
-  return undefined;
+  const type = types.includes(TERMINAL_MIME) ? TERMINAL_MIME : types.includes(SERVER_MIME) ? SERVER_MIME : undefined;
+  if (type === undefined) return null;
+  const text = data.getData(type);
+  // While the drag is over a target the data stays empty.
+  if (text === '') return null;
+  const parsed = parse(text);
+  if (!parsed) return undefined;
+  if (type === TERMINAL_MIME) return validId(parsed.tabId) ? { kind: 'terminal', tabId: parsed.tabId } : undefined;
+  return typeof parsed.alias === 'string' && aliasPattern.test(parsed.alias)
+    ? { kind: 'server', alias: parsed.alias } : undefined;
 }
 
 // True while a drag is over a target that accepts it, so the target can allow the drop.

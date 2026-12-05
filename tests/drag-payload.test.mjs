@@ -96,3 +96,14 @@ test('data that can be read wins over the remembered drag', () => {
   endDrag();
   assert.deepEqual(readDrag(server), { kind: 'server', alias: 'web-1' }, 'a dropped payload needs no memory');
 });
+
+test('during dragover the browser lists the type but hands out no data', () => {
+  const source = transfer();
+  writeDrag(source, { kind: 'server', alias: 'web-1' });
+  const over = new FakeTransfer();
+  for (const type of source.types) over.setData(type, 'x');
+  over.getData = () => '';
+  assert.deepEqual(readDrag(over), { kind: 'server', alias: 'web-1' }, 'the drag that the page started decides');
+  endDrag();
+  assert.equal(readDrag(over), undefined, 'without a drag of this page nothing is accepted');
+});

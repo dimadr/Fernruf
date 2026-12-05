@@ -55,7 +55,12 @@
   }
 </script>
 
-<div class="area" class:dragging bind:this={area}>
+<!-- The whole area takes drops, so that the first server can be dropped on an empty
+     workspace, where the terminal section is still hidden. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="area" class:dragging class:drop-target={dragOver} bind:this={area}
+  ondragover={over} ondragleave={() => onDragleave?.()}
+  ondrop={e => { if (!onDrop) return; e.preventDefault(); onDragleave?.(); onDrop(e); }}>
   {#if showTerminal && shown}
     <section class="monitor" style:flex-grow={layout.ratio} aria-label={t('term.monitor')}>
       {@render monitor()}
@@ -73,15 +78,13 @@
       {@render monitor()}
     </section>
   {/if}
-  <section class="terminals" class:hidden={!showTerminal} class:fill={showTerminal && !shown} class:drop-target={dragOver}
-    style:flex-grow={shown ? 1 - layout.ratio : 1} aria-label={t('tabs.terminal')}
-    ondragover={over} ondragleave={() => onDragleave?.()}
-    ondrop={e => { if (!onDrop) return; e.preventDefault(); onDragleave?.(); onDrop(e); }}>
-    {#if dragOver}
-      <div class="drop-hint" aria-hidden="true">{t('windows.dropHint')}</div>
-    {/if}
+  <section class="terminals" class:hidden={!showTerminal} class:fill={showTerminal && !shown}
+    style:flex-grow={shown ? 1 - layout.ratio : 1} aria-label={t('tabs.terminal')}>
     {@render terminal()}
   </section>
+  {#if dragOver}
+    <div class="drop-hint" aria-hidden="true">{t('windows.dropHint')}</div>
+  {/if}
 </div>
 
 <style>
@@ -103,7 +106,7 @@
   .terminals.hidden { display: none; }
   .terminals.fill { flex: 1 1 0; }
   /* While a server or a session is dragged over the area, show where it will land. */
-  .terminals.drop-target { position: relative; outline: 2px dashed var(--ring); outline-offset: -4px; border-radius: 12px; }
+  .area.drop-target { position: relative; outline: 2px dashed var(--ring); outline-offset: -4px; border-radius: 12px; }
   .drop-hint {
     position: absolute; inset: 0; z-index: 5; display: grid; place-items: center;
     background: color-mix(in srgb, var(--background) 72%, transparent);
