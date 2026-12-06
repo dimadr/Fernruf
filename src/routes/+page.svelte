@@ -17,16 +17,17 @@
   import { Button } from '$lib/components/ui/button';
   import MoonIcon from '@lucide/svelte/icons/moon';
   import SunIcon from '@lucide/svelte/icons/sun';
-  import { backend, t } from '../lib/i18n/index.svelte';
+  import { backend, failure as commandFailure, t } from '../lib/i18n/index.svelte';
+  import { confirmationRequest, endpointLabel, type HostConfirmation, type HostReport } from '../lib/ssh-tofu';
   import { appearanceColorKey, normalizeHex } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
-  import { remainingDelay, validPin, type LockStatus } from '../lib/app-lock';
+  import { remainingDelay, staleLockStatus, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
   import { activateTab, closeTab, customTitle, needsConfirmation, renameTab, setTabState, TAB_MAX, type Tab, type TabKind, type Tabs } from '../lib/terminal-tabs';
   import { activateWindow, canAddWindow, getPane, listPanes, MAX_WINDOWS, resizeSplit, selectPane, selectedPane,
     togglePaneMaximized, type PaneLayout } from '../lib/terminal-panes';
   import { activateWorkspace, closeWorkspacePane, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
-    mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
+    mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab, stopWorkspaceTerminals,
     updateWorkspacePanes, updateWorkspaceTabs, workspaceSnapshot, workspacesKey, workspaceTabCount,
     type Workspaces, type WorkspaceSnapshot } from '../lib/workspaces';
   import { decideWorkspaces, pendingWorkspaces, readWorkspaceTransfers, receiveBackupWorkspaces, receiveSyncedWorkspaces,
@@ -57,8 +58,7 @@
   let newHostOpen = $state(false);
   // TOFU: подтверждение ключа хоста до первой SSH-сессии (неизвестный или изменившийся ключ).
   type TabLaunch = { workspaceId: number; tabId?: number; lockEpoch: number };
-  type HostKey = { kind: string; fingerprint: string; line: string };
-  let hostKeyPrompt = $state<{ alias: string; keys: HostKey[]; launch: TabLaunch } | null>(null);
+  let hostKeyPrompt = $state<{ alias: string; confirmation: HostConfirmation; launch: TabLaunch } | null>(null);
   let hostKeyChanged = $state<string | null>(null);
   let hostKeyBusy = $state(false);
   let openingSsh = $state(false);
@@ -102,6 +102,7 @@
   let unlockPin = $state('');
   let unlockError = $state('');
   let unlocking = $state(false);
+  let keychainBusy = $state(false);
   let biometricBusy = $state(false);
   let clock = $state(Date.now());
   let lockSyncAt = $state(Date.now());
@@ -257,10 +258,11 @@
     });
     let unlistenLock: (() => void) | undefined;
     let disposed = false;
-    void listen('applock-locked', () => {
+    void listen<LockStatus>('applock-locked', ({ payload }) => {
+      if (lockState && staleLockStatus(lockState, payload)) return;
       unlockPin = '';
       unlockError = '';
-      void refreshLock();
+      applyLock(payload);
     }).then(unlisten => {
       if (disposed) unlisten();
       else unlistenLock = unlisten;
@@ -488,8 +490,10 @@
   }
 
   function applyLock(next: LockStatus) {
-    if (next.locked && !lockState?.locked) {
+    if (lockState && staleLockStatus(lockState, next)) return;
+    if (next.lock_epoch > (lockState?.lock_epoch ?? 0)) {
       lockEpoch++;
+      workspaces = stopWorkspaceTerminals(workspaces);
       hostKeyPrompt = null;
       hostKeyChanged = null;
       movingTabId = null;
@@ -507,6 +511,20 @@
       applyLock(await invoke<LockStatus>('applock_status'));
     } catch (e) {
       storageError = String(e);
+    }
+  }
+
+  async function retryKeychain() {
+    if (keychainBusy) return;
+    keychainBusy = true;
+    unlockError = '';
+    try {
+      applyLock(await invoke<LockStatus>('applock_status', { retryKeychain: true }));
+      if (!lockState?.locked && !discovered) void importServers();
+    } catch (e) {
+      unlockError = String(e);
+    } finally {
+      keychainBusy = false;
     }
   }
 
@@ -857,22 +875,26 @@
       return;
     }
     openingSsh = true;
-    type HostKeyReport = { status: string; detail: string | null; keys: HostKey[] };
-    let report: HostKeyReport | null = null;
+    let report: HostReport;
     try {
-      report = await invoke<HostKeyReport>('ssh_host_test', { alias: host });
-    } catch {
-      // OpenSSH still enforces StrictHostKeyChecking if preflight fails.
+      report = await invoke<HostReport>('ssh_host_test', { alias: host, verifyOnly: true });
+    } catch (e) {
+      if (launchWorkspace(launch)) storageError = commandFailure(e);
+      return;
     } finally {
       openingSsh = false;
     }
     if (!launchWorkspace(launch) || !servers.includes(host)) return;
-    if (report?.status === 'hostkey' && report.keys.length) {
-      hostKeyPrompt = { alias: host, keys: report.keys, launch };
+    if (report.status === 'hostkey' && report.confirmation) {
+      hostKeyPrompt = { alias: host, confirmation: report.confirmation, launch };
       return;
     }
-    if (report?.status === 'changed') {
+    if (report.status === 'changed') {
       hostKeyChanged = host;
+      return;
+    }
+    if (report.status !== 'ok') {
+      storageError = t('tofu.unverified');
       return;
     }
     startTerminal(launch, host, 'ssh');
@@ -887,11 +909,12 @@
     }
     hostKeyBusy = true;
     try {
-      await invoke('ssh_host_accept', { lines: prompt.keys.map(key => key.line) });
+      await invoke('ssh_host_accept', confirmationRequest(prompt.confirmation));
       hostKeyPrompt = null;
       if (servers.includes(prompt.alias)) startTerminal(prompt.launch, prompt.alias, 'ssh');
     } catch (e) {
-      storageError = backend(String(e));
+      hostKeyPrompt = null;
+      storageError = commandFailure(e);
     } finally {
       hostKeyBusy = false;
     }
@@ -903,7 +926,8 @@
   }
 
   function tabState(id: number, state: 'connected' | 'exited', exitCode: number | null) {
-    updateTab(id, tabs => setTabState(tabs, id, state, exitCode));
+    if (!canUseTerminals) return;
+    updateTab(id, tabs => tabs.byId[id].state === 'idle' ? tabs : setTabState(tabs, id, state, exitCode));
   }
 
   function selectTab(id: number) {
@@ -1343,11 +1367,9 @@
     <Dialog title={t('tofu.title')} onClose={() => { hostKeyPrompt = null; }} busy={hostKeyBusy}>
       <p class="strong">{t('tofu.heading', { host: hostKeyPrompt.alias })}</p>
       <p>{t('tofu.hint')}</p>
-      <ul class="fingerprints">
-        {#each hostKeyPrompt.keys as key (key.line)}
-          <li><strong>{key.kind}</strong> <code>{key.fingerprint}</code></li>
-        {/each}
-      </ul>
+      <p>{endpointLabel(hostKeyPrompt.confirmation)}</p>
+      <p class="fingerprints"><strong>{hostKeyPrompt.confirmation.key.kind}</strong>
+        <code>{hostKeyPrompt.confirmation.key.fingerprint}</code></p>
       {#snippet footer()}
         <Button type="button" class="fr-btn fr-btn-page" onclick={() => { hostKeyPrompt = null; }}>{t('app.cancel')}</Button>
         <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" disabled={hostKeyBusy}
@@ -1375,21 +1397,27 @@
     <div class="lock-card">
       <div class="lock-mark" aria-hidden="true">🔒</div>
       <h2>{t('lock.title')}</h2>
-      <p>{t('lock.hint', { touch: lockState.biometric && lockState.biometric_available ? t('lock.touch') : '' })}</p>
-      {#if lockState.error}<p class="lock-error" role="alert">{backend(lockState.error)}</p>{/if}
-      <form onsubmit={(event) => { event.preventDefault(); void unlockWithPin(); }}>
-        <input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
-          aria-label={t('lock.pin')} placeholder={t('lock.pinPlaceholder')} bind:value={unlockPin}
-          disabled={unlocking || retry > 0} />
-        <button type="submit" disabled={unlocking || retry > 0 || !validPin(unlockPin)}>
-          {unlocking ? t('lock.checking') : t('lock.unlock')}
+      {#if lockState.error}
+        <p class="lock-error" role="alert">{backend(lockState.error)}</p>
+        <button class="biometric" disabled={keychainBusy} onclick={retryKeychain}>
+          {t(keychainBusy ? 'lock.checking' : 'lock.retryKeychain')}
         </button>
-      </form>
-      {#if retry > 0}<small role="status">{t('lock.retry', { seconds: retry })}</small>{/if}
-      {#if lockState.biometric && lockState.biometric_available}
-        <button class="biometric" disabled={biometricBusy || retry > 0} onclick={unlockWithBiometric}>
-          {biometricBusy ? t('lock.waitingTouch') : t('lock.touchUnlock')}
-        </button>
+      {:else}
+        <p>{t('lock.hint', { touch: lockState.biometric && lockState.biometric_available ? t('lock.touch') : '' })}</p>
+        <form onsubmit={(event) => { event.preventDefault(); void unlockWithPin(); }}>
+          <input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
+            aria-label={t('lock.pin')} placeholder={t('lock.pinPlaceholder')} bind:value={unlockPin}
+            disabled={unlocking || retry > 0} />
+          <button type="submit" disabled={unlocking || retry > 0 || !validPin(unlockPin)}>
+            {unlocking ? t('lock.checking') : t('lock.unlock')}
+          </button>
+        </form>
+        {#if retry > 0}<small role="status">{t('lock.retry', { seconds: retry })}</small>{/if}
+        {#if lockState.biometric && lockState.biometric_available}
+          <button class="biometric" disabled={biometricBusy || retry > 0} onclick={unlockWithBiometric}>
+            {biometricBusy ? t('lock.waitingTouch') : t('lock.touchUnlock')}
+          </button>
+        {/if}
       {/if}
       {#if unlockError}<p class="lock-error" role="alert">{backend(unlockError)}</p>{/if}
     </div>

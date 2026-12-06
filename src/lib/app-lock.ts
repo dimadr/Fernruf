@@ -3,12 +3,21 @@ export const lockTimeouts = [60, 300, 600, 900, 1800] as const;
 export type LockStatus = {
   configured: boolean;
   locked: boolean;
+  lock_epoch: number;
   timeout_secs: number;
   biometric: boolean;
   biometric_available: boolean;
   retry_after_secs: number;
   error: string | null;
 };
+
+type LockVersion = Pick<LockStatus, 'locked' | 'lock_epoch' | 'error'>;
+
+export function staleLockStatus(current: LockVersion, incoming: LockVersion): boolean {
+  if (incoming.lock_epoch !== current.lock_epoch) return incoming.lock_epoch < current.lock_epoch;
+  // Within an epoch, unlock and successful recovery of Keychain are irreversible.
+  return (!current.locked && incoming.locked) || (!current.error && !!incoming.error);
+}
 
 export function validPin(value: string): boolean {
   return /^\d{6}$/.test(value);

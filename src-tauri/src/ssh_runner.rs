@@ -16,19 +16,40 @@ const MAX_PROCESSES: usize = 4;
 static SSH_SLOTS: Semaphore = Semaphore::const_new(MAX_PROCESSES);
 static CLOSING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
-// The main event loop calls this before a replacement dashboard starts, or before exit.
-// A supervisor holds its permit through kill and wait, so acquiring all slots drains it.
+// A supervisor holds its permit through killing and reaping the child.
 pub fn stop_requests(closing: bool) {
-    CLOSING.send_if_modified(|closed| {
+    revoke(&CLOSING, closing);
+}
+
+fn revoke(lifecycle: &watch::Sender<bool>, closing: bool) {
+    lifecycle.send_if_modified(|closed| {
         if *closed {
             return false;
         }
         *closed = closing;
         true
     });
-    tauri::async_runtime::block_on(async {
-        let _all = SSH_SLOTS.acquire_many(MAX_PROCESSES as u32).await;
-    });
+}
+
+pub async fn drain() {
+    let _all = SSH_SLOTS.acquire_many(MAX_PROCESSES as u32).await;
+}
+
+pub struct Document(watch::Receiver<bool>);
+
+impl Document {
+    pub fn check(&self) -> Result<(), String> {
+        if *self.0.borrow() || self.0.has_changed().unwrap_or(true) {
+            return Err("Dashboard closed".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn document() -> Result<Document, String> {
+    let document = Document(CLOSING.subscribe());
+    document.check()?;
+    Ok(document)
 }
 
 pub fn valid_alias(host: &str) -> bool {
@@ -76,27 +97,37 @@ fn command(host: &str, remote: &str) -> Command {
     command
 }
 
-pub async fn run(host: &str, remote: &str) -> Result<Output, String> {
+pub async fn run_in(document: &Document, host: &str, remote: &str) -> Result<Output, String> {
     if !valid_alias(host) {
         return Err("Invalid SSH alias".into());
     }
-    bounded(command(host, remote), TIME_LIMIT).await
+    bounded_in(document, command(host, remote), TIME_LIMIT).await
 }
 
 pub async fn bounded(command: Command, timeout: Duration) -> Result<Output, String> {
-    start(command, &SSH_SLOTS, timeout)
+    bounded_in(&document()?, command, timeout).await
+}
+
+pub async fn bounded_in(
+    document: &Document,
+    command: Command,
+    timeout: Duration,
+) -> Result<Output, String> {
+    document.check()?;
+    let result = start(command, &SSH_SLOTS, timeout, document.0.clone())
         .map_err(|e| e.to_string())?
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    document.check()?;
+    result.map_err(|e| e.to_string())
 }
 
 fn start(
     command: Command,
     slots: &'static Semaphore,
     timeout: Duration,
+    stop: watch::Receiver<bool>,
 ) -> io::Result<JoinHandle<io::Result<Output>>> {
-    let stop = CLOSING.subscribe();
     if *stop.borrow() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -289,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn reloading_revokes_old_response_but_allows_the_replacement_document() {
+        let (lifecycle, old) = watch::channel(false);
+        let old = Document(old);
+        assert!(old.check().is_ok());
+        revoke(&lifecycle, false);
+        assert!(old.check().is_err());
+        let replacement = Document(lifecycle.subscribe());
+        assert!(replacement.check().is_ok());
+        revoke(&lifecycle, true);
+        assert!(replacement.check().is_err());
+        assert!(Document(lifecycle.subscribe()).check().is_err());
+    }
+
+    #[test]
     fn closing_dashboard_interrupts_and_reaps_inflight_poll() {
         check(async {
             let (signal, receiver) = watch::channel(false);
@@ -327,10 +372,11 @@ mod tests {
         check(async {
             let mut running = Vec::new();
             for _ in 0..4 {
-                running.push(start(shell("exit 0"), &SLOTS, TIME_LIMIT).unwrap());
+                running
+                    .push(start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe()).unwrap());
             }
             assert_eq!(
-                start(shell("exit 0"), &SLOTS, TIME_LIMIT)
+                start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe())
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::WouldBlock
@@ -339,7 +385,7 @@ mod tests {
                 assert!(task.await.unwrap().unwrap().status.success());
             }
             assert!(
-                start(shell("exit 0"), &SLOTS, TIME_LIMIT)
+                start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe())
                     .unwrap()
                     .await
                     .unwrap()

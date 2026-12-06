@@ -292,9 +292,10 @@ impl Manager {
             panel.reset();
             panel.closing |= closing;
         }
-        tauri::async_runtime::block_on(async {
-            let _drained = SLOTS.acquire_many(2).await;
-        });
+    }
+
+    pub async fn drain(&self) {
+        let _drained = SLOTS.acquire_many(2).await;
     }
 }
 #[tauri::command]
@@ -391,10 +392,14 @@ pub async fn sftp_run(
                 } else {
                     None
                 };
+                let notification = stop.clone();
                 let mut job = Job {
                     stop,
                     answers,
                     notify: Box::new(move |u| {
+                        if *notification.borrow() {
+                            return Err("Операция отменена".into());
+                        }
                         updates.send(u)?;
                         Ok(())
                     }),
@@ -409,8 +414,9 @@ pub async fn sftp_run(
     })
     .await;
     let mut p = state.0.lock().unwrap();
-    if p.id == id && p.active.as_ref().is_some_and(|a| a.op == op) {
-        p.active = None;
+    if p.id != id || !p.active.as_ref().is_some_and(|a| a.op == op) {
+        return Err("Панель закрыта".into());
     }
+    p.active = None;
     result.map_err(|e| e.to_string())?
 }

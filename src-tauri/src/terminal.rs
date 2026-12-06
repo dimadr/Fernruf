@@ -9,7 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{State, ipc::Channel};
+use tauri::{AppHandle, Manager, State, ipc::Channel};
 
 /// Independent terminal sessions open at once (one per tab).
 pub const MAX_SESSIONS: usize = 12;
@@ -91,7 +91,20 @@ impl Flow {
     }
 }
 
+#[derive(Clone)]
+struct Document {
+    generation: u32,
+    current: Arc<AtomicU32>,
+}
+
+impl Document {
+    fn revoked(&self) -> bool {
+        self.current.load(Ordering::Acquire) != self.generation
+    }
+}
+
 struct Session {
+    document: Option<Document>,
     // `MasterPty` is `Send` but not `Sync`; the mutex keeps `Session` shareable
     // between the threads Tauri manages state on. Resize is short and rare.
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -106,9 +119,12 @@ struct Session {
 impl Session {
     /// Stops the process with signals only, so it is safe to call from any thread.
     fn signal(&self) {
+        let slot = self.child.lock();
         self.flow.close();
-        if let Ok(slot) = self.child.lock() {
+        if let Ok(slot) = slot {
             if let Some(child) = slot.as_ref() {
+                #[cfg(target_os = "macos")]
+                stop_terminal_jobs(child.process_id());
                 crate::process_group::kill_owned(child.process_id());
             }
         }
@@ -137,6 +153,43 @@ impl Drop for Session {
                         stop(&mut child);
                     }
                 }
+            }
+        }
+    }
+}
+
+// A login shell can put its jobs in separate process groups. portable-pty
+// creates a private session for the child, so only processes in that session
+// belong to this terminal. The caller still owns the unreaped session leader.
+#[cfg(target_os = "macos")]
+fn stop_terminal_jobs(id: Option<u32>) {
+    use nix::libc;
+    const PROC_UID_ONLY: u32 = 4;
+    let Some(leader) = id.and_then(|pid| i32::try_from(pid).ok()).filter(|&pid| pid > 1) else {
+        return;
+    };
+    // SAFETY: libproc writes at most the specified byte count into the PID buffer.
+    unsafe {
+        if libc::getsid(leader) != leader || libc::getsid(0) == leader {
+            return;
+        }
+        let uid = libc::geteuid();
+        let bytes = libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0);
+        if bytes <= 0 {
+            return;
+        }
+        let width = std::mem::size_of::<libc::pid_t>();
+        let mut pids = vec![0; bytes as usize / width + 32];
+        let count = libc::proc_listpids(
+            PROC_UID_ONLY,
+            uid,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(pids.as_slice()) as i32,
+        )
+        .max(0) as usize / width;
+        for &pid in pids.iter().take(count) {
+            if pid > 1 && pid != leader && libc::getsid(pid) == leader {
+                libc::kill(pid, libc::SIGKILL);
             }
         }
     }
@@ -273,6 +326,7 @@ fn pump(
     child: Arc<Mutex<Option<Process>>>,
     finished: Arc<AtomicBool>,
     channel: Channel<TerminalEvent>,
+    document: Option<Document>,
 ) {
     let mut buffer = [0u8; FRAME];
     // The PTY itself reported the end; otherwise the loop was ended by closing the session.
@@ -297,6 +351,12 @@ fn pump(
             flow.ack(sequence);
             continue;
         };
+        if document.as_ref().is_some_and(Document::revoked) {
+            flow.close();
+        }
+        if flow.closed() {
+            break;
+        }
         if channel
             .send(TerminalEvent::Output {
                 id,
@@ -324,7 +384,9 @@ fn pump(
         .map_or(255, |mut child| stop(&mut child));
 
     finished.store(true, Ordering::Release);
-    let _ = channel.send(TerminalEvent::Exit { code });
+    if !document.as_ref().is_some_and(Document::revoked) {
+        let _ = channel.send(TerminalEvent::Exit { code });
+    }
 }
 
 /// Writes everything or gives up when the PTY stops accepting input.
@@ -366,7 +428,11 @@ fn write_within(writer: &mut Writer, mut data: &[u8], limit: Duration) -> io::Re
 pub struct TerminalState {
     sessions: RwLock<HashMap<u32, Arc<Session>>>,
     next_id: AtomicU32,
-    generation: AtomicU32,
+    generation: Arc<AtomicU32>,
+    document_closed: AtomicBool,
+    retiring: Mutex<Vec<Arc<AtomicBool>>>,
+    // Serializes process creation and registration with generation revocation.
+    launch_gate: Mutex<()>,
 }
 
 impl TerminalState {
@@ -377,15 +443,37 @@ impl TerminalState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Closes every session. Never waits for a process, so the page-load and window
-    /// handlers of the UI thread can call it.
+    fn generation(&self) -> u32 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn check_generation(&self, generation: u32) -> Result<(), String> {
+        if generation != self.generation() || self.document_closed.load(Ordering::Acquire) {
+            return Err("Запуск терминала отменён".into());
+        }
+        Ok(())
+    }
+
+    fn open_in_generation(
+        &self,
+        generation: u32,
+        launch: impl FnOnce(u32) -> Result<Arc<Session>, String>,
+    ) -> Result<u32, String> {
+        let _launch = self.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_generation(generation)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let session = launch(id)?;
+        self.insert(id, session)?;
+        Ok(id)
+    }
+
+    /// Signals the owned processes before returning, with the reaping done separately.
     pub fn invalidate(&self) {
-        let taken = self
-            .sessions
-            .write()
-            .map(|mut sessions| std::mem::take(&mut *sessions))
-            .unwrap_or_default();
+        let _launch = self.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let taken = std::mem::take(
+            &mut *self.sessions.write().unwrap_or_else(|e| e.into_inner()),
+        );
         // Signals are cheap and reach every process even if the app exits first.
         for session in taken.values() {
             session.signal();
@@ -397,11 +485,63 @@ impl TerminalState {
         }
     }
 
+    /// Revoke IPC immediately; process signals and joins belong to a worker.
+    pub fn revoke_document(&self, closing: bool) {
+        if closing {
+            self.document_closed.store(true, Ordering::Release);
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn retire_documents(&self) {
+        let mut retiring = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+        retiring.retain(|finished| !finished.load(Ordering::Acquire));
+        let retired = {
+            let mut active = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            let mut retired = Vec::new();
+            active.retain(|_, session| {
+                if session.document.as_ref().is_some_and(Document::revoked) {
+                    // Signal while holding the registry so App Lock cannot
+                    // miss a process moved out by a concurrent page transition.
+                    session.signal();
+                    retiring.push(session.finished.clone());
+                    retired.push(session.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            retired
+        };
+        drop(retiring);
+        // Keep the session alive until the output thread has reaped its process.
+        for session in retired {
+            while !session.finished.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    pub fn drain_documents(&self) {
+        // Shutdown has already forbidden new launches. Wait for any launch
+        // inside the gate to register or stop its own rejected child.
+        {
+            let _launch = self.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.retire_documents();
+        }
+        let mut retiring = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+        while retiring.iter().any(|finished| !finished.load(Ordering::Acquire)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        retiring.clear();
+    }
+
     fn session(&self, id: u32) -> Result<Arc<Session>, String> {
         self.read()
             .get(&id)
             .cloned()
-            .filter(|s| !s.finished.load(Ordering::Acquire))
+            .filter(|s| !s.finished.load(Ordering::Acquire)
+                && !s.document.as_ref().is_some_and(Document::revoked))
             .ok_or_else(|| "No active terminal".to_string())
     }
 
@@ -423,6 +563,16 @@ impl TerminalState {
             .sessions
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(document) = &session.document {
+            if let Err(error) = self.check_generation(document.generation) {
+                drop(sessions);
+                session.signal();
+                while !session.finished.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return Err(error);
+            }
+        }
         let done: Vec<u32> = sessions
             .iter()
             .filter(|(_, s)| s.finished.load(Ordering::Acquire))
@@ -444,7 +594,7 @@ impl TerminalState {
 
 #[tauri::command]
 pub fn terminal_generation(state: State<'_, TerminalState>) -> u32 {
-    state.generation.load(Ordering::SeqCst)
+    state.generation()
 }
 
 #[tauri::command]
@@ -476,7 +626,7 @@ fn shell_name() -> String {
 
 // Interactive sessions intentionally leave forwarding options from the user's SSH
 // configuration active. Background probes, metrics and SFTP explicitly disable them.
-fn interactive_args() -> &'static [&'static str] {
+pub(crate) fn interactive_args() -> &'static [&'static str] {
     &[
         "-tt",
         "-o",
@@ -545,6 +695,7 @@ fn start(
     master: Box<dyn MasterPty + Send>,
     mut child: Process,
     channel: Channel<TerminalEvent>,
+    document: Option<Document>,
 ) -> Result<Arc<Session>, String> {
     let (reader, writer) = match handles(master.as_ref()) {
         Ok(handles) => handles,
@@ -558,6 +709,7 @@ fn start(
     let finished = Arc::new(AtomicBool::new(false));
     let flow = Arc::new(Flow::default());
     let session = Arc::new(Session {
+        document: document.clone(),
         flow: flow.clone(),
         master: Mutex::new(master),
         writer: Arc::new(tokio::sync::Mutex::new(writer)),
@@ -567,7 +719,7 @@ fn start(
 
     let worker = std::thread::Builder::new()
         .name("terminal-output".into())
-        .spawn(move || pump(id, reader, flow, child, finished, channel));
+        .spawn(move || pump(id, reader, flow, child, finished, channel, document));
     if worker.is_err() {
         // Dropping the session stops its process without blocking.
         return Err("Cannot start the terminal output thread".to_string());
@@ -575,28 +727,9 @@ fn start(
     Ok(session)
 }
 
-/// Opens the PTY, starts the process and takes ownership of it. Blocking: call on a worker thread.
-fn launch(
-    id: u32,
-    kind: Kind,
-    host: &str,
-    cols: u16,
-    rows: u16,
-    channel: Channel<TerminalEvent>,
-) -> Result<Arc<Session>, String> {
-    let pair = native_pty_system()
-        .openpty(size(cols, rows))
-        .map_err(|e| e.to_string())?;
-    let child = pair
-        .slave
-        .spawn_command(command(kind, host))
-        .map_err(|e| e.to_string())?;
-    drop(pair.slave);
-    start(id, pair.master, child, channel)
-}
-
 #[tauri::command]
 pub async fn terminal_open(
+    app: AppHandle,
     state: State<'_, TerminalState>,
     lock: State<'_, crate::applock::AppLock>,
     kind: Option<Kind>,
@@ -607,7 +740,7 @@ pub async fn terminal_open(
     channel: Channel<TerminalEvent>,
 ) -> Result<u32, String> {
     let kind = kind.unwrap_or_default();
-    lock.guard(Instant::now())?;
+    lock.with_unlocked(|| state.check_generation(generation))?;
     if kind == Kind::Ssh && !crate::ssh_runner::valid_alias(&host) {
         return Err("Invalid SSH alias".into());
     }
@@ -616,25 +749,25 @@ pub async fn terminal_open(
             "Открыто слишком много сессий (максимум {MAX_SESSIONS})"
         ));
     }
-    if generation != state.generation.load(Ordering::SeqCst) {
-        return Err("WebView reloaded".into());
-    }
-
-    // Finished sessions are reaped so their ids cannot be reused by accident.
-    let id = state
-        .next_id
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1);
-    let session = tauri::async_runtime::spawn_blocking(move || {
-        launch(id, kind, &host, cols, rows, channel)
+    let dimensions = size(cols, rows);
+    let document = Document { generation, current: state.generation.clone() };
+    let id = tauri::async_runtime::spawn_blocking(move || {
+        let pair = native_pty_system()
+            .openpty(dimensions)
+            .map_err(|e| e.to_string())?;
+        app.state::<TerminalState>()
+            .open_in_generation(generation, move |id| {
+                let child = pair
+                    .slave
+                    .spawn_command(command(kind, &host))
+                    .map_err(|e| e.to_string())?;
+                drop(pair.slave);
+                start(id, pair.master, child, channel, Some(document))
+            })
     })
     .await
     .map_err(|e| e.to_string())??;
-    if generation != state.generation.load(Ordering::SeqCst) {
-        // Dropping stops the process that was just started.
-        return Err("WebView reloaded".into());
-    }
-    state.insert(id, session)?;
+    state.check_generation(generation)?;
     Ok(id)
 }
 
@@ -691,7 +824,7 @@ pub async fn terminal_close(state: State<'_, TerminalState>, id: u32) -> Result<
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nix::{sys::signal::killpg, unistd::Pid};
     use std::sync::mpsc;
@@ -773,7 +906,7 @@ mod tests {
         drop(pair.slave);
         let id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let view = View::default();
-        let session = start(id, pair.master, child, view.channel()).unwrap();
+        let session = start(id, pair.master, child, view.channel(), None).unwrap();
         state.insert(id, session.clone()).unwrap();
         (id, session, view)
     }
@@ -984,6 +1117,166 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_reload_does_not_wait_for_launch_and_rejects_old_output() {
+        let state = Arc::new(TerminalState::default());
+        let generation = state.generation();
+        let make_document = |generation| Document { generation, current: state.generation.clone() };
+        let open = |id, document, cmd, channel| {
+            let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+            let child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+            start(id, pair.master, child, channel, Some(document))
+        };
+        let old = View::default();
+        let old_channel = old.channel();
+        let old_document = make_document(generation);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let launcher = state.clone();
+        let launch = std::thread::spawn(move || {
+            launcher.open_in_generation(generation, |id| {
+                entered.send(()).unwrap();
+                paused.recv().unwrap();
+                open(id, old_document, sh("printf old; exec sleep 30"), old_channel)
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        state.revoke_document(false);
+        assert!(started.elapsed() < Duration::from_millis(150));
+        resume.send(()).unwrap();
+        assert!(launch.join().unwrap().is_err());
+        assert!(old.text().is_empty());
+        assert!(old.exit().is_none());
+
+        let generation = state.generation();
+        let view = View::default();
+        let id = state.open_in_generation(generation, |id| {
+            open(id, make_document(generation), sh("printf fresh; exec sleep 30"), view.channel())
+        }).unwrap();
+        let session = state.session(id).unwrap();
+        view.wire(&session.flow);
+        let pid = pid(&session).unwrap();
+        state.retire_documents();
+        assert!(state.session(id).is_ok());
+        assert!(eventually(Duration::from_secs(2), || view.text().starts_with(b"fresh")));
+        state.revoke_document(true);
+        state.drain_documents();
+        assert!(!alive(pid));
+        assert!(state.session(id).is_err());
+        assert!(state.check_generation(state.generation()).is_err());
+    }
+
+    pub(crate) fn verify_lock_stops_four_ptys(lock: impl FnOnce(&TerminalState)) {
+        let state = Arc::new(TerminalState::default());
+        let mut ssh = CommandBuilder::new("/usr/bin/ssh");
+        for arg in [
+            "-F", "/dev/null", "-o", "ProxyCommand=exec /bin/sleep 30",
+            "-o", "IdentityAgent=none", "-o", "IdentityFile=none", "-o",
+            "UserKnownHostsFile=/dev/null", "fixture.invalid",
+        ] {
+            ssh.arg(arg);
+        }
+        let sessions: Vec<_> = [
+            sh("printf 'ready%08192d' 0; printf 'queued output'; exec sleep 30"),
+            ssh,
+            sh("printf background; exec sleep 30"),
+            sh("printf idle; exec sleep 30"),
+        ]
+        .into_iter()
+        .map(|cmd| open(&state, cmd))
+        .collect();
+        let pids: Vec<_> = sessions
+            .iter()
+            .map(|(_, session, _)| pid(session).unwrap())
+            .collect();
+        assert!(pids.iter().all(|&pid| alive(pid)));
+        assert!(eventually(Duration::from_secs(2), || sessions[0].2.text().starts_with(b"ready")));
+        let before_lock = sessions[0].2.text();
+
+        // Leave the first frame outstanding so the remaining bytes stay in the PTY.
+        lock(&state);
+        sessions[0].1.flow.ack(1);
+        assert!(state.read().is_empty());
+        assert!(eventually(Duration::from_secs(5), || {
+            pids.iter().all(|&pid| !alive(pid))
+                && sessions.iter().all(|(_, session, _)| session.finished.load(Ordering::Acquire))
+        }));
+        assert_eq!(sessions[0].2.text(), before_lock);
+    }
+
+    #[test]
+    fn invalidation_reaps_a_process_started_before_registration_and_rejects_stale_launch() {
+        let state = Arc::new(TerminalState::default());
+        let generation = state.generation();
+        let (started, child_pid) = mpsc::channel();
+        let (complete, wait) = mpsc::channel();
+        let opening = state.clone();
+        let worker = std::thread::spawn(move || {
+            opening.open_in_generation(generation, |id| {
+                let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+                let child = pair.slave.spawn_command(sh("exec sleep 30")).unwrap();
+                drop(pair.slave);
+                started.send(child.process_id().unwrap()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                start(id, pair.master, child, View::default().channel(), None)
+            })
+        });
+        let pid = child_pid.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(alive(pid));
+        assert!(state.read().is_empty());
+        assert!(state.launch_gate.try_lock().is_err());
+
+        let closing = state.clone();
+        let (waiting, close_started) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            waiting.send(()).unwrap();
+            closing.invalidate();
+        });
+        close_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        complete.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        closer.join().unwrap();
+        assert!(state.read().is_empty());
+        assert!(eventually(Duration::from_secs(5), || !alive(pid)));
+        assert!(state.open_in_generation(generation, |_| panic!("old generation spawned")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn invalidation_stops_local_jobs_in_a_separate_process_group() {
+        use nix::unistd::getpgid;
+        let state = Arc::new(TerminalState::default());
+        let mut zsh = CommandBuilder::new("/bin/zsh");
+        zsh.args(["-f", "-m", "-c", "unsetopt bg_nice; /bin/sleep 30 & printf 'JOB:%s\n' $!; wait"]);
+        let (_, session, view) = open(&state, zsh);
+        view.wire(&session.flow);
+        assert!(eventually(Duration::from_secs(5), || {
+            view.text().split_inclusive(|&byte| byte == b'\n')
+                .any(|line| line.starts_with(b"JOB:") && line.ends_with(b"\n"))
+        }));
+        let output = view.text();
+        let text = String::from_utf8_lossy(&output);
+        let child: i32 = text.lines().find_map(|line| line.trim().strip_prefix("JOB:"))
+            .unwrap_or_else(|| panic!("missing local job: {text:?}"))
+            .parse().unwrap();
+        let pgrp = getpgid(Some(Pid::from_raw(child))).unwrap();
+        assert_ne!(pgrp.as_raw() as u32, pid(&session).unwrap());
+        let external = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut external = Reap(external);
+        state.invalidate();
+        assert!(eventually(Duration::from_secs(5), || !alive(pgrp.as_raw() as u32)));
+        assert!(external.0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
     fn too_many_sessions_are_refused_without_stopping_the_running_ones() {
         let state = Arc::new(TerminalState::default());
         let (first, first_session, _) = open(&state, sh("exec sleep 30"));
@@ -994,7 +1287,7 @@ mod tests {
         let pair = native_pty_system().openpty(size(80, 24)).unwrap();
         let child = pair.slave.spawn_command(sh("exec sleep 30")).unwrap();
         drop(pair.slave);
-        let extra = start(999, pair.master, child, View::default().channel()).unwrap();
+        let extra = start(999, pair.master, child, View::default().channel(), None).unwrap();
         let extra_pid = pid(&extra).unwrap();
         assert!(state.insert(999, extra).is_err());
         // The refused process is stopped and the running sessions are untouched.

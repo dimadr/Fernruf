@@ -8,12 +8,10 @@
   import { Button } from '$lib/components/ui/button';
   import { failure, t } from './i18n/index.svelte';
   import { messages } from './i18n/messages';
+  import { confirmationRequest, endpointLabel, type HostReport } from './ssh-tofu';
   import { defaultKeyName, draftErrors, draftValid, emptyDraft, toEntry, type HostDraft } from './new-host';
 
   let { onClose, onSaved }: { onClose: () => void; onSaved: (alias: string) => void } = $props();
-
-  type HostKey = { kind: string; fingerprint: string; line: string };
-  type Report = { status: string; detail: string | null; keys: HostKey[] };
 
   let draft = $state<HostDraft>(emptyDraft());
   let keys = $state<{ path: string; has_public: boolean }[]>([]);
@@ -26,7 +24,7 @@
   let preview = $state('');
   let savedAlias = $state('');
   let saved = $state<{ path: string; backup: string | null } | null>(null);
-  let report = $state<Report | null>(null);
+  let report = $state<HostReport | null>(null);
   let confirming = $state<'save' | 'accept' | null>(null);
   let touched = $state(false);
   // Имя файла ключа следует за алиасом, пока пользователь не ввёл своё.
@@ -115,17 +113,19 @@
   }
 
   async function test() {
-    const result = await run(() => invoke<Report>('ssh_host_test', { alias: savedAlias }));
+    const result = await run(() => invoke<HostReport>('ssh_host_test', { alias: savedAlias }));
     if (!result) return;
     report = result;
     // Неизвестный сервер: отпечатки показываются до того, как ключ попадёт в known_hosts.
-    confirming = result.status === 'hostkey' && result.keys.length ? 'accept' : null;
+    confirming = result.status === 'hostkey' && result.confirmation ? 'accept' : null;
   }
 
   async function accept() {
-    const lines = report?.keys.map(key => key.line) ?? [];
+    const prompt = report?.confirmation;
     confirming = null;
-    const path = await run(() => invoke<string>('ssh_host_accept', { lines }));
+    if (!prompt) return;
+    report = null;
+    const path = await run(() => invoke<string>('ssh_host_accept', confirmationRequest(prompt)));
     if (!path) return;
     message = t('newhost.accepted');
     await test();
@@ -238,11 +238,11 @@
 {:else if confirming === 'accept'}
   <Dialog title={t('newhost.acceptTitle')} label={t('newhost.acceptTitle')} busy={busy} onClose={() => { confirming = null; }}>
     <p>{t('newhost.acceptHint')}</p>
-    <ul class="fingerprints">
-      {#each report?.keys ?? [] as key (key.line)}
-        <li><strong>{key.kind}</strong> <code>{key.fingerprint}</code></li>
-      {/each}
-    </ul>
+    {#if report?.confirmation}
+      {@const prompt = report.confirmation}
+      <p>{endpointLabel(prompt)}</p>
+      <p class="fingerprints"><strong>{prompt.key.kind}</strong> <code>{prompt.key.fingerprint}</code></p>
+    {/if}
     {#snippet footer()}
       <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
       <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</Button>

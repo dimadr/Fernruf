@@ -136,18 +136,21 @@ pub async fn ssh_metrics(
     if !ssh_runner::valid_alias(&host) || !matches!(cadence, 15 | 30 | 60 | 120) {
         return Err("Invalid metrics request".into());
     }
-    let mut result = collect(&host).await;
+    let document = ssh_runner::document()?;
+    let mut result = collect(&document, &host).await;
+    document.check()?;
     let written = state
         .save(host, cadence, result.as_ref().ok().map(|m| m.reading))
         .await;
     if let (Ok(metrics), Err(error)) = (&mut result, written) {
         metrics.history_warning = Some(error);
     }
+    document.check()?;
     result
 }
 
-async fn collect(host: &str) -> Result<Metrics, HostError> {
-    let result = ssh_runner::run(host, PROBE).await?;
+async fn collect(document: &ssh_runner::Document, host: &str) -> Result<Metrics, HostError> {
+    let result = ssh_runner::run_in(document, host, PROBE).await?;
     host_error::check(&result)?;
 
     let text = String::from_utf8_lossy(&result.stdout);

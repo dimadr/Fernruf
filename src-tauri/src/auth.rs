@@ -78,7 +78,7 @@ fn identity_path(raw: &str, config: &str, host: &str, home: &Path) -> Option<Pat
     }
 }
 
-async fn plan(host: &str) -> Result<Unlock, String> {
+async fn plan(document: &ssh_runner::Document, host: &str) -> Result<Unlock, String> {
     if !ssh_runner::valid_alias(host) {
         return Err("Invalid SSH alias".into());
     }
@@ -92,7 +92,7 @@ async fn plan(host: &str) -> Result<Unlock, String> {
         "StrictHostKeyChecking=yes",
         host,
     ]);
-    let result = ssh_runner::bounded(command, Duration::from_secs(20)).await?;
+    let result = ssh_runner::bounded_in(document, command, Duration::from_secs(20)).await?;
     if !result.status.success() {
         return Err("OpenSSH не смог прочитать конфигурацию".into());
     }
@@ -137,7 +137,10 @@ pub async fn ssh_unlock_keys(
     lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<Vec<String>, String> {
     lock.guard(std::time::Instant::now())?;
-    Ok(plan(&host).await?.keys)
+    let document = ssh_runner::document()?;
+    let keys = plan(&document, &host).await?.keys;
+    document.check()?;
+    Ok(keys)
 }
 
 #[tauri::command]
@@ -147,7 +150,8 @@ pub async fn ssh_unlock(
     lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<(), crate::host_error::HostError> {
     lock.guard(std::time::Instant::now())?;
-    let plan = plan(&host).await?;
+    let document = ssh_runner::document()?;
+    let plan = plan(&document, &host).await?;
     if !plan.keys.contains(&key) {
         return Err("IdentityFile изменился".into());
     }
@@ -178,11 +182,11 @@ pub async fn ssh_unlock(
         .args(plan.constraints)
         .arg("--")
         .arg(key);
-    let result = ssh_runner::bounded(command, Duration::from_secs(120)).await?;
+    let result = ssh_runner::bounded_in(&document, command, Duration::from_secs(120)).await?;
     if !result.status.success() {
         return Err("Локальная разблокировка отменена или не удалась".into());
     }
-    crate::probe(host, false).await?;
+    crate::probe(&document, host, false).await?;
     Ok(())
 }
 

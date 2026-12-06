@@ -3,26 +3,29 @@
 //! fresh names, the config is appended to after a backup, and a server key is written to
 //! `known_hosts` only after the user has seen and confirmed its fingerprint.
 use crate::{applock::AppLock, local, process_group::kill_owned, ssh_runner};
+use nix::fcntl::{Flock, FlockArg};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::State;
 
 const PROMPT_LIMIT: Duration = Duration::from_secs(30);
 const KEY_LIMIT: u64 = 16 * 1024;
-const KEY_TYPES: [&str; 4] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa", "rsa-sha2-512"];
+mod tofu;
+pub(crate) use tofu::Confirmations;
+#[cfg(test)]
+pub(crate) use tofu::tests::assert_lock_revocation;
 
 /// A refusal the interface can translate. `detail` names the file or carries the OpenSSH message.
 #[derive(Debug, Serialize)]
@@ -85,23 +88,6 @@ pub struct SavedHost {
     pub path: String,
     pub backup: Option<String>,
     pub block: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HostKey {
-    pub kind: String,
-    pub fingerprint: String,
-    /// The exact `known_hosts` line.
-    pub line: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TestReport {
-    /// `ok`, `hostkey` (unknown server key), `changed` (known key differs),
-    /// `auth`, `unreachable` or `error`.
-    pub status: String,
-    pub detail: Option<String>,
-    pub keys: Vec<HostKey>,
 }
 
 fn home() -> Result<PathBuf, Failure> {
@@ -388,17 +374,13 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     let block = block(entry, home)?;
     let dir = ssh_dir(home, false)?;
     let config = dir.join("config");
-    let (original, mode) = match fs::symlink_metadata(&config) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => (
-            fs::read(&config).map_err(|error| Failure::new("config_read", error.to_string()))?,
-            metadata.permissions().mode() & 0o777,
-        ),
-        Ok(_) => return Err(Failure::new("config_symlink", config.display().to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0o600),
-        Err(error) => return Err(Failure::new("config_read", error.to_string())),
-    };
+    let original = read_config(&config)?;
     let mut defined = aliases(home)?;
-    defined.extend(String::from_utf8_lossy(&original).lines().flat_map(host_line));
+    defined.extend(
+        String::from_utf8_lossy(&original.bytes)
+            .lines()
+            .flat_map(host_line),
+    );
     if defined
         .iter()
         .any(|word| word.eq_ignore_ascii_case(&entry.alias))
@@ -406,7 +388,7 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
         return Err(Failure::new("alias_exists", entry.alias.clone()));
     }
 
-    let mut text = original.clone();
+    let mut text = original.bytes.clone();
     if !text.is_empty() && !text.ends_with(b"\n") {
         text.push(b'\n');
     }
@@ -416,7 +398,7 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     text.extend_from_slice(block.as_bytes());
     text.push(b'\n');
 
-    let backup = replace_config(&dir, &config, &original, &text, mode)?;
+    let backup = replace_config(&dir, &config, &original, &text)?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
@@ -425,44 +407,123 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     })
 }
 
-// Replaces the configuration file. A copy of the previous configuration stays next to it;
-// a reader never sees half a file. Returns the copy.
+#[derive(Default, PartialEq, Eq)]
+struct ConfigSnapshot {
+    bytes: Vec<u8>,
+    identity: Option<(u64, u64)>,
+    mode: u32,
+}
+
+fn read_config(path: &Path) -> Result<ConfigSnapshot, Failure> {
+    let read_error = |error: io::Error| Failure::new("config_read", error.to_string());
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ConfigSnapshot::default());
+        }
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(Failure::new("config_symlink", path.display().to_string()));
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(Failure::new("config_symlink", path.display().to_string()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_error)?;
+    Ok(ConfigSnapshot {
+        bytes,
+        identity: Some((metadata.dev(), metadata.ino())),
+        mode: metadata.permissions().mode() & 0o777,
+    })
+}
+
+fn write_config_file(
+    dir: &Path,
+    prefix: &str,
+    bytes: &[u8],
+    mode: u32,
+    code: &str,
+) -> Result<PathBuf, Failure> {
+    let path = dir.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| Failure::new(code, error.to_string()))?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|_| file.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|_| file.sync_all());
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(Failure::new(code, error.to_string()));
+    }
+    Ok(path)
+}
+
+fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> Result<(), Failure> {
+    if original.identity.is_none() {
+        // Exclusive publication of a new file, even if an editor creates it at this instant.
+        return fs::hard_link(staging, config).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Failure::new("config_changed", config.display().to_string())
+            } else {
+                Failure::new("config_write", error.to_string())
+            }
+        });
+    }
+    if read_config(config)? != *original {
+        return Err(Failure::new("config_changed", config.display().to_string()));
+    }
+    fs::rename(staging, config).map_err(|error| Failure::new("config_write", error.to_string()))
+}
+
+// Returns an independent copy of the previous config. The stable guard
+// serializes Fernruf writers across renames and across application instances.
 fn replace_config(
     dir: &Path,
     config: &Path,
-    original: &[u8],
+    original: &ConfigSnapshot,
     text: &[u8],
-    mode: u32,
 ) -> Result<Option<PathBuf>, Failure> {
-    let backup = (!original.is_empty()).then(|| {
-        dir.join(format!(
-            "config.fernruf-backup-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs())
-        ))
-    });
-    if let Some(backup) = &backup {
-        let mut copy = local::private_file(backup, true)
-            .map_err(|error| Failure::new("backup", error.to_string()))?;
-        copy.write_all(original)
-            .map_err(|error| Failure::new("backup", error.to_string()))?;
-    }
-    let staging = dir.join(format!(".fernruf-config-{}", std::process::id()));
-    let written = (|| {
-        let mut file = local::private_file(&staging, true)
-            .map_err(|error| Failure::new("config_write", error.to_string()))?;
-        file.set_permissions(fs::Permissions::from_mode(mode | 0o600))
-            .map_err(|error| Failure::new("config_write", error.to_string()))?;
-        file.write_all(text)
-            .map_err(|error| Failure::new("config_write", error.to_string()))?;
-        fs::rename(&staging, config).map_err(|error| Failure::new("config_write", error.to_string()))
+    let guard = local::private_file(&dir.join(".fernruf-config.guard"), true)
+        .map_err(|error| Failure::new("config_write", error.to_string()))?;
+    let _guard = Flock::lock(guard, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| Failure::new("config_write", error.to_string()))?;
+    let staging = write_config_file(
+        dir,
+        ".fernruf-config-",
+        text,
+        original.mode | 0o600,
+        "config_write",
+    )?;
+    let mut backup = None;
+    let result = (|| {
+        if !original.bytes.is_empty() {
+            backup = Some(write_config_file(
+                dir,
+                "config.fernruf-backup-",
+                &original.bytes,
+                0o600,
+                "backup",
+            )?);
+        }
+        publish_config(config, &staging, original)
     })();
-    if written.is_err() {
-        let _ = fs::remove_file(&staging);
+    let _ = fs::remove_file(staging);
+    if result.is_err() {
+        if let Some(copy) = &backup {
+            let _ = fs::remove_file(copy);
+        }
     }
-    written?;
-
+    result?;
     Ok(backup)
 }
 
@@ -474,16 +535,8 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     }
     let dir = ssh_dir(home, false)?;
     let config = dir.join("config");
-    let (original, mode) = match fs::symlink_metadata(&config) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => (
-            fs::read(&config).map_err(|error| Failure::new("config_read", error.to_string()))?,
-            metadata.permissions().mode() & 0o777,
-        ),
-        Ok(_) => return Err(Failure::new("config_symlink", config.display().to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0o600),
-        Err(error) => return Err(Failure::new("config_read", error.to_string())),
-    };
-    let text = String::from_utf8_lossy(&original).into_owned();
+    let original = read_config(&config)?;
+    let text = String::from_utf8_lossy(&original.bytes).into_owned();
     let lines: Vec<&str> = text.lines().collect();
     // A block runs from its `Host` line up to the next `Host` or `Match` line.
     let starts_block = |line: &str| {
@@ -541,7 +594,7 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     if !text.is_empty() {
         text.push('\n');
     }
-    let backup = replace_config(&dir, &config, &original, text.as_bytes(), mode)?;
+    let backup = replace_config(&dir, &config, &original, text.as_bytes())?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
@@ -590,194 +643,6 @@ fn first_message(stderr: &str) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(|line| line.chars().take(240).collect())
-}
-
-/// A `host keytype base64` line, as `ssh-keyscan` prints it.
-fn known_hosts_line(line: &str) -> Option<(String, String)> {
-    let mut words = line.split_whitespace();
-    let host = words.next()?;
-    let kind = words.next()?;
-    let key = words.next()?;
-    let valid = !host.is_empty()
-        && host.len() <= 255
-        && host.bytes().all(|b| b.is_ascii_graphic())
-        && KEY_TYPES.contains(&kind)
-        && (64..=8192).contains(&key.len())
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-        && words.next().is_none();
-    valid.then(|| (host.to_string(), kind.to_string()))
-}
-
-/// The keys a server presents, with the fingerprints OpenSSH prints for them.
-fn server_keys(hostname: &str, port: u16) -> Vec<HostKey> {
-    let Ok(scan) = std::process::Command::new("/usr/bin/ssh-keyscan")
-        .args(["-T", "5", "-p", &port.to_string()])
-        .arg(hostname)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&scan.stdout)
-        .lines()
-        .filter(|line| known_hosts_line(line).is_some())
-        .filter_map(|line| {
-            let Ok(printed) = std::process::Command::new("/usr/bin/ssh-keygen")
-                .args(["-l", "-f", "-"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .and_then(|mut child| {
-                    child
-                        .stdin
-                        .take()
-                        .map(|mut stdin| stdin.write_all(format!("{line}\n").as_bytes()))
-                        .unwrap_or(Ok(()))?;
-                    child.wait_with_output()
-                })
-            else {
-                return None;
-            };
-            // `256 SHA256:… host (ED25519)`
-            let text = String::from_utf8_lossy(&printed.stdout).into_owned();
-            let mut words = text.split_whitespace();
-            let _bits = words.next()?;
-            let fingerprint = words.next()?;
-            let kind = text.rsplit_once('(')?.1.trim_end_matches(')').to_string();
-            Some(HostKey {
-                kind,
-                fingerprint: fingerprint.to_string(),
-                line: line.trim_end().to_string(),
-            })
-        })
-        .take(8)
-        .collect()
-}
-
-fn accept(home: &Path, lines: &[String]) -> Result<PathBuf, Failure> {
-    let dir = ssh_dir(home, true)?;
-    let path = dir.join("known_hosts");
-    let mut checked = Vec::new();
-    for line in lines.iter().take(16) {
-        let (host, kind) =
-            known_hosts_line(line).ok_or_else(|| Failure::new("hostkey", String::new()))?;
-        checked.push((host, kind, line.trim_end().to_string()));
-    }
-    if checked.is_empty() {
-        return Err(Failure::new("hostkey", String::new()));
-    }
-    let mut existing = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => fs::read_to_string(&path)
-            .map_err(|error| Failure::new("known_hosts", error.to_string()))?,
-        Ok(_) => return Err(Failure::new("known_hosts", path.display().to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(Failure::new("known_hosts", error.to_string())),
-    };
-    let write = |file: &mut fs::File, text: &str| {
-        file.seek(SeekFrom::End(0))
-            .and_then(|_| file.write_all(text.as_bytes()))
-            .map_err(|error| Failure::new("known_hosts", error.to_string()))
-    };
-    let mut file = local::private_file(&path, true)
-        .map_err(|error| Failure::new("known_hosts", error.to_string()))?;
-    for (host, kind, line) in checked {
-        // The same host and key type is never listed twice.
-        let listed = existing.lines().any(|old| {
-            let mut words = old.split_whitespace();
-            words.next() == Some(host.as_str()) && words.next() == Some(kind.as_str())
-        });
-        if listed {
-            continue;
-        }
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            write(&mut file, "\n")?;
-            existing.push('\n');
-        }
-        write(&mut file, &format!("{line}\n"))?;
-        existing.push_str(&line);
-        existing.push('\n');
-    }
-    file.flush()
-        .map_err(|error| Failure::new("known_hosts", error.to_string()))?;
-    Ok(path)
-}
-
-fn test(alias: &str) -> Result<TestReport, Failure> {
-    if !ssh_runner::valid_alias(alias) {
-        return Err(Failure::new("alias", alias.to_string()));
-    }
-    let mut command = tokio::process::Command::new("/usr/bin/ssh");
-    command.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ForwardX11=no",
-        "-o",
-        "PermitLocalCommand=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "LogLevel=ERROR",
-        alias,
-        "true",
-    ]);
-    // The test never forwards anything and never prompts: it cannot touch the user's ports.
-    let output = tauri::async_runtime::block_on(ssh_runner::bounded(command, Duration::from_secs(25)));
-    let stderr = output
-        .as_ref()
-        .map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
-        .unwrap_or_default();
-    if let Ok(output) = &output {
-        if output.status.success() {
-            return Ok(TestReport {
-                status: "ok".into(),
-                detail: None,
-                keys: Vec::new(),
-            });
-        }
-    }
-    let status = match &output {
-        Ok(_) => classify(&stderr).to_string(),
-        Err(detail) if detail.contains("timed out") => "unreachable".into(),
-        Err(_) => "error".into(),
-    };
-    let keys = if status == "hostkey" {
-        crate::ssh_config::details(alias)
-            .ok()
-            .map(|details| server_keys(&details.hostname, details.port.unwrap_or(22)))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    // The changed-key banner hides the reason: show the line that names it.
-    let detail = match &output {
-        Ok(_) if status == "changed" => stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| line.contains("has changed"))
-            .map(String::from)
-            .or_else(|| first_message(&stderr)),
-        Ok(_) => first_message(&stderr),
-        Err(detail) => Some(detail.clone()),
-    };
-    Ok(TestReport {
-        status,
-        detail,
-        keys,
-    })
 }
 
 /// Private keys OpenSSH would use, the local agent and the local user name.
@@ -835,22 +700,60 @@ pub async fn ssh_host_remove(lock: State<'_, AppLock>, alias: String) -> Result<
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
 
-#[tauri::command]
-pub async fn ssh_host_test(lock: State<'_, AppLock>, alias: String) -> Result<TestReport, Failure> {
-    lock.guard(std::time::Instant::now())
-        .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || test(&alias))
-        .await
-        .map_err(|error| Failure::new("internal", error.to_string()))?
+fn unlocked<T>(
+    lock: &AppLock,
+    action: impl FnOnce(u64) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    lock.with_unlocked_epoch(|epoch| Ok(action(epoch)))
+        .map_err(|detail| Failure::new("locked", detail))?
 }
 
 #[tauri::command]
-pub async fn ssh_host_accept(lock: State<'_, AppLock>, lines: Vec<String>) -> Result<String, Failure> {
-    lock.guard(std::time::Instant::now())
-        .map_err(|detail| Failure::new("locked", detail))?;
+pub async fn ssh_host_test(
+    app: tauri::AppHandle,
+    alias: String,
+    verify_only: Option<bool>,
+) -> Result<tofu::TestReport, Failure> {
+    use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
-        home()
-            .and_then(|home| accept(&home, &lines))
+        let lock = app.state::<AppLock>();
+        let epoch = unlocked(&lock, Ok)?;
+        let ssh = tofu::OpenSsh::default();
+        let checked = ssh.verify(&home()?, &alias)?;
+        let report = unlocked(&lock, |current| {
+            if current != epoch {
+                return Err(tofu::stale());
+            }
+            app.state::<Confirmations>().report(checked, epoch, Instant::now())
+        })?;
+        if report.status == "ok" && verify_only != Some(true) {
+            let result = ssh.test_connection(&alias)?;
+            return unlocked(&lock, |current| {
+                if current != epoch {
+                    return Err(tofu::stale());
+                }
+                Ok(result)
+            });
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|error| Failure::new("internal", error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn ssh_host_accept(
+    app: tauri::AppHandle,
+    confirmation: tofu::ConfirmationInput,
+) -> Result<String, Failure> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let lock = app.state::<AppLock>();
+        let confirmations = app.state::<Confirmations>();
+        let pending = unlocked(&lock, |epoch| confirmations.take(confirmation, epoch, Instant::now()))?;
+        let original_home = home()?;
+        let checked = tofu::OpenSsh::default().recheck(&original_home, &pending)?;
+        unlocked(&lock, |epoch| confirmations.commit(&original_home, pending, checked, epoch, Instant::now()))
             .map(|path| path.display().to_string())
     })
     .await
@@ -991,6 +894,61 @@ mod tests {
     }
 
     #[test]
+    fn config_staging_and_backups_do_not_reuse_old_files() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let config = dir.join("config");
+        let abandoned = dir.join(format!(".fernruf-config-{}", std::process::id()));
+        let initial = b"Host old\n    HostName long-name.example\n";
+        fs::write(&abandoned, initial.repeat(50)).unwrap();
+        fs::write(&config, initial).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let first = replace_config(&dir, &config, &read_config(&config).unwrap(), b"Host a\n")
+            .unwrap()
+            .unwrap();
+        let second = replace_config(&dir, &config, &read_config(&config).unwrap(), b"Host b\n")
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), initial);
+        assert_eq!(fs::read(&second).unwrap(), b"Host a\n");
+        assert_eq!(fs::read(&config).unwrap(), b"Host b\n");
+        assert_eq!(fs::read(&abandoned).unwrap(), initial.repeat(50));
+        assert_eq!(mode(&config), 0o640);
+        assert_eq!(mode(&first), 0o600);
+        assert_eq!(mode(&second), 0o600);
+    }
+
+    #[test]
+    fn config_publication_rejects_an_editor_change_after_staging() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let config = dir.join("config");
+        let missing = read_config(&config).unwrap();
+        fs::write(&config, b"Host original\n").unwrap();
+        let original = read_config(&config).unwrap();
+        let staging = write_config_file(
+            &dir,
+            ".fernruf-config-",
+            b"Host fernruf\n",
+            0o600,
+            "config_write",
+        )
+        .unwrap();
+        fs::write(&config, b"Host edited\n").unwrap();
+        for snapshot in [&original, &missing] {
+            assert_eq!(
+                publish_config(&config, &staging, snapshot)
+                    .unwrap_err()
+                    .code,
+                "config_changed"
+            );
+            assert_eq!(fs::read(&config).unwrap(), b"Host edited\n");
+        }
+    }
+
+    #[test]
     fn a_missing_config_is_created_and_a_symlinked_one_is_refused() {
         let f = Fixture::new();
         let config = f.0.join(".ssh/config");
@@ -1002,31 +960,6 @@ mod tests {
         let other = Fixture::new();
         std::os::unix::fs::symlink(&config, other.0.join(".ssh/config")).unwrap();
         assert_eq!(save(&other.0, &entry("x")).unwrap_err().code, "config_symlink");
-    }
-
-    #[test]
-    fn server_keys_are_accepted_only_in_known_hosts_format_and_listed_once() {
-        let line = "[db.invalid]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExample";
-        assert!(known_hosts_line(line).is_some());
-        for bad in [
-            "",
-            "db.invalid madeupkey AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExample",
-            "db.invalid ssh-ed25519 short",
-            "db.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExample extra",
-            "db.invalid ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExample; rm -rf /",
-        ] {
-            assert!(known_hosts_line(bad).is_none(), "{bad}");
-        }
-        let f = Fixture::new();
-        let path = accept(&f.0, &[line.into()]).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{line}\n"));
-        accept(&f.0, &[line.into()]).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{line}\n"));
-        fs::write(&path, "other.invalid ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExample").unwrap();
-        accept(&f.0, &[line.into()]).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.lines().count() == 2 && text.ends_with('\n'));
-        assert_eq!(accept(&f.0, &["garbage".into()]).unwrap_err().code, "hostkey");
     }
 
     #[test]

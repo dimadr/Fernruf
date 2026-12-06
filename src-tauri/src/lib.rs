@@ -6,6 +6,7 @@ mod history;
 #[cfg(unix)]
 mod host_setup;
 mod host_error;
+mod lifecycle;
 mod local;
 mod metrics;
 mod process_group;
@@ -28,17 +29,21 @@ async fn ssh_probe(
     lock: tauri::State<'_, applock::AppLock>,
 ) -> Result<String, host_error::HostError> {
     lock.guard(std::time::Instant::now())?;
-    probe(host, metrics).await
+    probe(&ssh_runner::document()?, host, metrics).await
 }
 
-async fn probe(host: String, metrics: bool) -> Result<String, host_error::HostError> {
+async fn probe(
+    document: &ssh_runner::Document,
+    host: String,
+    metrics: bool,
+) -> Result<String, host_error::HostError> {
     let remote = if metrics {
         "echo __BEGIN__; hostname; uptime; free -m; df -h /; echo __END__"
     } else {
         "echo __BEGIN__; hostname; echo __END__"
     };
 
-    let result = ssh_runner::run(&host, remote).await?;
+    let result = ssh_runner::run_in(document, &host, remote).await?;
 
     host_error::check(&result)?;
 
@@ -66,6 +71,8 @@ pub fn run() {
             app.manage(sync::Service::at(data_dir));
             #[cfg(unix)]
             app.manage(backup::Backup::default());
+            #[cfg(unix)]
+            app.manage(host_setup::Confirmations::default());
             app.manage(applock::AppLock::new());
             applock::spawn_watcher(app.handle().clone());
             if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), app.path().app_data_dir()) {
@@ -73,36 +80,26 @@ pub fn run() {
             }
             Ok(())
         })
+        .manage(lifecycle::Lifecycle::default())
         .manage(terminal::TerminalState::default())
         .on_page_load(|webview, payload| {
             if webview.label() == "main"
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
             {
-                #[cfg(unix)]
-                webview.state::<sftp::Manager>().invalidate(false);
-                webview.state::<terminal::TerminalState>().invalidate();
-                #[cfg(unix)]
-                webview.state::<sync::Service>().invalidate(false);
-                #[cfg(unix)]
-                webview.state::<backup::Backup>().clear();
-                ssh_runner::stop_requests(false);
+                lifecycle::document_ended(webview.app_handle(), false);
             }
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let Ok(dir) = window.app_handle().path().app_data_dir() {
-                    window_geometry::remember(window, event, &dir);
+                match event {
+                    tauri::WindowEvent::Resized(_) => {
+                        if let Ok(dir) = window.app_handle().path().app_data_dir() {
+                            window_geometry::remember(window, event, &dir);
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => lifecycle::document_ended(window.app_handle(), true),
+                    _ => {}
                 }
-            }
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                #[cfg(unix)]
-                window.state::<sftp::Manager>().invalidate(true);
-                window.state::<terminal::TerminalState>().invalidate();
-                #[cfg(unix)]
-                window.state::<sync::Service>().invalidate(true);
-                #[cfg(unix)]
-                window.state::<backup::Backup>().clear();
-                ssh_runner::stop_requests(true);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -173,13 +170,5 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("Application error")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                #[cfg(unix)]
-                app.state::<sftp::Manager>().invalidate(true);
-                #[cfg(unix)]
-                app.state::<sync::Service>().invalidate(true);
-                ssh_runner::stop_requests(true);
-            }
-        });
+        .run(lifecycle::run_event);
 }

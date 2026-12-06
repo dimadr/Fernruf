@@ -21,6 +21,7 @@
     state_token: string | null;
     enabled: boolean; configured: boolean; host: string; port: number; username: string;
     remote_path: string; device_id: string; passphrase_cached: boolean;
+    new_passphrase_minimum: number;
     last_success: number | null; last_revision: number | null; last_error: string | null;
     conflicts: Conflict[]; state: SyncedState;
   };
@@ -94,7 +95,14 @@
   let username = $state('');
   let remotePath = $state('');
   let passphrase = $state('');
+  let changingPassphrase = $state(false);
+  let newPassphrase = $state('');
+  let confirmPassphrase = $state('');
   let status = $state<SyncStatus>();
+  const passphraseMinimum = $derived(status?.new_passphrase_minimum);
+  const canChangePassphrase = $derived(passphraseMinimum !== undefined
+    && [...newPassphrase].length >= passphraseMinimum
+    && newPassphrase === confirmPassphrase);
   let message = $state('');
   let error = $state('');
   let loaded = $state(false);
@@ -162,6 +170,7 @@
       status = await invoke<SyncStatus>('sync_save_config', { config: config(), expected: saved(status!) });
       fill(status);
       passphrase = '';
+      clearPassphraseChange();
       message = t(status.enabled ? 'settings.syncEnabled' : 'settings.saved');
     } catch (e) { error = String(e); }
     finally { busy = false; }
@@ -179,7 +188,7 @@
     finally { busy = false; }
   }
 
-  async function syncNow() {
+  async function syncNow(changePassphrase = false) {
     busy = true; error = ''; message = '';
     try {
       if (!status || dirty || !dashboard.ready || dashboard.pendingWorkspaces || backupBusy) return;
@@ -188,22 +197,42 @@
         if (!viewConflict) message = t('settings.restored');
         return;
       }
-      await publish(status);
+      if (changePassphrase && !canChangePassphrase) return;
+      await publish(status, changePassphrase ? newPassphrase : null);
     } catch (e) {
       error = String(e);
       await reload();
     } finally { busy = false; }
   }
 
-  async function publish(previous: SyncStatus) {
-    const args = {local: local(), passphrase: passphrase || null,
+  function clearPassphraseChange() {
+    changingPassphrase = false;
+    newPassphrase = '';
+    confirmPassphrase = '';
+  }
+
+  async function publish(previous: SyncStatus, replacement: string | null = null) {
+    const args = {local: local(), passphrase: passphrase || null, newPassphrase: replacement,
       config: saved(previous), stateToken: previous.state_token};
     passphrase = '';
+    if (replacement !== null) clearPassphraseChange();
     const outcome = await invoke<SyncOutcome>('sync_now', args);
     status = outcome.status;
+    if (replacement !== null) {
+      message = t('settings.passphraseChanged');
+      return;
+    }
     apply(status.state, status.state_token, false, undefined, args.local.workspaces);
     message = t(outcome.published ? 'settings.published' : 'settings.notPublished');
     if (status.conflicts.length) message += '. ' + t('settings.conflictsCount', { count: status.conflicts.length });
+  }
+
+  function syncError(text: string) {
+    if (text === 'sync_new_passphrase_too_short' && passphraseMinimum !== undefined) {
+      return t('settings.newPassphraseMinimum', { count: passphraseMinimum });
+    }
+    if (text === 'sync_rotation_container_missing') return t('settings.rotationContainerMissing');
+    return backend(text);
   }
 
   async function resolve(conflict: Conflict, useRemote: boolean) {
@@ -225,6 +254,7 @@
     try {
       await invoke('sync_forget_passphrase');
       passphrase = '';
+      clearPassphraseChange();
       if (status) status = { ...status, passphrase_cached: false };
       message = t('settings.forgotten');
     } catch (e) { error = String(e); }
@@ -487,7 +517,30 @@
       <label class="wide">{t('settings.passphrase')}
         <input disabled={busy} type="password" bind:value={passphrase} autocomplete="new-password" spellcheck="false"
           placeholder={status?.passphrase_cached ? t('settings.passphraseCached') : t('settings.passphraseEnter')} />
+        {#if passphraseMinimum !== undefined}
+          <small>{t('settings.newPassphraseMinimum', { count: passphraseMinimum })}</small>
+        {/if}
       </label>
+      {#if status?.enabled && !dirty}
+        <label class="wide">
+          <span class="check">
+            <input disabled={busy} type="checkbox" checked={changingPassphrase}
+              onchange={(event) => {
+                if (event.currentTarget.checked) changingPassphrase = true;
+                else clearPassphraseChange();
+              }} />
+            {t('settings.changePassphrase')}
+          </span>
+        </label>
+        {#if changingPassphrase}
+          <label>{t('settings.newPassphrase')}
+            <input disabled={busy} type="password" bind:value={newPassphrase} autocomplete="new-password" spellcheck="false" />
+          </label>
+          <label>{t('settings.confirmNewPassphrase')}
+            <input disabled={busy} type="password" bind:value={confirmPassphrase} autocomplete="new-password" spellcheck="false" />
+          </label>
+        {/if}
+      {/if}
     </div>
 
     <div class="note">
@@ -501,9 +554,15 @@
     <div class="actions">
       <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !host || !username || !remotePath} onclick={test}>{t('settings.test')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !loaded} onclick={save}>{t('app.save')}</Button>
-      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={syncNow}>
-        {busy ? t('app.working') : t('settings.syncNow')}
-      </Button>
+      {#if changingPassphrase && status?.enabled && !dirty}
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || viewConflict || !dashboard.ready || !canChangePassphrase} onclick={() => syncNow(true)}>
+          {busy ? t('app.working') : t('settings.changePassphrase')}
+        </Button>
+      {:else}
+        <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || viewConflict || dirty || !status?.enabled || !dashboard.ready} onclick={() => syncNow()}>
+          {busy ? t('app.working') : t('settings.syncNow')}
+        </Button>
+      {/if}
       {#if status?.passphrase_cached}
         <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy} onclick={forget}>{t('settings.forget')}</Button>
       {/if}
@@ -517,7 +576,7 @@
       </div>
     {/if}
     {#if message}<p class="ok" role="status">{message}</p>{/if}
-    {#if error}<p class="error" role="alert">{backend(error)}</p>{/if}
+    {#if error}<p class="error" role="alert">{syncError(error)}</p>{/if}
 
     <dl class="summary">
       <dt>{t('settings.lastSync')}</dt><dd>{when(status?.last_success)}</dd>

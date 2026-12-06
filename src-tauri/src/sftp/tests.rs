@@ -338,6 +338,71 @@ fn remote_non_utf8_names_never_alias_displayed_files() {
 }
 
 #[test]
+fn closing_panel_cancels_and_reaps_delayed_sftp_negotiation() {
+    check(async {
+        let temp = Temp::new();
+        let marker = temp.0.join("pid");
+        let (stop, receiver) = watch::channel(false);
+        let (answer, answers) = mpsc::channel(1);
+        let state = Manager(Mutex::new(Panel {
+            host: Some("fixture".into()),
+            active: Some(Active {
+                op: 1,
+                stop,
+                answer,
+            }),
+            ..Panel::default()
+        }));
+        let permit = SLOTS.try_acquire().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"printf "%s" "$$" > "$1"; exec /bin/sleep 30"#,
+            "fixture",
+        ]);
+        command.arg(&marker);
+        let request = request(Side::Remote, &temp.0.to_string_lossy(), Action::List);
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            let mut job = Job {
+                stop: receiver,
+                answers,
+                notify: Box::new(|_| panic!("cancelled operation reported progress")),
+                partial: None,
+                visited: 0,
+                ticket: 0,
+                last_update: Instant::now(),
+            };
+            perform(Some(command), request, &mut job).await
+        });
+        let pid = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(text) = fs::read_to_string(&marker) {
+                    if let Ok(pid) = text.parse::<i32>() {
+                        break nix::unistd::Pid::from_raw(pid);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let started = Instant::now();
+        state.invalidate(true);
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(state.0.lock().unwrap().closing);
+        assert!(state.0.lock().unwrap().active.is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), worker)
+                .await??
+                .is_err()
+        );
+        assert!(nix::sys::signal::kill(pid, None).is_err());
+        state.drain().await;
+        Ok(())
+    });
+}
+
+#[test]
 fn transport_requests_only_the_subsystem_with_agent_and_host_key_checks() {
     let cmd = ssh("sample-host").unwrap();
     let command = cmd.as_std();

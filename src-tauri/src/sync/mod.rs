@@ -20,7 +20,11 @@ use store::{LocalData, Store, SyncConfig};
 use transport::{RemoteConfig, SftpRemote, Transport};
 
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX_PASSPHRASE: usize = 1024;
+const NEW_PASSPHRASE_MINIMUM: usize = 16;
+const SHORT_PASSPHRASE: &str = "sync_new_passphrase_too_short";
+const MISSING_ROTATION_CONTAINER: &str = "sync_rotation_container_missing";
 
 fn now() -> i64 {
     SystemTime::now()
@@ -40,6 +44,7 @@ pub struct SyncStatus {
     pub remote_path: String,
     pub device_id: String,
     pub passphrase_cached: bool,
+    pub new_passphrase_minimum: usize,
     pub last_success: Option<i64>,
     pub last_revision: Option<u64>,
     pub last_error: Option<String>,
@@ -133,11 +138,18 @@ impl Service {
         }
         self.clear_passphrase();
         self.lifecycle.send_replace(());
-        if close {
-            tauri::async_runtime::block_on(async {
-                let _drained = self.slot.acquire().await;
-            });
+    }
+
+    pub async fn drain(&self) {
+        let _drained = self.slot.acquire().await;
+    }
+
+    fn document(&self) -> Result<tokio::sync::watch::Receiver<()>, String> {
+        let stop = self.lifecycle.subscribe();
+        if self.closing.load(Ordering::Acquire) {
+            return Err("Приложение закрывается".into());
         }
+        Ok(stop)
     }
     fn status(&self, data: &LocalData) -> SyncStatus {
         status(
@@ -154,23 +166,33 @@ fn check_view(data: &LocalData, config: &SyncConfig, token: &Option<String>) -> 
     }
     Ok(())
 }
+fn current(stop: &tokio::sync::watch::Receiver<()>) -> Result<(), String> {
+    if stop.has_changed().unwrap_or(true) {
+        return Err("Операция прервана при смене страницы".into());
+    }
+    Ok(())
+}
+
 async fn network<T>(
     stop: &mut tokio::sync::watch::Receiver<()>,
     work: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
-    use futures_util::future::{Either, select};
-    match select(
-        Box::pin(stop.changed()),
-        Box::pin(tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            work,
-        )),
-    )
-    .await
-    {
-        Either::Left(_) => Err("Операция прервана при закрытии окна".into()),
-        Either::Right((result, _)) => result.map_err(|_| "Истекло время операции SFTP")?,
+    current(stop)?;
+    // Wait with a clone so the caller still sees revocation after this returns.
+    let mut cancellation = stop.clone();
+    tokio::select! {
+        biased;
+        _ = cancellation.changed() => Err("Операция прервана при смене страницы".into()),
+        result = tokio::time::timeout(std::time::Duration::from_secs(120), work) => {
+            result.map_err(|_| "Истекло время операции SFTP")?
+        }
     }
+}
+
+async fn release(work: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    tokio::time::timeout(RELEASE_TIMEOUT, work)
+        .await
+        .map_err(|_| "Истекло время освобождения блокировки SFTP")?
 }
 fn valid_passphrase(passphrase: &str) -> Result<(), String> {
     if passphrase.is_empty() {
@@ -180,6 +202,34 @@ fn valid_passphrase(passphrase: &str) -> Result<(), String> {
         return Err("Парольная фраза слишком длинная".into());
     }
     Ok(())
+}
+
+fn validate_new_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.chars().count() < NEW_PASSPHRASE_MINIMUM {
+        return Err(SHORT_PASSPHRASE.into());
+    }
+    valid_passphrase(passphrase)
+}
+
+struct Passphrases {
+    current: Secret,
+    replacement: Option<Secret>,
+}
+
+impl Passphrases {
+    fn new(current: Secret, replacement: Option<Zeroizing<String>>) -> Result<Self, String> {
+        if let Some(new) = &replacement {
+            validate_new_passphrase(new)?;
+        }
+        Ok(Self {
+            current,
+            replacement: replacement.map(Arc::new),
+        })
+    }
+
+    fn after_success(&self) -> Secret {
+        self.replacement.as_ref().unwrap_or(&self.current).clone()
+    }
 }
 
 fn status(data: &LocalData, passphrase_cached: bool) -> SyncStatus {
@@ -193,6 +243,7 @@ fn status(data: &LocalData, passphrase_cached: bool) -> SyncStatus {
         remote_path: data.config.remote_path.clone(),
         device_id: data.device_id.clone(),
         passphrase_cached,
+        new_passphrase_minimum: NEW_PASSPHRASE_MINIMUM,
         last_success: data.last_success,
         last_revision: data.last_revision,
         last_error: data.last_error.clone(),
@@ -206,7 +257,7 @@ async fn execute(
     remote: &mut Transport,
     mut data: LocalData,
     input: LocalStateInput,
-    passphrase: Secret,
+    passphrases: Passphrases,
     now: i64,
     stop: &mut tokio::sync::watch::Receiver<()>,
 ) -> Result<SyncOutcome, String> {
@@ -214,7 +265,9 @@ async fn execute(
         return Err("Синхронизация отключена".into());
     }
     data.config.validate()?;
-    import_local(&mut data.records, input, now)?;
+    if passphrases.replacement.is_none() {
+        import_local(&mut data.records, input, now)?;
+    }
 
     let path = data.config.remote_path.clone();
     let target = serde_json::to_string(&(
@@ -226,34 +279,37 @@ async fn execute(
     .map_err(|e| e.to_string())?;
     let intent = format!("sync.lock.{}", model::stable_id("target", &target));
     if let Some(old) = store.lock_intent(intent.clone()).await? {
-        remote.recover_lock(&path, &old).await?;
+        network(stop, remote.recover_lock(&path, &old)).await?;
     }
     let token = Uuid::new_v4().to_string();
     store
         .set_lock_intent(intent.clone(), Some(token.clone()))
         .await?;
-    remote.acquire_lock(&path, &token, LOCK_WAIT).await?;
-    let result = run(store, remote, data, passphrase, now, &path, stop).await;
-    let released = remote.release_lock(&path, &token).await;
-    released?;
+    // If acquisition is interrupted, only the persisted token can prove what
+    // happened. On an acknowledged acquire the worker owns release regardless
+    // of cancellation, clearing the intent only after positive confirmation.
+    network(stop, remote.acquire_lock(&path, &token, LOCK_WAIT)).await?;
+    let result = run(store, remote, data, passphrases, now, &path, &token, stop).await;
+    release(remote.release_lock(&path, &token)).await?;
     store.set_lock_intent(intent, None).await?;
-    let outcome = result?;
-    Ok(outcome)
+    current(stop)?;
+    result
 }
 
 async fn run(
     store: &Store,
     remote: &mut Transport,
     mut data: LocalData,
-    passphrase: Secret,
+    passphrases: Passphrases,
     now: i64,
     path: &str,
+    token: &str,
     stop: &mut tokio::sync::watch::Receiver<()>,
 ) -> Result<SyncOutcome, String> {
     let bytes = network(stop, remote.read(path)).await?;
     let remote_payload = match bytes {
         Some(bytes) => {
-            let key = passphrase.clone();
+            let key = passphrases.current.clone();
             Some(
                 tokio::task::spawn_blocking(move || crypto::open(key.as_bytes(), &bytes))
                     .await
@@ -262,6 +318,14 @@ async fn run(
         }
         None => None,
     };
+    if let Some(replacement) = passphrases.replacement {
+        let payload = remote_payload.ok_or(MISSING_ROTATION_CONTAINER)?;
+        publish_payload(remote, path, token, payload, replacement, stop).await?;
+        return Ok(SyncOutcome {
+            published: true,
+            status: status(&data, true),
+        });
+    }
     // A restore can replay a valid AEAD ciphertext. Divergent values must be
     // resolved explicitly even if the local record still equals its previous base.
     if remote_payload
@@ -299,17 +363,16 @@ async fn run(
     };
 
     if published {
+        if remote_payload.is_none() {
+            validate_new_passphrase(&passphrases.current)?;
+        }
         let payload = Payload::new(
             revision.expect("published revision"),
             now,
             &data.device_id,
             output.values().cloned(),
         );
-        let container =
-            tokio::task::spawn_blocking(move || crypto::seal(passphrase.as_bytes(), &payload))
-                .await
-                .map_err(|e| e.to_string())??;
-        network(stop, remote.write_atomic(path, &container)).await?;
+        publish_payload(remote, path, token, payload, passphrases.current, stop).await?;
         // The common base advances only after the server accepted the new container.
         // Conflicting records keep their old base until the user makes an explicit choice.
         for (id, record) in &output {
@@ -322,6 +385,7 @@ async fn run(
         }
     }
 
+    current(stop)?;
     data.records = records;
     data.conflicts = std::mem::take(&mut conflicts);
     data.last_success = Some(now);
@@ -333,6 +397,21 @@ async fn run(
         published,
         status: status(&data, true),
     })
+}
+
+async fn publish_payload(
+    remote: &mut Transport,
+    path: &str,
+    token: &str,
+    payload: Payload,
+    passphrase: Secret,
+    stop: &mut tokio::sync::watch::Receiver<()>,
+) -> Result<(), String> {
+    let container =
+        tokio::task::spawn_blocking(move || crypto::seal(passphrase.as_bytes(), &payload))
+            .await
+            .map_err(|e| e.to_string())??;
+    network(stop, remote.write_atomic(path, token, &container)).await
 }
 
 async fn connect(config: &SyncConfig) -> Result<SftpRemote, String> {
@@ -350,7 +429,9 @@ pub async fn sync_status(
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncStatus, String> {
     lock.guard(std::time::Instant::now())?;
+    let stop = service.document()?;
     let data = service.store()?.load().await?;
+    current(&stop)?;
     Ok(service.status(&data))
 }
 
@@ -362,6 +443,7 @@ pub async fn sync_save_config(
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncStatus, String> {
     lock.guard(std::time::Instant::now())?;
+    let stop = service.document()?;
     let mut config = config;
     config.host = config.host.trim().to_owned();
     config.username = config.username.trim().to_owned();
@@ -378,8 +460,10 @@ pub async fn sync_save_config(
     if !config.enabled || !previous.same_target(&config) {
         service.clear_passphrase();
     }
+    current(&stop)?;
     store.save_settings(config).await?;
     let data = store.load().await?;
+    current(&stop)?;
     Ok(service.status(&data))
 }
 
@@ -389,6 +473,7 @@ pub async fn sync_forget_passphrase(
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<(), String> {
     lock.guard(std::time::Instant::now())?;
+    service.document()?;
     service.clear_passphrase();
     Ok(())
 }
@@ -405,11 +490,12 @@ pub async fn sync_test_connection(
     config.username = config.username.trim().to_owned();
     config.remote_path = config.remote_path.trim().to_owned();
     config.validate()?;
-    let mut stop = service.lifecycle.subscribe();
+    let mut stop = service.document()?;
     let _operation = service.operation()?;
-    let mut transport = Transport::Sftp(connect(&config).await?);
+    let mut transport = Transport::Sftp(network(&mut stop, connect(&config)).await?);
     let info = network(&mut stop, transport.test(&config.remote_path)).await;
     let _ = transport.close().await;
+    current(&stop)?;
     let info = info?;
     Ok(TestResult {
         container_exists: info.container_size.is_some(),
@@ -419,16 +505,46 @@ pub async fn sync_test_connection(
 
 #[tauri::command]
 pub async fn sync_now(
+    app: tauri::AppHandle,
     service: State<'_, Service>,
     local: LocalStateInput,
     passphrase: Option<String>,
+    new_passphrase: Option<String>,
     config: SyncConfig,
     state_token: Option<String>,
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncOutcome, String> {
     lock.guard(std::time::Instant::now())?;
-    let supplied = passphrase.map(Zeroizing::new);
-    let mut stop = service.lifecycle.subscribe();
+    let stop = service.document()?;
+    // The operation owns its permit, transport, and release even if the IPC
+    // receiver is destroyed. Shutdown waits for that permit or relies on intent.
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager;
+        sync_now_in(
+            &app.state::<Service>(),
+            local,
+            passphrase.map(Zeroizing::new),
+            new_passphrase.map(Zeroizing::new),
+            config,
+            state_token,
+            stop,
+        )
+        .await
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn sync_now_in(
+    service: &Service,
+    local: LocalStateInput,
+    supplied: Option<Zeroizing<String>>,
+    replacement: Option<Zeroizing<String>>,
+    config: SyncConfig,
+    state_token: Option<String>,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<SyncOutcome, String> {
+    current(&stop)?;
     let _operation = service.operation()?;
     let store = service.store()?;
     let generation = service.secrets.lock().unwrap().generation;
@@ -450,9 +566,12 @@ pub async fn sync_now(
         };
         secret
     };
-    let mut remote = match connect(&config).await {
+    let passphrases = Passphrases::new(secret, replacement)?;
+    let cached = passphrases.after_success();
+    let mut remote = match network(&mut stop, connect(&config)).await {
         Ok(remote) => Transport::Sftp(remote),
         Err(error) => {
+            current(&stop)?;
             let _ = store
                 .save_error("Не удалось подключиться к SFTP-серверу".into())
                 .await;
@@ -464,18 +583,27 @@ pub async fn sync_now(
         &mut remote,
         data,
         local,
-        secret.clone(),
+        passphrases,
         now(),
         &mut stop,
     )
     .await;
     let _ = remote.close().await;
+    current(&stop)?;
     match result {
         Ok(mut outcome) => {
             let mut cache = service.secrets.lock().unwrap();
-            cache.remember(generation, &config, secret);
+            cache.remember(generation, &config, cached);
             outcome.status.passphrase_cached = cache.get(&config).is_some();
             Ok(outcome)
+        }
+        Err(error)
+            if matches!(
+                error.as_str(),
+                SHORT_PASSPHRASE | MISSING_ROTATION_CONTAINER
+            ) =>
+        {
+            Err(error)
         }
         Err(error) => {
             let _ = store
@@ -498,6 +626,7 @@ pub async fn sync_resolve_conflict(
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncStatus, String> {
     lock.guard(std::time::Instant::now())?;
+    let stop = service.document()?;
     let store = service.store()?;
     let _operation = service.operation()?;
     let before = store.load().await?;
@@ -505,8 +634,10 @@ pub async fn sync_resolve_conflict(
     if !config.enabled {
         return Err("Синхронизация отключена".into());
     }
+    current(&stop)?;
     store.resolve(id, use_remote, now()).await?;
     let data = store.load().await?;
+    current(&stop)?;
     Ok(service.status(&data))
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::sync::model::{GroupInput, ProfileInput, Record, SCHEMA_VERSION};
-use crate::sync::transport::LocalRemote;
+use crate::sync::transport::{LocalRemote, LockFault};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -94,11 +94,125 @@ async fn sync(
         remote,
         data,
         state,
-        Arc::new(Zeroizing::new(passphrase.into())),
+        Passphrases::new(Arc::new(Zeroizing::new(passphrase.into())), None).unwrap(),
         now,
         &mut stop,
     )
     .await
+}
+
+#[test]
+fn minimum_applies_to_creation_and_rotation_but_not_legacy_containers() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        let store = store(&temp, "device", &path).await;
+        let mut remote = local();
+        let input = || input(&[("sample", None)], json!({}));
+        let short = "é".repeat(NEW_PASSPHRASE_MINIMUM - 1);
+        let allowed = "𐐷".repeat(NEW_PASSPHRASE_MINIMUM);
+        assert_eq!(
+            sync(&store, &mut remote, input(), &short, 10)
+                .await
+                .unwrap_err(),
+            SHORT_PASSPHRASE
+        );
+        assert!(!path.exists());
+        assert!(store.load().await.unwrap().state_token.is_none());
+        let (_tx, mut stop) = tokio::sync::watch::channel(());
+        let cannot_rotate = execute(
+            &store,
+            &mut remote,
+            store.load().await.unwrap(),
+            input(),
+            Passphrases::new(
+                Arc::new(Zeroizing::new(short.clone())),
+                Some(Zeroizing::new(allowed.clone())),
+            )
+            .unwrap(),
+            11,
+            &mut stop,
+        )
+        .await;
+        assert_eq!(cannot_rotate.unwrap_err(), MISSING_ROTATION_CONTAINER);
+        assert!(!path.exists());
+        assert!(
+            sync(&store, &mut remote, input(), &allowed, 11)
+                .await
+                .unwrap()
+                .published
+        );
+        let published = fs::read(&path).unwrap();
+        assert!(crypto::open(allowed.as_bytes(), &published).is_ok());
+        assert!(
+            sync(&store, &mut remote, input(), "wrong", 12)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), published);
+
+        // A container produced before the policy continues to open and accept ordinary changes.
+        let legacy_path = temp.file("legacy.bin");
+        let legacy = self::store(&temp, "legacy", &legacy_path).await;
+        let payload = Payload::new(1, 1, &Uuid::new_v4().to_string(), []);
+        fs::write(&legacy_path, crypto::seal(b"legacy", &payload).unwrap()).unwrap();
+        let change = sync(&legacy, &mut remote, input(), "legacy", 13)
+            .await
+            .unwrap();
+        assert!(change.published);
+        let before = fs::read(&legacy_path).unwrap();
+        let local_before = legacy.load().await.unwrap().state_token;
+        let old = Arc::new(Zeroizing::new("legacy".to_string()));
+        assert!(
+            matches!(Passphrases::new(old.clone(), Some(Zeroizing::new(short))), Err(error) if error == SHORT_PASSPHRASE)
+        );
+        assert_eq!(fs::read(&legacy_path).unwrap(), before);
+
+        let mut failing = Transport::Local(LocalRemote {
+            fail_write: true,
+            ..Default::default()
+        });
+        let cannot_publish = execute(
+            &legacy,
+            &mut failing,
+            legacy.load().await.unwrap(),
+            input(),
+            Passphrases::new(old.clone(), Some(Zeroizing::new(allowed.clone()))).unwrap(),
+            14,
+            &mut stop,
+        )
+        .await;
+        assert!(cannot_publish.is_err());
+        assert_eq!(fs::read(&legacy_path).unwrap(), before);
+        for (old, accepted) in [
+            (Arc::new(Zeroizing::new("wrong".to_string())), false),
+            (old, true),
+        ] {
+            let change = execute(
+                &legacy,
+                &mut remote,
+                legacy.load().await.unwrap(),
+                input(),
+                Passphrases::new(old, Some(Zeroizing::new(allowed.clone()))).unwrap(),
+                14,
+                &mut stop,
+            )
+            .await;
+            assert_eq!(change.is_ok(), accepted);
+            if !accepted {
+                assert_eq!(fs::read(&legacy_path).unwrap(), before);
+            }
+        }
+        let after = fs::read(&legacy_path).unwrap();
+        assert!(crypto::open(b"legacy", &after).is_err());
+        let before = crypto::open(b"legacy", &before).unwrap();
+        let after = crypto::open(allowed.as_bytes(), &after).unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+        assert_eq!(legacy.load().await.unwrap().state_token, local_before);
+    });
 }
 
 fn local() -> Transport {
@@ -429,36 +543,296 @@ fn locks_exclude_other_clients_even_with_old_timestamps() {
         let temp = Temp::new();
         let path = temp.file("sync.bin");
         let path = path.to_str().unwrap();
+        let lock = temp.file("sync.bin.lock");
+        let owner = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
         let mut transport = local();
         transport
-            .acquire_lock(path, "owner-1", Duration::from_secs(1))
+            .acquire_lock(path, &owner, Duration::ZERO)
+            .await
+            .unwrap();
+        transport
+            .acquire_lock(path, &owner, Duration::ZERO)
             .await
             .unwrap();
         assert!(
             transport
-                .acquire_lock(path, "owner-2", Duration::ZERO)
+                .acquire_lock(path, &other, Duration::ZERO)
                 .await
                 .is_err()
         );
-        assert!(transport.release_lock(path, "owner-2").await.is_err());
-        assert!(temp.file("sync.bin.lock/owner-1").is_file());
-        transport.release_lock(path, "owner-1").await.unwrap();
-        fs::write(temp.file("sync.bin.lock"), b"legacy-owner").unwrap();
+        let marker = fs::read(&lock).unwrap();
+        transport.release_lock(path, &other).await.unwrap();
+        transport.recover_lock(path, &other).await.unwrap();
+        assert_eq!(fs::read(&lock).unwrap(), marker);
+        transport.release_lock(path, &owner).await.unwrap();
+        transport.release_lock(path, &owner).await.unwrap();
+
+        fs::write(&lock, b"legacy-owner").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::open(temp.file("sync.bin.lock"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        fs::File::open(&lock).unwrap().set_modified(old).unwrap();
         assert!(
             transport
-                .acquire_lock(path, "owner-3", Duration::ZERO)
+                .acquire_lock(path, &other, Duration::ZERO)
                 .await
                 .is_err()
         );
-        assert_eq!(
-            fs::read(temp.file("sync.bin.lock")).unwrap(),
-            b"legacy-owner"
+        transport.recover_lock(path, &other).await.unwrap();
+        assert_eq!(fs::read(&lock).unwrap(), b"legacy-owner");
+        fs::remove_file(&lock).unwrap();
+
+        // A pre-upgrade lock with no marker cannot be attributed safely.
+        fs::create_dir(&lock).unwrap();
+        transport.recover_lock(path, &owner).await.unwrap();
+        transport.recover_lock(path, &owner).await.unwrap();
+        assert!(
+            transport
+                .acquire_lock(path, &other, Duration::ZERO)
+                .await
+                .is_err()
         );
+        assert!(lock.is_dir());
+    });
+}
+
+#[test]
+fn legacy_rmdir_failure_cannot_block_a_new_owner() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        let lock = temp.dir("sync.bin.lock");
+        let owner = Uuid::new_v4().to_string();
+        fs::write(lock.join(&owner), []).unwrap();
+        fs::write(&path, b"published container").unwrap();
+        let path = path.to_str().unwrap();
+        let mut first = Transport::Local(LocalRemote {
+            fault: Some(LockFault::LegacyRmdir),
+            ..LocalRemote::default()
+        });
+        assert!(first.release_lock(path, &owner).await.is_err());
+        assert!(!lock.exists());
+        let retired = temp.file(&format!("sync.bin.lock.released-{owner}"));
+        assert!(retired.is_dir());
+        assert!(!retired.join(&owner).exists());
+
+        let mut second = local();
+        let next = Uuid::new_v4().to_string();
+        second
+            .acquire_lock(path, &next, Duration::ZERO)
+            .await
+            .unwrap();
+        let marker = fs::read(&lock).unwrap();
+        for _ in 0..2 {
+            first.recover_lock(path, &owner).await.unwrap();
+        }
+        assert_eq!(fs::read(&lock).unwrap(), marker);
+        assert!(retired.is_dir());
+        assert_eq!(fs::read(path).unwrap(), b"published container");
+        second.release_lock(path, &next).await.unwrap();
+    });
+}
+
+#[test]
+fn same_token_can_retry_when_marker_write_was_interrupted() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        let path = path.to_str().unwrap();
+        let owner = Uuid::new_v4().to_string();
+        let mut transport = Transport::Local(LocalRemote {
+            fault: Some(LockFault::MarkerWrite),
+            ..LocalRemote::default()
+        });
+        assert!(
+            transport
+                .acquire_lock(path, &owner, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        transport
+            .acquire_lock(path, &owner, Duration::ZERO)
+            .await
+            .unwrap();
+        transport.release_lock(path, &owner).await.unwrap();
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn durable_intent_survives_lock_request_failures_and_recovery_is_repeatable() {
+    check(async {
+        for fault in [
+            LockFault::BeforeAcquire,
+            LockFault::MarkerWrite,
+            LockFault::AcquireReply,
+            LockFault::ReleaseReply,
+        ] {
+            let temp = Temp::new();
+            let path = temp.file("sync.bin");
+            let store = store(&temp, "device", &path).await;
+            let cfg = store.load().await.unwrap().config;
+            let target =
+                serde_json::to_string(&(&cfg.host, cfg.port, &cfg.username, &cfg.remote_path))
+                    .unwrap();
+            let intent = format!("sync.lock.{}", model::stable_id("target", &target));
+            let input = || input(&[("test-host", None)], json!({}));
+            sync(&store, &mut local(), input(), "fixture test phrase", 10)
+                .await
+                .unwrap();
+            let published = fs::read(&path).unwrap();
+            let release_reply_lost = fault == LockFault::ReleaseReply;
+            let mut first = Transport::Local(LocalRemote {
+                fault: Some(fault),
+                ..LocalRemote::default()
+            });
+            assert!(
+                sync(&store, &mut first, input(), "fixture test phrase", 11)
+                    .await
+                    .is_err()
+            );
+            let owner = store.lock_intent(intent.clone()).await.unwrap().unwrap();
+            let path = path.to_str().unwrap();
+            let foreign = Uuid::new_v4().to_string();
+            let mut second = local();
+            if release_reply_lost {
+                second
+                    .acquire_lock(path, &foreign, Duration::ZERO)
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                first.recover_lock(path, &owner).await.unwrap();
+            }
+            if release_reply_lost {
+                assert!(
+                    first
+                        .acquire_lock(path, &owner, Duration::ZERO)
+                        .await
+                        .is_err()
+                );
+                second.release_lock(path, &foreign).await.unwrap();
+            }
+            sync(&store, &mut second, input(), "fixture test phrase", 12)
+                .await
+                .unwrap();
+            assert!(store.lock_intent(intent).await.unwrap().is_none());
+            assert_eq!(fs::read(path).unwrap(), published);
+        }
+    });
+}
+
+#[test]
+fn cancelled_sync_releases_or_leaves_recoverable_intent() {
+    check(async {
+        for close in [false, true] {
+            let temp = Temp::new();
+            let path = temp.file("sync.bin");
+            let service = Service::at(Ok(temp.dir("service")));
+            let store = service.store().unwrap();
+            let cfg = config(&path);
+            store.save_settings(cfg.clone()).await.unwrap();
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let mut remote = Transport::Local(LocalRemote {
+                hold_read: Some(entered),
+                fault: close.then_some(LockFault::ReleaseReply),
+                ..LocalRemote::default()
+            });
+            let mut stop = service.document().unwrap();
+            let mut run = Box::pin(async {
+                let _operation = service.operation().unwrap();
+                execute(
+                    store,
+                    &mut remote,
+                    store.load().await.unwrap(),
+                    input(&[], json!({})),
+                    Passphrases::new(Arc::new(Zeroizing::new("fixture test phrase".into())), None).unwrap(),
+                    10,
+                    &mut stop,
+                )
+                .await
+            });
+            tokio::select! {
+                result = &mut run => panic!("sync completed before cancellation: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(2), waiting) => result.unwrap().unwrap(),
+            }
+            let started = std::time::Instant::now();
+            service.invalidate(close);
+            assert!(started.elapsed() < Duration::from_millis(150));
+            assert_eq!(service.document().is_err(), close);
+            assert!(run.await.is_err());
+            assert!(current(&stop).is_err());
+            service.drain().await;
+            let target =
+                serde_json::to_string(&(&cfg.host, cfg.port, &cfg.username, &cfg.remote_path))
+                    .unwrap();
+            let intent = format!("sync.lock.{}", model::stable_id("target", &target));
+            let pending = store.lock_intent(intent.clone()).await.unwrap();
+            assert_eq!(pending.is_some(), close);
+            assert!(!temp.file("sync.bin.lock").exists());
+            assert!(!path.exists());
+            if let Some(token) = pending {
+                let path = path.to_str().unwrap();
+                remote.recover_lock(path, &token).await.unwrap();
+                remote.recover_lock(path, &token).await.unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn release_deadline_leaves_a_lock_the_next_operation_can_recover() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        let store = store(&temp, "device", &path).await;
+        let mut transport = Transport::Local(LocalRemote {
+            hold_release: true,
+            ..LocalRemote::default()
+        });
+        let result = tokio::time::timeout(
+            RELEASE_TIMEOUT + Duration::from_secs(5),
+            sync(&store, &mut transport, input(&[], json!({})), "fixture test phrase", 10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "Истекло время освобождения блокировки SFTP"
+        );
+        assert!(temp.file("sync.bin.lock").is_file());
+        assert!(
+            sync(&store, &mut transport, input(&[], json!({})), "fixture test phrase", 11)
+                .await
+                .is_ok()
+        );
+        assert!(!temp.file("sync.bin.lock").exists());
+    });
+}
+
+#[test]
+fn recovery_fences_late_acquire_and_late_publication() {
+    check(async {
+        let temp = Temp::new();
+        let path = temp.file("sync.bin");
+        fs::write(&path, b"published container").unwrap();
+        let path = path.to_str().unwrap();
+        let lock = temp.file("sync.bin.lock");
+        let owner = Uuid::new_v4().to_string();
+        let marker = temp.file(&format!("sync.bin.lock.owner-{owner}"));
+        let stage = temp.file(&format!("sync.bin.tmp-{owner}"));
+        fs::write(&marker, format!("fernruf-sync-lock:{owner}")).unwrap();
+        let mut transport = local();
+        transport.recover_lock(path, &owner).await.unwrap();
+        assert!(fs::hard_link(&marker, &lock).is_err());
+        transport
+            .acquire_lock(path, &owner, Duration::ZERO)
+            .await
+            .unwrap();
+        fs::write(&stage, b"late publication").unwrap();
+        transport.recover_lock(path, &owner).await.unwrap();
+        transport.recover_lock(path, &owner).await.unwrap();
+        assert!(fs::rename(stage, path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"published container");
     });
 }
 
@@ -476,27 +850,40 @@ fn real_sftp_server_round_trip_and_atomic_replace() {
         .expect("system OpenSSH sftp-server");
         let path = temp.file("sync.bin");
         let path = path.to_str().unwrap();
-        let mut command = Command::new(server);
-        command.arg("-d").arg(&temp.0);
-        let mut transport = Transport::Sftp(SftpRemote::spawn_for_test(command).await.unwrap());
-
-        assert_eq!(transport.read(path).await.unwrap(), None);
-        transport
-            .write_atomic(path, b"first encrypted container")
+        let connect = || {
+            let mut command = Command::new(server);
+            command.arg("-d").arg(&temp.0);
+            async move { Transport::Sftp(SftpRemote::spawn_for_test(command).await.unwrap()) }
+        };
+        let mut transport = connect().await;
+        let mut second = connect().await;
+        let owner = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        let (first, next) = tokio::join!(
+            transport.acquire_lock(path, &owner, Duration::ZERO),
+            second.acquire_lock(path, &other, Duration::ZERO),
+        );
+        assert_ne!(first.is_ok(), next.is_ok());
+        let (winner, token) = if first.is_ok() {
+            (&mut transport, &owner)
+        } else {
+            (&mut second, &other)
+        };
+        assert_eq!(winner.read(path).await.unwrap(), None);
+        winner
+            .write_atomic(path, token, b"first encrypted container")
             .await
             .unwrap();
         assert_eq!(
-            transport.read(path).await.unwrap().unwrap(),
+            winner.read(path).await.unwrap().unwrap(),
             b"first encrypted container"
         );
-        transport.write_atomic(path, b"second").await.unwrap();
-        assert_eq!(transport.read(path).await.unwrap().unwrap(), b"second");
-        transport
-            .acquire_lock(path, "real-owner", Duration::from_secs(1))
-            .await
-            .unwrap();
-        transport.release_lock(path, "real-owner").await.unwrap();
+        winner.write_atomic(path, token, b"second").await.unwrap();
+        assert_eq!(winner.read(path).await.unwrap().unwrap(), b"second");
+        winner.release_lock(path, token).await.unwrap();
+        winner.recover_lock(path, token).await.unwrap();
         assert!(!temp.file("sync.bin.lock").exists());
+        second.close().await.unwrap();
         let info = transport.test(path).await.unwrap();
         assert_eq!(info.container_size, Some(6));
         transport.close().await.unwrap();
@@ -549,7 +936,7 @@ fn old_window_cannot_submit_after_commit_and_local_lock_survives_reopen() {
             &a,
             &mut local(),
             input(&[("local", None)], json!({})),
-            "fixture",
+            "fixture test phrase",
             10,
         )
         .await
@@ -585,10 +972,8 @@ fn recovery_after_owner_crash_only_reclaims_its_own_marker() {
             .await
             .unwrap();
         let mut transport = local();
-        transport
-            .acquire_lock(path.to_str().unwrap(), &id, Duration::ZERO)
-            .await
-            .unwrap();
+        let lock = temp.dir("sync.bin.lock");
+        fs::write(lock.join(&id), []).unwrap();
         transport
             .recover_lock(path.to_str().unwrap(), &Uuid::new_v4().to_string())
             .await
@@ -600,7 +985,7 @@ fn recovery_after_owner_crash_only_reclaims_its_own_marker() {
             &reopened,
             &mut transport,
             input(&[], json!({})),
-            "fixture",
+            "fixture test phrase",
             12,
         )
         .await
@@ -650,7 +1035,7 @@ fn authenticated_rollback_preserves_newer_local_value_until_resolution() {
             &db,
             &mut transport,
             input(&[], json!({"theme":"dark"})),
-            "fixture",
+            "fixture test phrase",
             10,
         )
         .await
@@ -660,7 +1045,7 @@ fn authenticated_rollback_preserves_newer_local_value_until_resolution() {
             &db,
             &mut transport,
             input(&[], json!({"theme":"light"})),
-            "fixture",
+            "fixture test phrase",
             11,
         )
         .await
@@ -670,7 +1055,7 @@ fn authenticated_rollback_preserves_newer_local_value_until_resolution() {
             &db,
             &mut transport,
             input(&[], json!({"theme":"light"})),
-            "fixture",
+            "fixture test phrase",
             12,
         )
         .await
@@ -685,7 +1070,7 @@ fn authenticated_rollback_preserves_newer_local_value_until_resolution() {
             &db,
             &mut transport,
             input(&[], json!({"theme":"light"})),
-            "fixture",
+            "fixture test phrase",
             14,
         )
         .await

@@ -38,6 +38,25 @@ export function mountedWorkspaceTabs(state: Workspaces): Tab[] {
     .sort((a, b) => a.id - b.id);
 }
 
+// A stopped PTY becomes a saved tab. Keep pane IDs, ratios, selection and ownership.
+export function stopWorkspaceTerminals(state: Workspaces): Workspaces {
+  return {
+    ...state,
+    items: state.items.map(workspace => {
+      const { tabs } = workspace;
+      if (tabs.order.every(id => tabs.byId[id].state === 'idle')) return workspace;
+      const byId = { ...tabs.byId };
+      for (const id of tabs.order) {
+        const tab = byId[id];
+        if (tab.state !== 'idle') {
+          byId[id] = { ...tab, state: 'idle', exitCode: null, forwardingWarning: null };
+        }
+      }
+      return { ...workspace, tabs: { ...tabs, byId } };
+    })
+  };
+}
+
 export const workspaceTabCount = (state: Workspaces): number =>
   state.items.reduce((count, item) => count + item.tabs.order.length, 0);
 

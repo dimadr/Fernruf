@@ -8,7 +8,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::State;
@@ -1007,9 +1010,12 @@ fn stage_relative(
     Ok(())
 }
 
-fn commit_staged(staged: &mut [StagedFile], fail_after: Option<usize>) -> Result<(), String> {
+fn commit_staged(
+    staged: &mut [StagedFile],
+    mut should_fail: impl FnMut(usize) -> bool,
+) -> Result<(), String> {
     for (index, entry) in staged.iter_mut().enumerate() {
-        if fail_after == Some(index) {
+        if should_fail(index) {
             return Err(format!("Не удалось записать {}", entry.path));
         }
         if fs::symlink_metadata(&entry.target)
@@ -1071,7 +1077,7 @@ fn import(
         selection,
         overwrite_config,
         overwrite_keys,
-        None,
+        |_| false,
     )
 }
 
@@ -1081,7 +1087,7 @@ fn import_inner(
     selection: &ImportSelection,
     overwrite_config: bool,
     overwrite_keys: bool,
-    fail_after: Option<usize>,
+    should_fail: impl FnMut(usize) -> bool,
 ) -> Result<ImportResult, String> {
     archive.validate()?;
     let home = home.canonicalize().map_err(|error| error.to_string())?;
@@ -1218,7 +1224,7 @@ fn import_inner(
         let failures = rollback(&mut staged, &created);
         return Err(rollback_error(error, &failures));
     }
-    if let Err(error) = commit_staged(&mut staged, fail_after) {
+    if let Err(error) = commit_staged(&mut staged, should_fail) {
         let failures = rollback(&mut staged, &created);
         return Err(rollback_error(error, &failures));
     }
@@ -1284,35 +1290,223 @@ fn import_inner(
     })
 }
 
+const CLOSED: u64 = 1 << 63;
+const REVOKED_PREVIEW: &str = "Предпросмотр архива устарел. Выберите архив снова";
+
 struct Pending {
+    generation: u64,
     token: String,
     at: Instant,
     archive: Archive,
 }
 
-#[derive(Default)]
-pub struct Backup {
+#[derive(Default, Clone)]
+pub struct Backup(Arc<BackupState>);
+
+struct BackupState {
+    generation: AtomicU64,
     pending: Mutex<Option<Pending>>,
+    writes: tokio::sync::Semaphore,
+}
+
+impl Default for BackupState {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::default(),
+            pending: Mutex::default(),
+            writes: tokio::sync::Semaphore::new(1),
+        }
+    }
 }
 
 impl Backup {
     pub fn clear(&self) {
-        if let Ok(mut pending) = self.pending.lock() {
-            *pending = None;
+        self.invalidate(false);
+    }
+
+    pub fn invalidate(&self, closing: bool) {
+        if closing {
+            self.0.generation.fetch_or(CLOSED, Ordering::AcqRel);
+        } else {
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
         }
+        let state = self.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Moving out the archive keeps zeroization outside the state mutex.
+            let revoked = state.0.pending.lock().ok().and_then(|mut pending| {
+                let current = state.0.generation.load(Ordering::Acquire);
+                if pending.as_ref().is_some_and(|p| p.generation != current) {
+                    return pending.take();
+                }
+                None
+            });
+            drop(revoked);
+        });
+    }
+
+    pub async fn drain(&self) {
+        let _writes = self.0.writes.acquire().await;
+    }
+
+    fn generation(&self) -> Result<u64, String> {
+        let generation = self.0.generation.load(Ordering::Acquire);
+        if generation & CLOSED != 0 {
+            return Err(REVOKED_PREVIEW.into());
+        }
+        Ok(generation)
+    }
+
+    fn check(&self, generation: u64) -> Result<(), String> {
+        if self.0.generation.load(Ordering::Acquire) != generation {
+            return Err(REVOKED_PREVIEW.into());
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        generation: u64,
+        archive: Archive,
+        mut preview: Preview,
+    ) -> Result<Preview, String> {
+        let token = Uuid::new_v4().to_string();
+        preview.token = token.clone();
+        let previous = {
+            let mut pending = self
+                .0
+                .pending
+                .lock()
+                .map_err(|_| "Состояние архива недоступно")?;
+            self.check(generation)?;
+            pending.replace(Pending {
+                generation,
+                token,
+                at: Instant::now(),
+                archive,
+            })
+        };
+        drop(previous);
+        self.check(generation)?;
+        Ok(preview)
+    }
+
+    fn take(&self, generation: u64, token: &str) -> Result<Pending, String> {
+        let mut pending = self
+            .0
+            .pending
+            .lock()
+            .map_err(|_| "Состояние архива недоступно")?;
+        self.check(generation)?;
+        let current = pending
+            .as_ref()
+            .ok_or("Сначала выберите и проверьте архив")?;
+        if current.generation != generation
+            || current.token != token
+            || current.at.elapsed() > PREVIEW_TTL
+        {
+            return Err(REVOKED_PREVIEW.into());
+        }
+        Ok(pending.take().expect("checked pending archive"))
+    }
+
+    fn restore(&self, previous: Pending) {
+        if let Ok(mut pending) = self.0.pending.lock() {
+            if pending.is_none() && self.check(previous.generation).is_ok() {
+                *pending = Some(previous);
+            }
+        }
+    }
+
+    async fn prepare_preview(
+        &self,
+        generation: u64,
+        read: impl FnOnce() -> Result<(Archive, Preview), String> + Send + 'static,
+    ) -> Result<Preview, String> {
+        let (archive, preview) = tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|error| error.to_string())??;
+        self.publish(generation, archive, preview)
+    }
+
+    async fn import(
+        &self,
+        generation: u64,
+        token: String,
+        work: impl FnOnce(&Archive) -> Result<ImportResult, String> + Send + 'static,
+    ) -> Result<ImportResult, String> {
+        let state = self.clone();
+        // Keep ownership through commit or rollback even if IPC is dropped.
+        tauri::async_runtime::spawn(async move {
+            let _slot = state.0.writes.acquire().await.map_err(|e| e.to_string())?;
+            let pending = state.take(generation, &token)?;
+            let (pending, result) = tokio::task::spawn_blocking(move || {
+                let result = work(&pending.archive);
+                (pending, result)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if result.is_err() {
+                state.restore(pending);
+            }
+            state.check(generation)?;
+            result
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
 #[tauri::command]
 pub async fn backup_export(
+    state: State<'_, Backup>,
     request: ExportRequest,
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<ExportResult, String> {
+    let generation = state.generation()?;
     lock.guard(Instant::now())?;
     let home = home()?;
-    tokio::task::spawn_blocking(move || export(&home, request))
-        .await
-        .map_err(|error| error.to_string())?
+    let state = (*state).clone();
+    tauri::async_runtime::spawn(async move {
+        let _slot = state.0.writes.acquire().await.map_err(|e| e.to_string())?;
+        state.check(generation)?;
+        let result = tokio::task::spawn_blocking(move || export(&home, request))
+            .await
+            .map_err(|error| error.to_string())?;
+        state.check(generation)?;
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn read_preview(home: &Path, path: &str, passphrase: &str) -> Result<(Archive, Preview), String> {
+    let raw = path.trim();
+    let path = if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    if !path.is_absolute() {
+        return Err("Укажите абсолютный путь к архиву".into());
+    }
+    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Архив должен быть обычным файлом".into());
+    }
+    if metadata.len() > MAX_ARCHIVE as u64 {
+        return Err("Архив слишком велик".into());
+    }
+    let file = open_nofollow(&path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ARCHIVE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_ARCHIVE {
+        return Err("Архив слишком велик".into());
+    }
+    let archive = open(passphrase, &bytes)?;
+    let result = preview(home, &archive)?;
+    Ok((archive, result))
 }
 
 #[tauri::command]
@@ -1322,51 +1516,12 @@ pub async fn backup_preview(
     passphrase: String,
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<Preview, String> {
+    let generation = state.generation()?;
     lock.guard(Instant::now())?;
     valid_passphrase(&passphrase)?;
-    let bytes = {
-        let raw = path.trim();
-        let path = if let Some(rest) = raw.strip_prefix("~/") {
-            home()?.join(rest)
-        } else {
-            PathBuf::from(raw)
-        };
-        if !path.is_absolute() {
-            return Err("Укажите абсолютный путь к архиву".into());
-        }
-        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err("Архив должен быть обычным файлом".into());
-        }
-        if metadata.len() > MAX_ARCHIVE as u64 {
-            return Err("Архив слишком велик".into());
-        }
-        let file = open_nofollow(&path).map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(MAX_ARCHIVE as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() > MAX_ARCHIVE {
-            return Err("Архив слишком велик".into());
-        }
-        bytes
-    };
-    let archive = tokio::task::spawn_blocking(move || open(&passphrase, &bytes))
+    state
+        .prepare_preview(generation, move || read_preview(&home()?, &path, &passphrase))
         .await
-        .map_err(|error| error.to_string())??;
-    let home = home()?;
-    let mut preview = preview(&home, &archive)?;
-    let token = Uuid::new_v4().to_string();
-    preview.token = token.clone();
-    *state
-        .pending
-        .lock()
-        .map_err(|_| "Состояние архива недоступно")? = Some(Pending {
-        token,
-        at: Instant::now(),
-        archive,
-    });
-    Ok(preview)
 }
 
 #[tauri::command]
@@ -1378,27 +1533,14 @@ pub async fn backup_import(
     overwrite_keys: bool,
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<ImportResult, String> {
+    let generation = state.generation()?;
     lock.guard(Instant::now())?;
     let home = home()?;
-    let mut pending = state
-        .pending
-        .lock()
-        .map_err(|_| "Состояние архива недоступно")?;
-    let current = pending
-        .as_ref()
-        .ok_or("Сначала выберите и проверьте архив")?;
-    if current.token != token || current.at.elapsed() > PREVIEW_TTL {
-        return Err("Предпросмотр архива устарел. Выберите архив снова".into());
-    }
-    let result = import(
-        &home,
-        &current.archive,
-        &selection,
-        overwrite_config,
-        overwrite_keys,
-    )?;
-    *pending = None;
-    Ok(result)
+    state
+        .import(generation, token, move |archive| {
+            import(&home, archive, &selection, overwrite_config, overwrite_keys)
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -1493,6 +1635,241 @@ mod tests {
                 Vec::new()
             },
         }
+    }
+
+    #[test]
+    fn clear_and_page_reload_revoke_previews_that_finish_late() {
+        let home = Temp::new();
+        let state = Backup::default();
+        for clear in [Backup::clear, |state: &Backup| state.invalidate(false)] {
+            let generation = state.generation().unwrap();
+            let archive = legacy_archive(&[], false);
+            let output = preview(home.path(), &archive).unwrap();
+            let blocked = state.0.pending.lock().unwrap();
+            let started = Instant::now();
+            clear(&state);
+            assert!(started.elapsed() < Duration::from_millis(150));
+            drop(blocked);
+            assert!(state.publish(generation, archive, output).is_err());
+            assert!(state.0.pending.lock().unwrap().is_none());
+        }
+        let generation = state.generation().unwrap();
+        let archive = legacy_archive(&[], false);
+        let output = preview(home.path(), &archive).unwrap();
+        let token = state.publish(generation, archive, output).unwrap().token;
+        state.invalidate(true);
+        assert!(state.generation().is_err());
+        assert!(state.take(generation, &token).is_err());
+    }
+
+    #[test]
+    fn import_keeps_retry_and_does_not_restore_after_revocation() {
+        tauri::async_runtime::block_on(async {
+            let home = Temp::new();
+            let state = Backup::default();
+            let generation = state.generation().unwrap();
+            let archive = legacy_archive(&[], false);
+            let output = preview(home.path(), &archive).unwrap();
+            let token = state.publish(generation, archive, output).unwrap().token;
+            let error = state
+                .import(
+                    generation,
+                    token.clone(),
+                    |_| Err("fixture rollback".into()),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error, "fixture rollback");
+            assert!(state.0.pending.lock().unwrap().is_some());
+
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let worker = state.clone();
+            let operation = tokio::spawn(async move {
+                worker
+                    .import(generation, token, move |_| {
+                        entered.send(()).unwrap();
+                        paused.recv().unwrap();
+                        Err("fixture rollback".into())
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            let started = Instant::now();
+            state.clear();
+            assert!(started.elapsed() < Duration::from_millis(150));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), state.drain())
+                    .await
+                    .is_err()
+            );
+            resume.send(()).unwrap();
+            assert_eq!(operation.await.unwrap().err().unwrap(), REVOKED_PREVIEW);
+            assert!(state.0.pending.lock().unwrap().is_none());
+            tokio::time::timeout(Duration::from_secs(2), state.drain())
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn in_flight_archive_reads_and_decryption_cannot_republish_a_revoked_preview() {
+        tauri::async_runtime::block_on(async {
+            let home = Temp::new();
+            let path = home.path().join("archive.fernbackup");
+            fs::write(
+                &path,
+                seal(PASS, &legacy_archive(&[], false)).unwrap().as_slice(),
+            )
+            .unwrap();
+            let state = Backup::default();
+            for before_read in [true, false] {
+                let generation = state.generation().unwrap();
+                let (entered, waiting) = tokio::sync::oneshot::channel();
+                let (resume, paused) = std::sync::mpsc::channel();
+                let worker = state.clone();
+                let root = home.path().to_path_buf();
+                let filename = path.to_string_lossy().into_owned();
+                let task = tokio::spawn(async move {
+                    worker
+                        .prepare_preview(generation, move || {
+                            let pause = || {
+                                entered.send(()).unwrap();
+                                paused.recv_timeout(Duration::from_secs(8)).unwrap();
+                            };
+                            if before_read {
+                                pause();
+                                read_preview(&root, &filename, PASS)
+                            } else {
+                                let archive = read_preview(&root, &filename, PASS)?;
+                                pause();
+                                Ok(archive)
+                            }
+                        })
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(12), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if before_read {
+                    state.invalidate(false);
+                } else {
+                    state.clear();
+                }
+                resume.send(()).unwrap();
+                assert_eq!(task.await.unwrap().err().unwrap(), REVOKED_PREVIEW);
+                assert!(state.0.pending.lock().unwrap().is_none());
+            }
+            // Once the App Lock guard admits another operation, it captures the new generation.
+            let generation = state.generation().unwrap();
+            let root = home.path().to_path_buf();
+            let filename = path.to_string_lossy().into_owned();
+            let result = state
+                .prepare_preview(generation, move || read_preview(&root, &filename, PASS))
+                .await
+                .unwrap();
+            assert!(state.take(generation, &result.token).is_ok());
+        });
+    }
+
+    #[test]
+    fn rollback_retains_writer_ownership_during_revocation() {
+        tauri::async_runtime::block_on(async {
+            let home = Temp::new();
+            home.write(".ssh/config", "Host first\n");
+            let state = Backup::default();
+            let generation = state.generation().unwrap();
+            let archive = legacy_archive(&[(".ssh/config", "Host second\n")], true);
+            let output = preview(home.path(), &archive).unwrap();
+            let token = state.publish(generation, archive, output).unwrap().token;
+            let (entered_commit, waiting_commit) = tokio::sync::oneshot::channel();
+            let (finish_commit, paused_commit) = std::sync::mpsc::channel();
+            let (entered_rollback, waiting_rollback) = tokio::sync::oneshot::channel();
+            let (finish_rollback, paused_rollback) = std::sync::mpsc::channel();
+            let worker = state.clone();
+            let root = home.path().to_path_buf();
+            let mut commit = Some(entered_commit);
+            let mut rollback = Some(entered_rollback);
+            let first = tokio::spawn(async move {
+                worker
+                    .import(generation, token, move |archive| {
+                        let selection = ImportSelection {
+                            profiles: vec![],
+                            groups: vec![],
+                            settings: vec![],
+                            workspaces: false,
+                            config: vec![".ssh/config".into()],
+                            keys: vec![".ssh/id_test".into()],
+                        };
+                        import_inner(&root, archive, &selection, true, true, |index| {
+                            if index == 0 {
+                                commit.take().unwrap().send(()).unwrap();
+                                paused_commit.recv_timeout(Duration::from_secs(8)).unwrap();
+                            }
+                            if index == 2 {
+                                rollback.take().unwrap().send(()).unwrap();
+                                paused_rollback
+                                    .recv_timeout(Duration::from_secs(8))
+                                    .unwrap();
+                                return true;
+                            }
+                            false
+                        })
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(4), waiting_commit)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(home.read(".ssh/config"), "Host first\n");
+            finish_commit.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(4), waiting_rollback)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(home.read(".ssh/config"), "Host second\n");
+
+            state.clear();
+            let generation = state.generation().unwrap();
+            let archive = legacy_archive(&[], false);
+            let output = preview(home.path(), &archive).unwrap();
+            let token = state.publish(generation, archive, output).unwrap().token;
+            let (entered_second, mut waiting_second) = tokio::sync::oneshot::channel();
+            let worker = state.clone();
+            let root = home.path().to_path_buf();
+            let second = tokio::spawn(async move {
+                worker
+                    .import(generation, token, move |_| {
+                        entered_second.send(()).unwrap();
+                        assert_eq!(
+                            fs::read_to_string(root.join(".ssh/config")).unwrap(),
+                            "Host first\n"
+                        );
+                        Err("fixture retry".into())
+                    })
+                    .await
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut waiting_second)
+                    .await
+                    .is_err()
+            );
+            finish_rollback.send(()).unwrap();
+            assert_eq!(first.await.unwrap().err().unwrap(), REVOKED_PREVIEW);
+            tokio::time::timeout(Duration::from_secs(4), waiting_second)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.await.unwrap().err().unwrap(), "fixture retry");
+            assert!(state.0.pending.lock().unwrap().is_some());
+            assert!(!home.path().join(".ssh/id_test").exists());
+        });
     }
 
     fn sample(home: &Temp) {
@@ -1845,7 +2222,7 @@ mod tests {
         };
         // Config and the private key commit, then the public key fails.
         let error =
-            import_inner(target.path(), &archive, &selection, true, true, Some(2)).unwrap_err();
+            import_inner(target.path(), &archive, &selection, true, true, |index| index == 2).unwrap_err();
         assert!(error.contains("Изменения откатаны"));
         assert_eq!(target.read(".ssh/config"), "Host existing\n");
         assert_eq!(target.read(".ssh/id_test"), old_key);
