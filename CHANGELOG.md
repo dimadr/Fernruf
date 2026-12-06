@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.8.2 · 2026-12-06
+
+### Security
+
+- App Lock now stops Fernruf's terminal processes and their SSH port forwards on every lock path: manual, idle and the operating system's lock event. A PTY that is starting at the same moment is either stopped after registration or refused before a process is created. Visible and background terminal buffers are cleared, queued input and output are discarded, and xterm instances are unmounted; workspace layouts and tab IDs are preserved, and every tab waits for an explicit start after unlocking. In-flight SFTP transfers and the system SSH agent continue to operate.
+- Keychain read errors now fail closed. The app stays locked and offers a retry; PIN, Touch ID, initial setup, update and disable are refused until a known record is read. A record that appears after the first read is not overwritten. Successful reads return to the normal PIN or Touch ID request, and Touch ID results are bound to the lock generation.
+- SSH host-key confirmation is bound to a one-time backend token of up to 120 seconds. The token holds the profile, effective route, target host and port, key type, fingerprint and key; the WebView sends only the token, and the backend redeems it and rechecks the route and key before writing. A lock transition invalidates pending confirmations, and an existing changed key is rejected without touching `known_hosts`.
+- The fingerprint shown for a new host is obtained by system OpenSSH over the effective route. Direct SSH, ProxyJump, ProxyCommand, HostKeyAlias and non-standard ports are covered, and the dialog shows the effective endpoint and SHA-256. A new key is checked in an isolated temporary trust store; the user's `known_hosts` is updated only after confirmation.
+- Synchronization locking uses one atomic `hardlink@openssh.com` publication of `.lock`. Recovery verifies ownership, removes staging files belonging to the operation before release, and bounds release to three seconds; a lost response leaves a local intent for the next start. Servers must support `posix-rename@openssh.com` and `hardlink@openssh.com`.
+
+### Changed
+
+- New synchronization containers and passphrase rotation require at least 16 characters. Existing containers continue to open with their previous passphrase, and the minimum is not applied when reading them.
+- SSH configuration updates use unique staging files with exclusive creation, preserve permissions and publish atomically. `known_hosts` additions take an exclusive lock, verify the preceding content and append without replacing existing entries; a hidden `~/.ssh/.fernruf-config.guard` file serializes Fernruf writers.
+- Page load, window destruction and application exit revoke pending operations and stop owned SSH, SFTP and PTY child processes. Results from an old generation are discarded; a single worker holds exit until cleanup finishes, with synchronization release limited to three seconds and retried on the next launch if unconfirmed.
+- Backup read, decryption, preview, export and import run on blocking workers outside the preview-cache mutex. A single owner serializes writes, a late result cannot republish a revoked preview, and rollback and retry after an import error are preserved.
+
+### Fixed
+
+- Terminal output and input queued before a lock can no longer reappear after unlocking; output from the revoked generation is not delivered.
+- A backup preview that finishes decrypting after a lock or page change no longer becomes the current preview.
+- Reopening an SSH configuration staging file no longer leaves the tail of a longer previous file in the configuration or its backup.
+- A host-key confirmation that fails after the effective route or key changes writes nothing to `known_hosts`.
+
 ## 0.8.0 · 2026-12-05
 
 ### Added

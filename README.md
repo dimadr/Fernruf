@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.0-477a68)
+![Version](https://img.shields.io/badge/version-0.8.2-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.0** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.2** is the current development milestone. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -156,6 +156,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.7.1 | Terminal stability, local terminal tabs, resizable work area, New SSH host dialog, interface languages, sidebar colour | Completed |
 | 0.7.2 | Shared Button and Dialog components, app-wide colour, sidebar fixes and SSH tab fingerprint confirmation | Completed |
 | 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
+| 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
 

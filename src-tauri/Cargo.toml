@@ -1,6 +1,6 @@
 [package]
 name = "ssh-manager"
-version = "0.8.0"
+version = "0.8.2"
 description = "Fernruf — local-first SSH client and server manager"
 authors = ["you"]
 edition = "2024"
