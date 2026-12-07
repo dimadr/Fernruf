@@ -1,0 +1,31 @@
+# Template only: this file is intentionally outside .github/workflows.
+# Move it to .github/workflows/windows-foundation.yml only after owner review.
+# Trigger is manual; there is no push or pull_request trigger.
+name: windows-foundation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    name: ConPTY + Job Object lab
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Unit tests
+        working-directory: lab/conpty-job
+        run: cargo test --locked
+      - name: Integration tests
+        working-directory: lab/conpty-job
+        run: cargo test --locked -- --nocapture
+
+  # Stage 1 adds a product job here after host_error/host_setup are split and
+  # the Unix-gated modules have Windows adapters. Do not add a red product job
+  # to the template: a known failure is not a CI gate.

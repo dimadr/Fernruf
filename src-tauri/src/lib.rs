@@ -9,6 +9,7 @@ mod host_error;
 mod lifecycle;
 mod local;
 mod metrics;
+mod platform;
 mod process_group;
 #[cfg(unix)]
 mod sftp;

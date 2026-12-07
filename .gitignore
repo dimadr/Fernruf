@@ -13,6 +13,7 @@ vite.config.ts.timestamp-*
 /.migration-backup*/
 /.prototype-backup*/
 /src-tauri/target/
+/.build/
 
 # Encrypted Fernruf backups
 *.fernbackup
