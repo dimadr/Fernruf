@@ -1,17 +1,23 @@
+import { sshErrorKinds, type SshErrorKind } from './ssh-error.ts';
+
 export const intervals = [15, 30, 60, 120] as const;
 export type Interval = typeof intervals[number];
-export type Status = 'unknown' | 'ok' | 'locked' | 'offline';
+export type Status = 'unknown' | 'ok' | 'locked' | 'offline' | 'hostkey' | 'password';
 export type Metrics = {
   net_rx?: number | null; net_tx?: number | null; history_warning?: string;
   hostname: string; os: string; cpu: number; ram: number; disk: number; uptime: number; load: string;
 };
 export type HostState = {
   state: Status; busy?: boolean; metrics?: Metrics; updated?: number; message?: string;
+  // Причина ошибки подключения по словам OpenSSH; текст остаётся в `message`.
+  reason?: SshErrorKind;
 };
 export type Preferences = { interval: Interval; enabled: string[]; manual: string[]; locked: string[]; paused?: string[] };
 export const settingsKey = 'dashboard.monitor.v1';
 
 export const sampleKey = (host: string) => `dashboard.sample.v1.${host}`;
+
+const causes: Status[] = ['locked', 'offline', 'hostkey', 'password'];
 
 export function readSample(raw: string | null): { metrics: Metrics; updated: number } | undefined {
   if (!raw) return;
@@ -46,9 +52,11 @@ export function restoreMonitoring(enabled: string[], previouslyEnabled: Readonly
 
 export function failure(previous: HostState, error: unknown): HostState {
   const detail = error && typeof error === 'object' && 'state' in error && 'message' in error ? error : null;
-  const state = detail?.state;
+  const state = typeof detail?.state === 'string' && causes.includes(detail.state as Status) ? detail.state as Status : 'unknown';
+  const reason = detail && 'reason' in detail ? detail.reason : undefined;
   return {
-    ...previous, busy: false, state: state === 'locked' || state === 'offline' ? state : 'unknown',
+    ...previous, busy: false, state,
+    ...(typeof reason === 'string' && sshErrorKinds.includes(reason as SshErrorKind) ? { reason: reason as SshErrorKind } : {}),
     message: String(detail ? detail.message : error)
   };
 }

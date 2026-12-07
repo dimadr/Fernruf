@@ -2,6 +2,7 @@
 // настройках применяется сразу, сохраняется в localStorage и не требует перезапуска.
 import { messages, type MessageKey } from './messages';
 import { matchBackend } from './backend';
+import { sshErrorKind, sshErrorText } from '../ssh-error';
 
 export const locales = [
   { code: 'ru', key: 'appearance.ru' },
@@ -71,6 +72,9 @@ export function backend(text: string): string {
 export function failure(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const { code, detail } = error as { code: string; detail?: string };
+    // Ошибка подключения: описание даёт её причина, текст OpenSSH остаётся подробностью.
+    const cause = sshErrorKind(code);
+    if (cause) return sshErrorText(cause, detail ?? '', kind => t(('sshError.' + kind) as MessageKey));
     const key = ('newhost.error.' + code) as MessageKey;
     const known = key in messages;
     return known ? t(key, { detail: detail ?? '' }) : t('newhost.error.internal', { detail: detail ?? code });

@@ -172,6 +172,50 @@ fn issue(store: &Confirmations, candidate: Candidate, epoch: u64, now: Instant) 
         .token
 }
 
+    // FR-012: a server that refuses the connection is reported as refused, not as a key
+    // that could not be verified. The real client, and a loopback port nothing listens on.
+    #[test]
+    fn a_refused_connection_is_not_reported_as_an_unverified_key() {
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let home = Capture::new().unwrap();
+        let config = home.0.join("ssh-config");
+        fs::write(
+            &config,
+            format!("Host closed\n  HostName 127.0.0.1\n  Port {port}\n"),
+        )
+        .unwrap();
+        let ssh = OpenSsh {
+            config: Some(config),
+        };
+        let failure = ssh.verify(&home.0, "closed").unwrap_err();
+        assert_eq!(failure.code, "ssh.refused");
+        assert_eq!(
+            failure.detail,
+            format!("ssh: connect to host 127.0.0.1 port {port}: Connection refused")
+        );
+    }
+
+    // FR-011: the words of OpenSSH 10.6 for a lab server that allows keys and passwords.
+    // The client lists the same methods for a key entry and for a password entry, so only
+    // the entry itself says which one it is.
+    #[test]
+    fn a_password_entry_is_reported_as_waiting_for_a_password() {
+        let refusal =
+            "dimadr@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\n";
+        let password = "host pw\npreferredauthentications password,keyboard-interactive\n";
+        let keys = "host keys\npreferredauthentications gssapi-with-mic,hostbased,publickey,keyboard-interactive,password\n";
+        assert_eq!(connection_status(password, refusal), "password");
+        // The same refusal for an entry that uses keys stays a rejected key.
+        assert_eq!(connection_status(keys, refusal), "auth");
+        // A password entry against a server that offers no password.
+        assert_eq!(connection_status(password, "deploy@db: Permission denied (publickey).\n"), "no_password");
+        assert_eq!(connection_status(keys, "ssh: connect to host db port 22: Operation timed out"), "timeout");
+        assert_eq!(connection_status(password, "ssh: connect to host db port 22: No route to host"), "unreachable");
+        assert_eq!(connection_status(keys, "Host key verification failed."), "error");
+    }
+
 #[test]
 #[ignore = "requires a loopback SSH daemon; set FERNRUF_TEST_SSHD when system sshd cannot run"]
 fn uses_openssh_for_the_final_key_on_all_five_routes() {

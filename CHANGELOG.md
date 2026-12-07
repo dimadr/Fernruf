@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.3 · 2026-12-07
+
+### Added
+
+- **Password authentication (FR-011).** "New SSH host" offers a fourth choice: password authentication. The entry in `~/.ssh/config` sets `PreferredAuthentications password,keyboard-interactive` and `PubkeyAuthentication no`. OpenSSH itself asks for the password in the SSH terminal. Fernruf has no field for it: the password is never stored in the SSH config or the local database, written to logs or terminal history, included in synchronization or backups, or passed in process arguments or environment variables. Strict host-key checking and the fingerprint confirmation are unchanged. Monitoring and SFTP run without a terminal and cannot enter a password: such a server shows "Password required" and is not polled, and the SFTP panel says that it does not work with a password. The connection test reports whether the server offers password authentication; it never asks for the password. Entries with keys and the SSH agent work as before.
+- Brand icon of the application.
+
+### Fixed
+
+- **SSH errors (FR-012).** A server that could not be reached was reported as "Could not verify the final SSH server key" and shown as a line at the bottom of the sidebar that could not be closed. Connection failures are now told apart by the words of OpenSSH: connection timeout, connection refused, network unreachable, DNS failure, authentication failure, unknown server key, changed server key and other SSH errors. Anything unrecognised keeps its text and is not given a guessed cause. The error opens in the application's dialog with a description in the interface language and the technical text, and it closes. Server cards name the cause of a failed background check. Host-key checking is not relaxed.
+- Long messages in the sidebar wrap instead of breaking its layout.
+
+### Changed
+
+- The choice of keys in "New SSH host" is called "Authentication", because a password is now one of its options.
+
 ## 0.8.2 · 2026-12-06
 
 ### Security

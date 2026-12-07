@@ -17,7 +17,82 @@
    компоненты удаляются только после проверки новых; без push и дополнительных веток;
    `.vscode/` не коммитить.
 
-## Текущий этап: 0.8.1 — очистка левой панели (без повышения версии)
+## Текущий этап: 0.8.3 — FR-011 (парольная SSH-аутентификация) и FR-012 (ошибки SSH)
+
+База `1f0db3b` (0.8.2, фирменная иконка), ветка `main`. Статус на 07.12.2026: **готово к ручной приёмке** (все изменения — в рабочем дереве).
+Цель — устранить два дефекта приёмки и поднять версию до 0.8.3.
+
+- FR-011: четвёртый способ в диалоге «Новый SSH host» — парольная аутентификация
+  (`PreferredAuthentications password,keyboard-interactive`, `KbdInteractiveAuthentication yes`).
+  Пароль вводит сам пользователь в PTY системного `ssh`; приложение его не запрашивает,
+  не хранит и не передаёт.
+- FR-012: классификация ошибок SSH (тайм-аут, отказ, сеть, DNS, аутентификация, неизвестный
+  и изменённый ключ, прочее) и показ в существующем Dialog вместо строки в Sidebar.
+- Правила этапа: **без commit, push, tag и сборки APP/DMG** (по заданию); тег `v0.8.2` не
+  трогать; все изменения остаются в рабочем дереве до приёмки.
+
+Журнал блоков — в конце этого раздела (заполняется по мере проверки блоков).
+
+**Журнал блоков 0.8.3** (изменения только в рабочем дереве, без коммитов).
+
+- Блок 1 — Rust, проверен 07.12.2026. `host_setup.rs`: `Auth` (`keys|password`), пятая строка
+  записи `PreferredAuthentications password,keyboard-interactive` + `PubkeyAuthentication no`;
+  `connection_failure()` (timeout/refused/unreachable/dns/auth/hostkey/changed, иначе `None`),
+  `ssh_failure()` (коды `ssh.<причина>`, `tofu_unverified` остаётся только для непрошедшей
+  проверки ключа и пустого отчёта), `interactive_only()`, `asks_password()`. `tofu.rs`:
+  недоступный сервер больше не получает `tofu_unverified`; проверка парольной записи даёт
+  статус `password`/`no_password`. `host_error.rs`: состояние `hostkey` и поле `reason` для
+  мониторинга. `ssh_config.rs`: `HostDetails.password` из `ssh -G`. Тесты: `cargo test --lib`
+  134/134 (3 ignored); с `FERNRUF_TEST_SSHD=…/fernruf-test-sshd-wrapper.sh` — `-- --ignored`
+  3/3. Без wrapper один daemon-тест падает и на базе `1f0db3b` (PerSourcePenalties в
+  OpenSSH 10.6 — известно с 06.12.2026), конфиг теста не менялся.
+- Блок 2 — интерфейс, проверен 07.12.2026. Новый чистый модуль `src/lib/ssh-error.ts`
+  (причина по коду Rust). `messages.ts`: `sshError.*` (9 причин, заголовок, подпись
+  подробностей), `card.password`, `card.passwordHint`, `card.hostkey`, `sftp.password`,
+  `newhost.keyPassword`, `newhost.passwordHint`, `newhost.result.{timeout,refused,dns,
+  password,no_password}`, `newhost.error.auth`; легенда `newhost.key` — «Аутентификация»;
+  удалены `tofu.unverified` и `newhost.error.tofu_unverified` (больше не используются).
+  `failure()` в `i18n/index.svelte.ts` переводит `ssh.<причина>` и `tofu_unverified`.
+  `+page.svelte`: ошибки `ssh_host_test`/`ssh_host_accept` открывают Dialog
+  `connectionError` (описание + технические подробности, закрытие), а не `storageError`
+  в Sidebar; диалог закрывается при блокировке; карточка показывает состояния `hostkey`
+  и `password` и причину `reason`; записи только с паролем не опрашиваются
+  (`passwordOnly`, `passwordState`, `failed`, `configureMonitor`). `monitor.ts`: `Status`
+  + `hostkey`, `password`, поле `reason`. `search.ts`: `HostDetails.password`.
+  `SftpPanel.svelte`: проп `password` → сообщение вместо подключения. `Sidebar.svelte`:
+  индикатор `hostkey`. `new-host.ts`: `KeyMode` + `password`, `HostEntry.auth`.
+  `NewHostDialog.svelte`: четвёртая опция и подсказка, поля для пароля нет.
+- Блок 3 — версия и документация. 0.8.3 в `package.json`, `package-lock.json` (2),
+  `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (только
+  пакет `ssh-manager`). Раздел 0.8.3 в `CHANGELOG.md`, `README.md`, `README.ru.md`
+  (включая фирменную иконку из `1f0db3b`).
+
+**Итоговые проверки 0.8.3 (07.12.2026).** `npm run check` — 0 ошибок, 0 предупреждений;
+`node --test tests/` — 113/113, 0 пропущено; `npm run build` — код 0; Rust
+`cargo test --locked --lib -- --include-ignored` с
+`FERNRUF_TEST_SSHD=/Volumes/WORK1/Development/tmp/fernruf-test-sshd-wrapper.sh` —
+140/140; без wrapper обычный `cargo test --locked --lib` — 137/137 и 3 ignored
+(daemon-тесты TOFU). Новые тесты: Rust — парольная запись читается системным `ssh -G`
+как «только пароль»; настоящий `verify()` к закрытому порту даёт `ssh.refused`; правила
+`connection_failure`, `ssh_failure`, `interactive_only`, `asks_password`,
+`connection_status`, состояния мониторинга. JS — `tests/ssh-error.test.mjs`, парольный
+режим в `tests/new-host.test.mjs`, причина ошибки в `tests/dashboard-monitor.test.mjs`.
+
+**Что проверить на приёмке (недоступно автоматике):** вход по паролю на настоящем
+сервере (в лаборатории sshd без прав root не проверяет пароли — подтверждены только
+запрос пароля в PTY без эха и отказ после неверного пароля); диалог ошибки на
+недоступном сервере глазами; вид карточки «Требуется пароль»; App Lock при открытом
+запросе пароля.
+
+**Известные ограничения.** Мониторинг и SFTP не работают с парольной записью (фоновые
+команды без TTY; мультиплексирование соединений не реализовано). Проверки ключа хоста
+подключаются без аутентификации, и sshd ≥ 9.8 учитывает их в `PerSourcePenalties`
+(1 с за подключение, порог 15 с): больше ~15 открытий вкладок к одному серверу подряд
+могут получить временный отказ сервера. Коммит, push, тег, сборка APP/DMG не выполнялись;
+`src-tauri/icons/android/` и `src-tauri/icons/ios/` остались неподтверждёнными (untracked),
+как и были до этапа.
+
+## Архив: 0.8.1 — очистка левой панели (без повышения версии)
 
 База `da93ddf` (релиз 0.8.0), ветка `main`. Цель — освободить высоту левой панели
 примерно на пять строк серверов. Ровно четыре изменения.

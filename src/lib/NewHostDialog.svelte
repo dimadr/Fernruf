@@ -165,6 +165,11 @@
       {/if}
     </label>
     <label class="choice"><input type="radio" value="new" bind:group={draft.keyMode} /> {t('newhost.keyNew')}</label>
+    <!-- Пароль вводит сам пользователь в терминале: в диалоге поля для него нет. -->
+    <label class="choice"><input type="radio" value="password" bind:group={draft.keyMode} /> {t('newhost.keyPassword')}</label>
+    {#if draft.keyMode === 'password'}
+      <p class="password">{t('newhost.passwordHint')}</p>
+    {/if}
 
     {#if draft.keyMode === 'new'}
       <div class="grid nested">
@@ -266,6 +271,7 @@
   .choice { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; flex-wrap: wrap; }
   .choice input { accent-color: var(--ring); }
   .nested { margin: 4px 0 4px 24px; }
+  .password { margin: 0 0 0 24px; color: var(--muted-foreground); font-size: 11px; overflow-wrap: anywhere; }
   .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; }
   .public { margin-top: 14px; display: grid; gap: 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }

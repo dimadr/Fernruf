@@ -390,6 +390,8 @@ pub struct HostDetails {
     pub user: Option<String>,
     /// Forwarding lines exactly as `ssh -G` prints them: `localforward`, `dynamicforward`, `remoteforward`.
     pub forwardings: Vec<String>,
+    /// Only a typed password can authenticate this entry, so no background command can.
+    pub password: bool,
 }
 
 const DETAILS_LIMIT: usize = 512;
@@ -401,6 +403,7 @@ fn parse_details(alias: &str, output: &str) -> HostDetails {
         port: None,
         user: None,
         forwardings: Vec::new(),
+        password: false,
     };
     for line in output.lines().take(4096) {
         let Some((key, value)) = line.split_once(' ') else { continue };
@@ -409,6 +412,9 @@ fn parse_details(alias: &str, output: &str) -> HostDetails {
             "hostname" => details.hostname = value.chars().take(255).collect(),
             "port" => details.port = value.parse().ok(),
             "user" => details.user = Some(value.chars().take(128).collect()),
+            "preferredauthentications" => {
+                details.password = crate::host_setup::interactive_only(value)
+            }
             "localforward" | "dynamicforward" | "remoteforward" => {
                 if details.forwardings.len() < 64 {
                     details.forwardings.push(line.chars().take(512).collect());
@@ -596,12 +602,30 @@ mod tests {
             port: None,
             user: None,
             forwardings: vec![format!("localforward [127.0.0.1]:{port} [target]:80"), "localforward 0 [target]:80".replace("localforward 0", "dynamicforward 1080")],
+            password: false,
         };
         let conflicts = forwarding_conflicts(&details);
         assert_eq!(conflicts.len(), 1, "a free port is not a conflict");
         assert_eq!(conflicts[0].port, port);
         assert_eq!(conflicts[0].bind, "127.0.0.1");
         assert_eq!(conflicts[0].rule, format!("localforward [127.0.0.1]:{port} [target]:80"));
+    }
+
+    // Values as `ssh -G` prints them for an entry created by Fernruf and for a usual one.
+    #[test]
+    fn an_entry_that_allows_only_a_password_is_recognised() {
+        let parsed = |preferred: &str| {
+            parse_details(
+                "demo",
+                &format!("host demo\nhostname example.invalid\nport 22\npreferredauthentications {preferred}\n"),
+            )
+            .password
+        };
+        assert!(parsed("password,keyboard-interactive"));
+        assert!(parsed("password"));
+        assert!(!parsed("gssapi-with-mic,hostbased,publickey,keyboard-interactive,password"));
+        assert!(!parsed("publickey,password"));
+        assert!(!parse_details("demo", "host demo\nhostname example.invalid\n").password);
     }
 
     #[test]

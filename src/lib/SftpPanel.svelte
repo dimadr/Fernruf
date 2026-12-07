@@ -4,7 +4,7 @@
   import { Channel, invoke } from '@tauri-apps/api/core';
   import { bytes, join, ordered, parent, type Entry, type Side, type Sort } from './sftp';
   import { backend, t } from './i18n/index.svelte';
-  let { host }: { host: string } = $props();
+  let { host, password = false }: { host: string; password?: boolean } = $props();
   const sides: Side[] = ['local', 'remote'];
   // Подписи таблицы и единиц зависят от языка интерфейса.
   const columns = $derived<[Sort, string][]>([
@@ -64,7 +64,8 @@
         }
       }
     }
-    void start();
+    // Запись только с паролем: фоновая сессия SFTP не может его ввести и не начинается.
+    if (!password) void start();
     return () => {
       disposed = true;
       if (id !== undefined) void control({ type: 'close' }).catch(() => {});
@@ -195,6 +196,9 @@
   }
 </script>
 
+{#if password}
+  <p class="error" role="alert">{t('sftp.password')}</p>
+{:else}
 <div class="manager">
   <div class="panes">
     {#each sides as side (side)}
@@ -265,6 +269,7 @@
   {/if}
   {#if error}<p class="error" role="alert">{backend(error)}</p>{/if}
 </div>
+{/if}
 
 <style>
   .manager,.panes,section,.files{min-height:0;min-width:0}

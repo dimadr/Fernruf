@@ -19,6 +19,8 @@
   import SunIcon from '@lucide/svelte/icons/sun';
   import { backend, failure as commandFailure, t } from '../lib/i18n/index.svelte';
   import { confirmationRequest, endpointLabel, type HostConfirmation, type HostReport } from '../lib/ssh-tofu';
+import { sshError, type SshErrorKind } from '../lib/ssh-error';
+import { messages } from '../lib/i18n/messages';
   import { appearanceColorKey, normalizeHex } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
   import { remainingDelay, staleLockStatus, validPin, type LockStatus } from '../lib/app-lock';
@@ -60,6 +62,8 @@
   type TabLaunch = { workspaceId: number; tabId?: number; lockEpoch: number };
   let hostKeyPrompt = $state<{ alias: string; confirmation: HostConfirmation; launch: TabLaunch } | null>(null);
   let hostKeyChanged = $state<string | null>(null);
+  // Ошибка подключения к серверу: показывается в диалоге и закрывается, а не строкой в Sidebar.
+  let connectionError = $state<{ host: string; kind: SshErrorKind | null; detail: string; text: string } | null>(null);
   let hostKeyBusy = $state(false);
   let openingSsh = $state(false);
   let openingLocal = $state(false);
@@ -194,7 +198,12 @@
       servers = [...new Set([...hosts, ...prefs.manual])];
       // Effective host details feed search (address, user); failures leave search by alias only.
       void invoke<HostDetails[]>('ssh_host_details', { aliases: [...servers] })
-        .then(list => { hostDetails = Object.fromEntries(list.map(d => [d.alias, d])); })
+        .then(list => {
+          hostDetails = Object.fromEntries(list.map(d => [d.alias, d]));
+          // Записи только с паролем не опрашиваются: состояние и расписание обновляются сразу.
+          for (const d of list) if (d.password) states.set(d.alias, passwordState(d.alias));
+          configureMonitor();
+        })
         .catch(() => {});
       if (recoverOnImport && localSettingsReady) {
         recoverOnImport = false;
@@ -247,11 +256,7 @@
       }
     } catch { storageError = t('page.storageUnavailable'); }
     servers = [...prefs.manual];
-    monitor = new DashboardMonitor(collect, (host, error) => {
-      const next = failure(info(host), error);
-      states.set(host, next);
-      if (next.state === 'locked') setLocked(host, true);
-    });
+    monitor = new DashboardMonitor(collect, failed);
     void refreshLock().then(() => {
       // Sensitive commands are rejected while locked, so wait for the state first.
       if (!lockState?.locked) void importServers();
@@ -306,7 +311,27 @@
   });
 
   function configureMonitor() {
-    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h) && !paused.has(h)), prefs.interval);
+    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h) && !paused.has(h) && !passwordOnly(h)), prefs.interval);
+  }
+
+  // Запись только с паролем (`PreferredAuthentications` без ключей) не проверяется в фоне:
+  // OpenSSH пришлось бы запросить пароль. Мониторинг и SFTP явно говорят об этом, а не
+  // показывают отказ аутентификации и не повторяют попытки.
+  const passwordOnly = (host: string): boolean => !!hostDetails[host]?.password;
+  const passwordState = (host: string): HostState => ({ ...info(host), state: 'password', busy: false, message: undefined, reason: undefined });
+
+  function failed(host: string, error: unknown) {
+    const next = passwordOnly(host) ? passwordState(host) : failure(info(host), error);
+    states.set(host, next);
+    if (next.state === 'locked') setLocked(host, true);
+  }
+
+  // Причина ошибки подключения — по коду Rust; ошибка другого рода показывается готовым текстом.
+  function connectionFailed(host: string, error: unknown) {
+    const cause = sshError(error);
+    connectionError = cause
+      ? { host, kind: cause.kind, detail: cause.detail, text: '' }
+      : { host, kind: null, detail: '', text: commandFailure(error) };
   }
 
   function saveOrganisation(next: Organisation | null) {
@@ -496,6 +521,7 @@
       workspaces = stopWorkspaceTerminals(workspaces);
       hostKeyPrompt = null;
       hostKeyChanged = null;
+      connectionError = null;
       movingTabId = null;
       closingTab = null;
       closingPane = null;
@@ -623,6 +649,7 @@
   }
 
   async function collect(host: string) {
+    if (passwordOnly(host)) { failed(host, null); return; }
     let metrics: Metrics;
     try {
       metrics = await invoke<Metrics>('ssh_metrics', { host, interval: prefs.interval });
@@ -645,6 +672,7 @@
 
   function check(host: string) {
     monitor?.request(host, async () => {
+      if (passwordOnly(host)) { failed(host, null); return; }
       states.set(host, { ...info(host), busy: true });
       await invoke<string>('ssh_probe', { host, metrics: false });
       if (!monitor) return;
@@ -879,7 +907,7 @@
     try {
       report = await invoke<HostReport>('ssh_host_test', { alias: host, verifyOnly: true });
     } catch (e) {
-      if (launchWorkspace(launch)) storageError = commandFailure(e);
+      if (launchWorkspace(launch)) connectionFailed(host, e);
       return;
     } finally {
       openingSsh = false;
@@ -894,7 +922,7 @@
       return;
     }
     if (report.status !== 'ok') {
-      storageError = t('tofu.unverified');
+      connectionFailed(host, { code: 'tofu_unverified', detail: report.detail ?? '' });
       return;
     }
     startTerminal(launch, host, 'ssh');
@@ -914,7 +942,7 @@
       if (servers.includes(prompt.alias)) startTerminal(prompt.launch, prompt.alias, 'ssh');
     } catch (e) {
       hostKeyPrompt = null;
-      storageError = commandFailure(e);
+      connectionFailed(prompt.alias, e);
     } finally {
       hostKeyBusy = false;
     }
@@ -1201,7 +1229,7 @@
           <SettingsPanel {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
             {appearanceColor} onColor={setAppearanceColor} />
         {:else if sftpHost}
-          {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
+          {#key sftpHost}<SftpPanel host={sftpHost} password={passwordOnly(sftpHost)} />{/key}
         {:else if historyVisible && selected}
           <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
         {:else}
@@ -1212,14 +1240,16 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <article class:chosen={selected === host} data-host={host} oncontextmenu={e => openServerMenu(e, host)}>
                 <div class="card-title">
-                  <i class:ok={h.state === 'ok'}
-                     class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
+                  <i class:ok={h.state === 'ok'} class:locked={h.state === 'locked'}
+                     class:failed={h.state === 'offline' || h.state === 'hostkey'}></i>
                   <Button type="button" variant="unstyled" class="fr-btn-workspace host-title" title={t('card.historyOf', { host })}
                     onclick={() => choose(host, paneView.history)}>{host}</Button>
                   <span class="status">
                     {h.state === 'ok' ? t('card.online') :
                       h.state === 'locked' ? t('card.locked') :
-                      h.state === 'offline' ? t('card.offline') : t('card.unknown')}
+                      h.state === 'offline' ? t('card.offline') :
+                      h.state === 'hostkey' ? t('card.hostkey') :
+                      h.state === 'password' ? t('card.password') : t('card.unknown')}
                   </span>
                 </div>
 
@@ -1272,7 +1302,11 @@
                   <p title={h.metrics?.os}>{h.metrics ? `${t('card.uptime', uptime(h.metrics.uptime))} · ${h.metrics.os}` : t('card.noMetrics')}</p>
                   <p>{h.metrics ? t('card.load', { load: h.metrics.load }) : ''}</p>
                   <p>{h.updated ? t('card.updated', { when: new Date(h.updated).toLocaleString() }) : ''}</p>
-                  <p title={h.message} class:error={h.state === 'offline'} class:auth={h.state === 'locked'}>{h.message ? backend(h.message) : ''}</p>
+                  <p title={h.message} class:error={h.state === 'offline' || h.state === 'hostkey'} class:auth={h.state === 'locked'}>
+                    {#if h.state === 'password'}{t('card.passwordHint')}
+                    {:else if h.reason}{t(('sshError.' + h.reason) as keyof typeof messages)}
+                    {:else}{h.message ? backend(h.message) : ''}{/if}
+                  </p>
                 </div>
               </article>
             {/each}
@@ -1385,6 +1419,18 @@
         <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { hostKeyChanged = null; }}>{t('app.close')}</Button>
       {/snippet}
     </Dialog>
+  {:else if connectionError}
+    <!-- Подключение не состоялось: понятное описание по причине и текст OpenSSH; закрывается. -->
+    <Dialog title={t('sshError.title', { host: connectionError.host })} onClose={() => { connectionError = null; }}>
+      <p class="strong">{#if connectionError.kind}{t(('sshError.' + connectionError.kind) as keyof typeof messages)}{:else}{connectionError.text}{/if}</p>
+      {#if connectionError.detail}
+        <h4 class="connection-title">{t('sshError.details')}</h4>
+        <pre class="connection-detail">{connectionError.detail}</pre>
+      {/if}
+      {#snippet footer()}
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { connectionError = null; }}>{t('app.close')}</Button>
+      {/snippet}
+    </Dialog>
   {/if}
 
   {#if newHostOpen}
@@ -1477,7 +1523,7 @@
   button { cursor: pointer; }
   button:hover { filter: brightness(1.13); }
   button:disabled { opacity: .5; cursor: default; }
-    small { color: var(--muted-foreground); }
+    small { color: var(--muted-foreground); overflow-wrap: anywhere; }
 
   .bottom { margin-top: auto; }
   .bottom button { width: 100%; }
@@ -1591,6 +1637,11 @@
   .pane-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; flex-shrink: 0; }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }
+  .connection-title { margin: 14px 0 6px; font-size: 11px; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: .04em; }
+  .connection-detail {
+    margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--secondary);
+    color: var(--foreground); font: 11px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
 
   footer {
     flex-shrink: 0;

@@ -2,7 +2,7 @@
 // запрос к Rust. Чистые функции — правила повторяют проверку бэкенда, чтобы
 // показать ошибку до вызова команды.
 
-export type KeyMode = 'agent' | 'existing' | 'new';
+export type KeyMode = 'agent' | 'existing' | 'new' | 'password';
 
 export type HostDraft = {
   alias: string;
@@ -24,6 +24,8 @@ export type HostEntry = {
   user: string | null;
   port: number;
   identity: string | null;
+  // `password`: OpenSSH запрашивает пароль в терминале. Самого пароля в запросе нет и быть не может.
+  auth: 'keys' | 'password';
 };
 
 export type DraftField = 'alias' | 'hostname' | 'port' | 'user' | 'key' | 'newKeyName';
@@ -81,6 +83,7 @@ export function toEntry(draft: HostDraft): HostEntry {
     hostname: draft.hostname.trim(),
     user: draft.user.trim() || null,
     port: draft.port,
-    identity: draft.keyMode === 'agent' ? null : draft.keyMode === 'existing' ? draft.key : `.ssh/${draft.newKeyName.trim()}`
+    identity: draft.keyMode === 'agent' || draft.keyMode === 'password' ? null : draft.keyMode === 'existing' ? draft.key : `.ssh/${draft.newKeyName.trim()}`,
+    auth: draft.keyMode === 'password' ? 'password' : 'keys'
   };
 }

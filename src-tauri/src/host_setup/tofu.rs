@@ -1,4 +1,7 @@
-use super::{Failure, classify, first_message, ssh_dir, valid_hostname};
+use super::{
+    Failure, asks_password, connection_failure, first_message, interactive_only, ssh_dir, ssh_failure,
+    valid_hostname,
+};
 use crate::ssh_runner;
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
@@ -290,11 +293,10 @@ impl OpenSsh {
     }
 
     fn read_effective(command: Command) -> Result<String, Failure> {
-        let output = run(command).map_err(unverified)?;
+        let output = run(command).map_err(|detail| ssh_failure(detail.clone(), &detail))?;
         if !output.status.success() {
-            return Err(unverified(
-                first_message(&String::from_utf8_lossy(&output.stderr)).unwrap_or_default(),
-            ));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ssh_failure(first_message(&stderr).unwrap_or_default(), &stderr));
         }
         String::from_utf8(output.stdout).map_err(|e| unverified(e.to_string()))
     }
@@ -472,18 +474,20 @@ impl OpenSsh {
         let probe =
             Self::read_effective(self.probe(&route.alias, None, paths, authenticate, true))?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, None, paths, authenticate, false)).map_err(unverified)
+        run(self.probe(&route.alias, None, paths, authenticate, false))
+            .map_err(|detail| ssh_failure(detail.clone(), &detail))
     }
 
     pub(super) fn test_connection(&self, alias: &str) -> Result<TestReport, Failure> {
-        let output = self.strict_probe(&self.route(alias)?, true);
-        let report = match output {
+        let route = self.route(alias)?;
+        let report = match self.strict_probe(&route, true) {
             Ok(output) if output.status.success() => TestReport::status("ok", None),
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let status = classify(&stderr);
-                let status = if status == "hostkey" { "error" } else { status };
-                TestReport::status(status, first_message(&stderr))
+                TestReport::status(
+                    connection_status(&route.effective, &stderr),
+                    first_message(&stderr),
+                )
             }
             Err(error) => return Err(error),
         };
@@ -498,8 +502,14 @@ impl OpenSsh {
     fn verify_route(&self, home: &Path, route: Route) -> Result<Verified, Failure> {
         let strict = self.strict_probe(&route, false)?;
         let stderr = String::from_utf8_lossy(&strict.stderr);
-        let status = classify(&stderr);
-        if status == "changed" {
+        // Only what OpenSSH reports decides the cause; its debug log does not.
+        let reported = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("debug"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if connection_failure(&reported) == Some("changed") {
             return Ok(Verified::Report(TestReport::status(
                 "changed",
                 diagnostic(&stderr),
@@ -532,7 +542,8 @@ impl OpenSsh {
             }
         }
         let Some(exchange) = unknown else {
-            return Err(unverified(diagnostic(&stderr).unwrap_or_default()));
+            // A server that could not be reached is not a key that could not be verified.
+            return Err(ssh_failure(diagnostic(&reported).unwrap_or_default(), &reported));
         };
         let destination = home.join(".ssh/known_hosts");
         if !route.accepts_destination(&destination) {
@@ -561,7 +572,8 @@ impl OpenSsh {
         // disposable trust store, with authentication and forwarding disabled.
         let probe = Self::read_effective(self.probe(&route.alias, Some(&path), None, false, true))?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, Some(&path), None, false, false)).map_err(unverified)?;
+        run(self.probe(&route.alias, Some(&path), None, false, false))
+            .map_err(|detail| ssh_failure(detail.clone(), &detail))?;
         let recorded = super::read_small(&path).map_err(|_| unverified(route.lookup()))?;
         let line = recorded.trim();
         let mut fields = line.split_ascii_whitespace();
@@ -678,6 +690,26 @@ fn jump_target(hop: &str) -> Result<(&str, Vec<String>), Failure> {
         args.extend(["-p".into(), port.to_string()]);
     }
     Ok((host, args))
+}
+
+/// Status of a connection test that did not succeed, by what OpenSSH reported.
+fn connection_status(effective: &str, stderr: &str) -> &'static str {
+    match connection_failure(stderr) {
+        Some("hostkey") => "error",
+        // This entry allows only a password, which the check cannot enter: the terminal
+        // asks for it. The server's own list says whether it accepts one.
+        Some("auth")
+            if Route::field(effective, "preferredauthentications").is_some_and(interactive_only) =>
+        {
+            if asks_password(stderr) {
+                "password"
+            } else {
+                "no_password"
+            }
+        }
+        Some(status) => status,
+        None => "error",
+    }
 }
 
 fn diagnostic(stderr: &str) -> Option<String> {

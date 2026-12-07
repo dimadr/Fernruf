@@ -73,6 +73,16 @@ pub struct GeneratedKey {
     pub agent: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// Keys and the agent, as OpenSSH decides them.
+    #[default]
+    Keys,
+    /// A password the user types into the terminal. Nothing of it is stored, sent or read here.
+    Password,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct HostEntry {
     pub alias: String,
@@ -81,6 +91,8 @@ pub struct HostEntry {
     pub port: u16,
     /// One of the listed keys, in the `.ssh/name` form. `None` leaves the choice to SSH and the agent.
     pub identity: Option<String>,
+    #[serde(default)]
+    pub auth: Auth,
 }
 
 #[derive(Debug, Serialize)]
@@ -328,6 +340,10 @@ fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
     if entry.port == 0 {
         return Err(Failure::new("port", String::new()));
     }
+    // A password entry names no key: the password itself is never part of the config.
+    if entry.auth == Auth::Password && entry.identity.is_some() {
+        return Err(Failure::new("auth", String::new()));
+    }
     let mut lines = vec![format!("# Fernruf\nHost {}", entry.alias)];
     lines.push(format!("    HostName {}", entry.hostname));
     if let Some(user) = &entry.user {
@@ -346,7 +362,102 @@ fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
         lines.push(format!("    IdentityFile ~/{identity}"));
         lines.push("    IdentitiesOnly yes".to_string());
     }
+    if entry.auth == Auth::Password {
+        // OpenSSH asks for the password in the terminal. `keyboard-interactive` is
+        // included because servers with PAM, also with one-time codes, offer it instead.
+        lines.push("    PreferredAuthentications password,keyboard-interactive".to_string());
+        lines.push("    PubkeyAuthentication no".to_string());
+    }
     Ok(lines.join("\n"))
+}
+
+/// `PreferredAuthentications` allows only a typed password. Such an entry cannot be
+/// authenticated by a background command: OpenSSH would have to ask for the password.
+pub(crate) fn interactive_only(preferred: &str) -> bool {
+    let methods: Vec<&str> = preferred
+        .trim()
+        .split(',')
+        .filter(|method| !method.is_empty())
+        .collect();
+    !methods.is_empty()
+        && methods
+            .iter()
+            .all(|method| matches!(*method, "password" | "keyboard-interactive"))
+}
+
+/// The reason of a failed connection, by the words OpenSSH uses for it. The first
+/// match wins, so a changed or unknown key is never reported as a network failure.
+/// `None` leaves the text unclassified: the cause is then not guessed.
+pub(crate) fn connection_failure(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    let any = |reasons: &[&str]| reasons.iter().any(|reason| lower.contains(reason));
+    [
+        (
+            "changed",
+            lower.contains("remote host identification has changed")
+                || (lower.contains("offending") && lower.contains("key in"))
+                || (lower.contains("host key for") && lower.contains("has changed")),
+        ),
+        ("hostkey", lower.contains("host key is known")),
+        (
+            "dns",
+            any(&[
+                "could not resolve hostname",
+                "name or service not known",
+                "nodename nor servname",
+                "no address associated with hostname",
+                "temporary failure in name resolution",
+            ]),
+        ),
+        (
+            "auth",
+            any(&[
+                "permission denied",
+                "authentication failed",
+                "too many authentication failures",
+            ]),
+        ),
+        ("refused", lower.contains("connection refused")),
+        (
+            "unreachable",
+            any(&[
+                "no route to host",
+                "network is unreachable",
+                "network is down",
+                "host is down",
+                "host unreachable",
+            ]),
+        ),
+        ("timeout", lower.contains("timed out")),
+    ]
+    .into_iter()
+    .find_map(|(code, hit)| hit.then_some(code))
+}
+
+/// `Failure` of a connection OpenSSH reported as failed. The cause is named only when
+/// its words are recognised. A host key that failed verification for another reason
+/// keeps saying so, and so does a report with no text at all.
+pub(crate) fn ssh_failure(detail: impl Into<String>, stderr: &str) -> Failure {
+    let detail = detail.into();
+    match connection_failure(stderr) {
+        Some(kind) => Failure::new(&format!("ssh.{kind}"), detail),
+        None if stderr.trim().is_empty() || stderr.to_ascii_lowercase().contains("host key verification failed") => {
+            Failure::new("tofu_unverified", detail)
+        }
+        None => Failure::new("ssh.other", detail),
+    }
+}
+
+/// The methods OpenSSH lists after `Permission denied` include one that asks for a password.
+pub(crate) fn asks_password(stderr: &str) -> bool {
+    stderr
+        .rsplit_once("Permission denied (")
+        .is_some_and(|(_, methods)| {
+            let methods = methods.trim_end_matches([')', '.', ' ', '\r', '\n']);
+            methods
+                .split(',')
+                .any(|method| matches!(method.trim(), "password" | "keyboard-interactive"))
+        })
 }
 
 fn host_line(line: &str) -> Vec<String> {
@@ -603,40 +714,6 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     })
 }
 
-fn classify(stderr: &str) -> &'static str {
-    let lower = stderr.to_ascii_lowercase();
-    // A changed key of a known server is not an unknown server: the interface refuses
-    // the connection and never offers the fingerprint confirmation.
-    if lower.contains("remote host identification has changed")
-        || (lower.contains("offending") && lower.contains("key in"))
-        || (lower.contains("host key for") && lower.contains("has changed"))
-    {
-        "changed"
-    } else if lower.contains("host key verification failed")
-        || lower.contains("host key is known")
-    {
-        "hostkey"
-    } else if lower.contains("permission denied") || lower.contains("authentication failed") {
-        "auth"
-    } else if [
-        "connection refused",
-        "connection timed out",
-        "connection closed",
-        "could not resolve hostname",
-        "no route to host",
-        "network is unreachable",
-        "operation timed out",
-        "timed out",
-    ]
-    .iter()
-    .any(|reason| lower.contains(reason))
-    {
-        "unreachable"
-    } else {
-        "error"
-    }
-}
-
 fn first_message(stderr: &str) -> Option<String> {
     stderr
         .lines()
@@ -834,6 +911,7 @@ mod tests {
             user: Some("deploy".into()),
             port: 2222,
             identity: None,
+            auth: Auth::Keys,
         }
     }
 
@@ -962,17 +1040,121 @@ mod tests {
         assert_eq!(save(&other.0, &entry("x")).unwrap_err().code, "config_symlink");
     }
 
+    // Слова системного OpenSSH 10.6 (macOS) и OpenSSH на Linux, снятые с реального клиента.
     #[test]
     fn openssh_failures_are_classified_for_the_interface() {
-        assert_eq!(classify("ssh: connect to host db port 22: Connection refused"), "unreachable");
-        assert_eq!(classify("ssh: Could not resolve hostname db: nodename nor servname"), "unreachable");
-        assert_eq!(classify("deploy@db: Permission denied (publickey)."), "auth");
-        assert_eq!(classify("Host key verification failed."), "hostkey");
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Operation timed out"), Some("timeout"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Connection timed out"), Some("timeout"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Connection refused"), Some("refused"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: No route to host"), Some("unreachable"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Network is unreachable"), Some("unreachable"));
+        assert_eq!(
+            connection_failure("ssh: Could not resolve hostname db: nodename nor servname provided, or not known"),
+            Some("dns")
+        );
+        assert_eq!(connection_failure("ssh: Could not resolve hostname db: Name or service not known"), Some("dns"));
+        assert_eq!(connection_failure("deploy@db: Permission denied (publickey)."), Some("auth"));
+        assert_eq!(connection_failure("deploy@db: Too many authentication failures"), Some("auth"));
         // Слова лабораторного sshd (порт 2299): неизвестный сервер и изменившийся ключ.
-        assert_eq!(classify("No ED25519 host key is known for [db]:2299 and you have requested strict checking.\nHost key verification failed."), "hostkey");
-        assert_eq!(classify("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nOffending ED25519 key in /Users/a/.ssh/known_hosts:1\nHost key for [db]:2299 has changed and you have requested strict checking.\nHost key verification failed."), "changed");
-        assert_eq!(classify("something else"), "error");
+        assert_eq!(
+            connection_failure("No ED25519 host key is known for [db]:2299 and you have requested strict checking.\nHost key verification failed."),
+            Some("hostkey")
+        );
+        let changed = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nOffending ED25519 key in /Users/a/.ssh/known_hosts:1\nHost key for [db]:2299 has changed and you have requested strict checking.\nHost key verification failed.";
+        assert_eq!(connection_failure(changed), Some("changed"));
+        // A changed key is never reported as a network failure, whatever else the text says.
+        assert_eq!(connection_failure(&format!("{changed}\nssh: connect to host db port 22: Operation timed out")), Some("changed"));
+        // Nothing recognised: the cause stays open instead of being guessed.
+        assert_eq!(connection_failure("kex_exchange_identification: Connection closed by remote host"), None);
+        assert_eq!(connection_failure("config line 5: Bad configuration option: badoption"), None);
+        assert_eq!(connection_failure(""), None);
         assert_eq!(first_message("\n  ssh: exit status 2  \n").as_deref(), Some("ssh: exit status 2"));
+    }
+
+    #[test]
+    fn a_failed_connection_names_its_cause_or_admits_it_is_unknown() {
+        // A timeout is a timeout, not a host key that could not be verified.
+        let failure = ssh_failure(
+            "ssh: connect to host 10.0.0.1 port 2222: Operation timed out",
+            "ssh: connect to host 10.0.0.1 port 2222: Operation timed out",
+        );
+        assert_eq!((failure.code.as_str(), failure.detail.as_str()), ("ssh.timeout", "ssh: connect to host 10.0.0.1 port 2222: Operation timed out"));
+        // The limit of the supervised run ended the client: also a timeout, and it is said so.
+        assert_eq!(ssh_failure("SSH command timed out", "SSH command timed out").code, "ssh.timeout");
+        assert_eq!(ssh_failure("deploy@db: Permission denied (publickey).", "deploy@db: Permission denied (publickey).").code, "ssh.auth");
+        assert_eq!(ssh_failure("Host key verification failed.", "Host key verification failed.").code, "tofu_unverified");
+        assert_eq!(ssh_failure("", "").code, "tofu_unverified");
+        let other = ssh_failure("kex_exchange_identification: read: Connection reset by peer", "kex_exchange_identification: read: Connection reset by peer");
+        assert_eq!((other.code.as_str(), other.detail.as_str()), ("ssh.other", "kex_exchange_identification: read: Connection reset by peer"));
+    }
+
+    #[test]
+    fn a_password_entry_holds_no_key_and_no_password() {
+        let f = Fixture::new();
+        let password = HostEntry { auth: Auth::Password, port: 22, ..entry("pw") };
+        let text = block(&password, &f.0).unwrap();
+        assert_eq!(
+            text,
+            "# Fernruf\nHost pw\n    HostName example.invalid\n    User deploy\n    PreferredAuthentications password,keyboard-interactive\n    PubkeyAuthentication no"
+        );
+        // The only line with the word is the list of methods OpenSSH may use.
+        let lines: Vec<&str> = text.lines().filter(|line| line.to_ascii_lowercase().contains("password")).collect();
+        assert_eq!(lines, ["    PreferredAuthentications password,keyboard-interactive"]);
+        assert_eq!(block(&HostEntry { identity: Some(".ssh/x".into()), ..password.clone() }, &f.0).unwrap_err().code, "auth");
+        // Keys and the agent keep their entry unchanged.
+        assert_eq!(block(&entry("keys"), &f.0).unwrap(), "# Fernruf\nHost keys\n    HostName example.invalid\n    User deploy\n    Port 2222");
+    }
+
+    // FR-011: the real client reads the entry as intended. It offers no key, and only a
+    // password typed into the terminal can authenticate.
+    #[test]
+    fn openssh_reads_a_password_entry_as_password_only() {
+        let f = Fixture::new();
+        let text = block(
+            &HostEntry {
+                auth: Auth::Password,
+                port: 22,
+                ..entry("pw")
+            },
+            &f.0,
+        )
+        .unwrap();
+        let config = f.0.join(".ssh/config");
+        fs::write(&config, &text).unwrap();
+        let output = std::process::Command::new("/usr/bin/ssh")
+            .args(["-G", "-F"])
+            .arg(&config)
+            .arg("pw")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "OpenSSH accepted the entry");
+        let effective = String::from_utf8_lossy(&output.stdout);
+        // One line of `ssh -G`: the option, a space, its value.
+        let field = |name: &str| {
+            effective
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name} ")))
+                .map(str::trim)
+        };
+        assert!(interactive_only(field("preferredauthentications").unwrap()));
+        assert_eq!(field("pubkeyauthentication"), Some("false"));
+    }
+
+    #[test]
+    fn only_a_typed_password_makes_an_entry_interactive() {
+        assert!(interactive_only("password,keyboard-interactive"));
+        assert!(interactive_only("password"));
+        assert!(interactive_only("keyboard-interactive"));
+        assert!(!interactive_only("gssapi-with-mic,hostbased,publickey,keyboard-interactive,password"));
+        assert!(!interactive_only("publickey,password"));
+        assert!(!interactive_only(""));
+        assert!(asks_password("dimadr@127.0.0.1: Permission denied (publickey,password,keyboard-interactive)."));
+        assert!(asks_password("deploy@db: Permission denied (password)."));
+        assert!(!asks_password("deploy@db: Permission denied (publickey)."));
+        assert!(!asks_password("Permission denied"));
+        assert!(!asks_password("deploy@db: Permission denied (publickey).\nConnection closed."));
     }
 
     // A real `ssh-keygen`: the passphrase must reach it only through the PTY.

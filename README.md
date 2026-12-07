@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.2-477a68)
+![Version](https://img.shields.io/badge/version-0.8.3-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.2** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.3** is the current development milestone. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -44,10 +44,17 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings and workspace layouts, with preview and support for restoring SSH configuration and keys from earlier archives |
 | App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |
 | Appearance | Light and dark themes, Russian, English, German and Simplified Chinese interface, and a custom interface colour with readable text contrast and reset to defaults |
-| New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key or a new Ed25519 key from the system `ssh-keygen`; config preview, backup before appending and a connection test |
+| New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key, a new Ed25519 key from the system `ssh-keygen` or password authentication; config preview, backup before appending and a connection test |
 | Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
 
 Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Terminal splitting and workspaces are planned for 0.8.
+
+### Changes in 0.8.3
+
+- **Password authentication.** The New SSH host dialog has a fourth choice. The entry in `~/.ssh/config` allows only `password` and `keyboard-interactive`; OpenSSH asks for the password in the SSH terminal when you connect. Fernruf has no field for it: the password is not stored in the SSH config or the local database, written to logs or terminal history, included in synchronization or backups, or passed in process arguments or environment variables. Strict host-key checking and the fingerprint confirmation stay as they are.
+- **Background operations and passwords.** Monitoring and SFTP run without a terminal and cannot enter a password. Such a server shows "Password required" and is not polled; the SFTP panel says that it does not work with a password. Background commands never wait for one. Key and SSH agent entries work as before.
+- **SSH errors.** A server that could not be reached was reported as a host key that could not be verified, in a line at the bottom of the sidebar that could not be closed. Errors are now told apart by the words of OpenSSH: connection timeout, connection refused, network unreachable, DNS failure, authentication failure, unknown server key, changed server key and other SSH errors. An error opens in a dialog with a description in the interface language and the technical text, and it can be closed. Host-key checking is not relaxed.
+- **Brand icon.** Fernruf has its own application icon.
 
 ### Changes in 0.7.1
 
@@ -62,6 +69,8 @@ Monitoring depends on the commands available on the remote host. SFTP has docume
 ## Security and ownership
 
 Fernruf uses the system OpenSSH executable and its trust model. SSH connection parameters remain under the user's control through OpenSSH configuration; the application does not silently trust unknown host keys or require changing remote sshd configuration.
+
+**Password authentication uses the system OpenSSH only.** For an entry created with the password choice, `ssh` itself asks for the password in the terminal. The application never receives the password and asks for none: no field, command argument, environment variable, log line, synchronization payload or backup holds it. Monitoring and SFTP cannot authenticate such an entry and say so; they do not store a password to be able to.
 
 Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Poly1305** authenticated encryption. The server stores an encrypted settings container; it can observe metadata such as file size and update times.
 
@@ -157,6 +166,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.7.2 | Shared Button and Dialog components, app-wide colour, sidebar fixes and SSH tab fingerprint confirmation | Completed |
 | 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
 | 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
+| 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Pending acceptance |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
 

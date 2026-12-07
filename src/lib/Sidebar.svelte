@@ -214,7 +214,7 @@
     onclick={() => onSelect(host)}
     oncontextmenu={e => onContextMenu?.(e, host)}
     ondragstart={e => dragServer(e, host)}>
-    <i class:ok={dot(host) === 'ok'} class:locked={dot(host) === 'locked'} class:failed={dot(host) === 'offline'}></i>
+    <i class:ok={dot(host) === 'ok'} class:locked={dot(host) === 'locked'} class:failed={dot(host) === 'offline' || dot(host) === 'hostkey'}></i>
     {host}
     <span class="star" class:on={isFavourite(org, host)} role="button" tabindex="0"
       title={isFavourite(org, host) ? t('sidebar.favouriteRemove') : t('sidebar.favouriteAdd')}

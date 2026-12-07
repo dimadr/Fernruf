@@ -421,7 +421,7 @@ export const messages = {
   'newhost.user': ['Пользователь', 'User', 'Benutzer', '用户'],
   'newhost.userPlaceholder': ['По умолчанию — {user}', 'Default: {user}', 'Standard: {user}', '默认：{user}'],
   'newhost.port': ['Порт', 'Port', 'Port', '端口'],
-  'newhost.key': ['Ключ', 'Key', 'Schlüssel', '密钥'],
+  'newhost.key': ['Аутентификация', 'Authentication', 'Authentifizierung', '身份验证'],
   'newhost.keyAgent': ['SSH-агент (ключи по умолчанию)', 'SSH agent (default keys)', 'SSH-Agent (Standardschlüssel)', 'SSH 代理（默认密钥）'],
   'newhost.keyExisting': ['Существующий ключ', 'Existing key', 'Vorhandener Schlüssel', '现有密钥'],
   'newhost.keyNew': ['Новый ключ Ed25519', 'New Ed25519 key', 'Neuer Ed25519-Schlüssel', '新的 Ed25519 密钥'],
@@ -459,7 +459,6 @@ export const messages = {
   'tofu.title': ['Ключ хоста неизвестен', 'Unknown host key', 'Unbekannter Hostschlüssel', '未知的主机密钥'],
   'tofu.heading': ['Подключиться к {host}?', 'Connect to {host}?', 'Mit {host} verbinden?', '连接到 {host}？'],
   'tofu.hint': ['Сервер встречается на этом Mac впервые. Сверьте отпечаток с сервером: подтверждённый ключ будет сохранён в known_hosts, повторные подключения спрашивать не будут.', 'This server is seen on this Mac for the first time. Compare the fingerprint with the server: the confirmed key is saved to known_hosts and later connections do not ask again.', 'Dieser Server wird auf diesem Mac zum ersten Mal gesehen. Vergleichen Sie den Fingerabdruck mit dem Server: der bestätigte Schlüssel wird in known_hosts gespeichert, spätere Verbindungen fragen nicht nach.', '此服务器首次出现在这台 Mac 上。请与服务器核对指纹：确认的密钥将保存到 known_hosts，之后的连接不会再询问。'],
-  'tofu.unverified': ['Не удалось проверить ключ конечного SSH-сервера.', 'Could not verify the final SSH server key.', 'Der Schlüssel des endgültigen SSH-Servers konnte nicht geprüft werden.', '无法验证最终 SSH 服务器的密钥。'],
   'tofu.accept': ['Принять и подключиться', 'Accept and connect', 'Akzeptieren und verbinden', '接受并连接'],
   'tofu.changedTitle': ['Ключ хоста изменился', 'Host key has changed', 'Hostschlüssel hat sich geändert', '主机密钥已更改'],
   'tofu.changedHeading': ['Подключение к {host} отклонено', 'The connection to {host} is refused', 'Die Verbindung zu {host} wird abgelehnt', '已拒绝连接 {host}'],
@@ -486,7 +485,6 @@ export const messages = {
   'newhost.error.known_hosts': ['Не удалось обновить known_hosts: {detail}', 'Cannot update known_hosts: {detail}', 'known_hosts kann nicht aktualisiert werden: {detail}', '无法更新 known_hosts：{detail}'],
   'newhost.error.tofu_stale': ['Подтверждение устарело. Проверьте ключ и маршрут заново.', 'Confirmation expired or the key or route changed. Check the connection again.', 'Die Bestätigung ist abgelaufen oder Schlüssel bzw. Route haben sich geändert. Prüfen Sie die Verbindung erneut.', '确认已过期，或密钥或路径已更改。请重新检查连接。'],
   'newhost.error.tofu_route': ['Параметр SSH {detail} различается для проверки и терминала. Подключение отклонено.', 'SSH option {detail} differs between the probe and the terminal. Connection refused.', 'SSH-Option {detail} unterscheidet sich zwischen Prüfung und Terminal. Verbindung abgelehnt.', '探测与终端的 SSH 选项 {detail} 不一致。已拒绝连接。'],
-  'newhost.error.tofu_unverified': ['Не удалось проверить ключ конечного SSH-сервера. {detail}', 'Could not verify the final SSH server key. {detail}', 'Der Schlüssel des endgültigen SSH-Servers konnte nicht geprüft werden. {detail}', '无法验证最终 SSH 服务器的密钥。{detail}'],
   'newhost.error.hostkey': ['Недопустимая запись ключа хоста', 'Invalid host key entry', 'Ungültiger Hostschlüssel-Eintrag', '主机密钥条目无效'],
   'newhost.error.read': ['Не удалось прочитать файл: {detail}', 'Cannot read the file: {detail}', 'Datei kann nicht gelesen werden: {detail}', '无法读取文件：{detail}'],
   'newhost.error.keys': ['Не удалось прочитать список ключей: {detail}', 'Cannot list the keys: {detail}', 'Schlüssel können nicht aufgelistet werden: {detail}', '无法列出密钥：{detail}'],
@@ -616,7 +614,33 @@ export const messages = {
   'backend.dataFileLinks': ['Файл данных имеет дополнительные ссылки', 'The data file has extra hard links', 'Die Datendatei hat zusätzliche harte Links', '数据文件存在额外的硬链接'],
   'backend.dataFileInvalid': ['Недопустимый файл данных', 'Invalid data file', 'Ungültige Datendatei', '数据文件无效'],
   'backend.dataFileInsecure': ['Небезопасный файл локальных данных', 'Insecure local data file', 'Unsichere lokale Datendatei', '本地数据文件不安全'],
-  'backend.walUnavailable': ['WAL недоступен', 'WAL is unavailable', 'WAL ist nicht verfügbar', 'WAL 不可用']
+  'backend.walUnavailable': ['WAL недоступен', 'WAL is unavailable', 'WAL ist nicht verfügbar', 'WAL 不可用'],
+  // Причина ошибки подключения: по коду `ssh.<причина>` от Rust. Ни одна не предполагает
+  // причину: «прочее» прямо говорит, что OpenSSH сообщил то, что Fernruf не классифицирует.
+  'sshError.timeout': ['Время ожидания подключения истекло. Сервер не отвечает по этому адресу и порту.', 'The connection timed out. The server did not answer at this address and port.', 'Zeitüberschreitung beim Verbinden. Der Server hat unter dieser Adresse und diesem Port nicht geantwortet.', '连接超时。服务器未在此地址和端口响应。'],
+  'sshError.refused': ['Сервер отказал в подключении: порт закрыт, или SSH на нём не слушает.', 'The server refused the connection: the port is closed, or SSH does not listen on it.', 'Der Server hat die Verbindung abgelehnt: Der Port ist geschlossen, oder SSH lauscht dort nicht.', '服务器拒绝了连接：端口已关闭，或该端口没有 SSH 服务。'],
+  'sshError.unreachable': ['Сеть до сервера недоступна: маршрута к этому адресу нет.', 'The network does not reach the server: there is no route to this address.', 'Das Netzwerk erreicht den Server nicht: Es gibt keine Route zu dieser Adresse.', '网络无法到达服务器：没有到该地址的路由。'],
+  'sshError.dns': ['Имя сервера не разрешается в IP-адрес.', 'The server name does not resolve to an IP address.', 'Der Servername löst sich nicht zu einer IP-Adresse auf.', '服务器名称无法解析为 IP 地址。'],
+  'sshError.auth': ['Сервер отклонил аутентификацию: ключ или пароль не приняты.', 'The server rejected the authentication: the key or the password was not accepted.', 'Der Server hat die Authentifizierung abgelehnt: Schlüssel oder Passwort wurden nicht akzeptiert.', '服务器拒绝了身份验证：密钥或密码未被接受。'],
+  'sshError.hostkey': ['Ключ сервера не сохранён в known_hosts. Подтвердите отпечаток при подключении.', 'The server key is not saved in known_hosts. Confirm the fingerprint when connecting.', 'Der Serverschlüssel ist nicht in known_hosts gespeichert. Fingerabdruck beim Verbinden bestätigen.', '服务器密钥未保存在 known_hosts 中。连接时请确认指纹。'],
+  'sshError.changed': ['Ключ сервера изменился. Подключение отклонено: сверьте ключ с сервером по другому каналу.', 'The server key has changed. The connection is refused: verify the key with the server through another channel.', 'Der Serverschlüssel hat sich geändert. Die Verbindung wird abgelehnt: Schlüssel über einen anderen Kanal mit dem Server vergleichen.', '服务器密钥已更改。连接被拒绝：请通过其他渠道与服务器核对密钥。'],
+  'sshError.unverified': ['Не удалось проверить ключ конечного SSH-сервера.', 'Could not verify the final SSH server key.', 'Der Schlüssel des endgültigen SSH-Servers konnte nicht geprüft werden.', '无法验证最终 SSH 服务器的密钥。'],
+  'sshError.other': ['OpenSSH сообщил об ошибке, которую Fernruf не классифицирует. Подробности ниже.', 'OpenSSH reported an error that Fernruf does not classify. Details below.', 'OpenSSH hat einen Fehler gemeldet, den Fernruf nicht einordnet. Einzelheiten unten.', 'OpenSSH 报告了 Fernruf 无法归类的错误。详情见下方。'],
+  'sshError.title': ['Не удалось подключиться к «{host}»', 'Could not connect to {host}', 'Verbindung zu {host} fehlgeschlagen', '无法连接到 {host}'],
+  'sshError.details': ['Технические подробности', 'Technical details', 'Technische Einzelheiten', '技术详情'],
+  // Запись только с паролем: мониторинг и SFTP работают в фоне и не могут его ввести.
+  'card.password': ['Требуется пароль', 'Password required', 'Passwort erforderlich', '需要密码'],
+  'card.passwordHint': ['Мониторинг не запрашивает пароль и для этого сервера недоступен. Пароль вводится в SSH-терминале при подключении.', 'Monitoring cannot enter a password and is unavailable for this server. The password is entered in the SSH terminal when connecting.', 'Monitoring kann kein Passwort eingeben und ist für diesen Server nicht verfügbar. Das Passwort wird beim Verbinden im SSH-Terminal eingegeben.', '监控无法输入密码，因此对该服务器不可用。连接时在 SSH 终端中输入密码。'],
+  'card.hostkey': ['Ключ не подтверждён', 'Host key not trusted', 'Hostschlüssel nicht vertrauenswürdig', '主机密钥未受信任'],
+  'sftp.password': ['SFTP не работает с парольной аутентификацией: фоновая операция не запрашивает пароль. Используйте SSH-терминал.', 'SFTP does not work with password authentication: the background operation cannot ask for the password. Use the SSH terminal.', 'SFTP funktioniert nicht mit Passwortauthentifizierung: Der Hintergrundvorgang kann nicht nach dem Passwort fragen. Verwenden Sie das SSH-Terminal.', 'SFTP 不支持密码身份验证：后台操作无法询问密码。请使用 SSH 终端。'],
+  'newhost.keyPassword': ['Парольная аутентификация', 'Password authentication', 'Passwortauthentifizierung', '密码身份验证'],
+  'newhost.passwordHint': ['Пароль вводится в терминале при каждом подключении: OpenSSH запрашивает его сам. Fernruf его не сохраняет и не передаёт. Мониторинг и SFTP с паролем не работают.', 'The password is typed in the terminal each time you connect: OpenSSH asks for it itself. Fernruf neither stores nor passes it on. Monitoring and SFTP do not work with a password.', 'Das Passwort wird bei jeder Verbindung im Terminal eingegeben: OpenSSH fragt es selbst ab. Fernruf speichert und gibt es nicht weiter. Monitoring und SFTP funktionieren nicht mit Passwort.', '每次连接时在终端中输入密码：由 OpenSSH 自行提示。Fernruf 不保存也不传递密码。监控和 SFTP 不支持密码方式。'],
+  'newhost.result.timeout': ['Время ожидания подключения истекло.', 'The connection timed out.', 'Zeitüberschreitung beim Verbinden.', '连接超时。'],
+  'newhost.result.refused': ['Сервер отказал в подключении.', 'The server refused the connection.', 'Der Server hat die Verbindung abgelehnt.', '服务器拒绝了连接。'],
+  'newhost.result.dns': ['Имя сервера не разрешается в IP-адрес.', 'The server name does not resolve to an IP address.', 'Der Servername löst sich nicht zu einer IP-Adresse auf.', '服务器名称无法解析为 IP 地址。'],
+  'newhost.result.password': ['Сервер доступен и предлагает парольную аутентификацию. Пароль будет запрошен в терминале при подключении.', 'The server is reachable and offers password authentication. The password is asked for in the terminal when connecting.', 'Der Server ist erreichbar und bietet Passwortauthentifizierung an. Das Passwort wird beim Verbinden im Terminal abgefragt.', '服务器可访问并提供密码身份验证。连接时将在终端中提示输入密码。'],
+  'newhost.result.no_password': ['Сервер не предлагает парольную аутентификацию.', 'The server does not offer password authentication.', 'Der Server bietet keine Passwortauthentifizierung an.', '服务器不提供密码身份验证。'],
+  'newhost.error.auth': ['Парольная аутентификация не комбинируется с файлом ключа.', 'Password authentication is not combined with a key file.', 'Passwortauthentifizierung wird nicht mit einer Schlüsseldatei kombiniert.', '密码身份验证不能与密钥文件组合使用。']
 } as const;
 
 export type MessageKey = keyof typeof messages;
