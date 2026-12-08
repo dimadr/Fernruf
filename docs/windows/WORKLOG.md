@@ -78,6 +78,8 @@ Stage 1 не начинался. Push, merge, tag, release и GitHub Actions н�
   «ssh-agent недоступен», не пытаясь запустить Unix askpass.
 - `Cargo.lock` обновлён: добавлено семейство `windows 0.101`, существующие
   зависимости разведены по версиям.
+- Stage 1.1 закоммичен локально: `18f12d0`
+  (`feat(windows): add secure file layer and system OpenSSH paths`).
 
 ### Нативные тесты
 
