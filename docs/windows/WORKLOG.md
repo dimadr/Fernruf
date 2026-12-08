@@ -42,12 +42,12 @@ Stage 1 не начинался. Push, merge, tag, release и GitHub Actions н�
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-08, начало Stage 1.
+Обновлено: 2026-12-08, Stage 1.1 завершён и проверен нативно.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
-| 1.1 `local::private_file` + `window_geometry` | в работе | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json` |
+| 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | не начат | заменить `portable-pty` на `PtySystem`, подключить Job Object |
 | 1.3 Unix-gated модули | не начат | `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
@@ -57,25 +57,64 @@ Stage 1 не начинался. Push, merge, tag, release и GitHub Actions н�
 ### Выполнено
 
 - Stage 0 закрыт на `71db8cd`; Stage 1 разрешён.
-
-### Текущая работа
-
-- Реализация Windows `private_file` и атомарной записи геометрии окна.
+- `platform/windows/file.rs`: создание файла с protected DACL только для
+  текущего пользователя, `FILE_FLAG_OPEN_REPARSE_POINT`, отказ от reparse
+  point, каталога и hard link, проверка владельца, восстановление DACL и
+  повторная проверка, `write_atomic` через приватный временный файл и
+  `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+- `local::private_file` и `local::write_private_atomic` делегируют в
+  `platform/windows/file.rs`; `window_geometry::write` пишет атомарно.
+- `local::open` создаёт главный файл БД с приватным DACL и проверяет
+  `-wal`/`-shm`/`-journal` после включения WAL.
+- `win_error` сохраняет `ErrorKind::NotFound`, поэтому отсутствующий sidecar
+  не считается ошибкой, а реальный отказ DACL — считается.
+- `platform/openssh.rs`: абсолютный путь к системному OpenSSH
+  (`%SystemRoot%\System32\OpenSSH\*.exe` на Windows, `/usr/bin/*` на Unix),
+  без поиска по пользовательскому `PATH`; подключён в `ssh_config`,
+  `ssh_runner`, `auth`, `terminal`.
+- `platform/paths.rs`: домашний каталог OpenSSH — `USERPROFILE` на Windows,
+  `HOME` на Unix; `ssh_aliases` больше не требует `HOME` в Windows.
+- `auth::ssh_unlock` и `ssh_unlock_keys` на Windows возвращают явную ошибку
+  «ssh-agent недоступен», не пытаясь запустить Unix askpass.
+- `Cargo.lock` обновлён: добавлено семейство `windows 0.101`, существующие
+  зависимости разведены по версиям.
 
 ### Нативные тесты
 
-- Пока нет; после реализации — `cargo check --lib`, затем unit-тесты
-  `SecureFs`.
+Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
+
+- `cargo check --lib` — успешно.
+- `cargo test --lib` — **44 passed, 0 failed** (30.67 s).
+- `platform::windows::file::tests` — 4/4 на NTFS: создание/переоткрытие/
+  атомарная замена, отказ каталогу, hard link и symlink.
+- На exFAT (`D:`) ACL-тесты корректно пропускаются с сообщением
+  `filesystem does not store DACLs`; продакшен в этом случае fail-closed.
+- `platform::openssh::tests` — 4/4, включая `windows_ssh_binary_reports_a_version`
+  (`OpenSSH_for_Windows_9.5p2`).
+- `ssh_config::tests` — 6/6; сравнение с реальным `ssh -G` оставлено
+  Unix-only: Windows OpenSSH отклоняет конфиг во `%TEMP%` из-за постороннего
+  ACE в унаследованном ACL. Runtime-проверка на реальном
+  `%USERPROFILE%\.ssh\config` — задача FR-011.
+- `history::tests` — 5/5 после сохранения `NotFound` у отсутствующих
+  sidecar-файлов.
+- `auth::tests` — 2/2.
+
+Форматирование всего продуктового дерева не запускалось: `cargo fmt --all`
+даёт диффы в старых файлах, не относящихся к Stage 1.
 
 ### Оставшиеся блокеры
 
-- `window_geometry.rs:57/64` → `local::private_file` (`#[cfg(unix)]`).
-- Далее последуют `terminal.rs` и Unix-gated модули.
+- `terminal.rs` всё ещё использует `portable-pty`; нужен ConPTY + Job Object.
+- Unix-gated `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot`.
+- `applock.rs` — Windows stub без Credential Manager/Hello.
+- Tauri/WebView2/NSIS не собраны.
+- FR-011/FR-012 не проверены в runtime на Windows.
+- `ssh-agent` остаётся `Stopped`/`Disabled`; включение не запрашивалось.
 
 ### Следующий шаг
 
-- Добавить `platform/windows/file.rs`, делегировать `local::private_file`,
-  проверить нативно.
+- Stage 1.2: заменить `portable-pty` на `PtySystem`, подключить ConPTY и Job
+  Object из `lab/conpty-job`, сохранить bounded close и `degraded`.
 
 ---
 

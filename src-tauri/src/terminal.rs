@@ -657,7 +657,9 @@ pub(crate) fn interactive_args() -> &'static [&'static str] {
 fn command(kind: Kind, host: &str) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(match kind {
         Kind::Local => shell(),
-        Kind::Ssh => "/usr/bin/ssh".to_string(),
+        Kind::Ssh => crate::platform::openssh::program("ssh")
+            .to_string_lossy()
+            .into_owned(),
     });
     match kind {
         // A login shell gives the same PATH and aliases as Terminal.app.

@@ -80,10 +80,15 @@ pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
     };
 
     let path = wide(path);
+    let access = if create {
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC
+    } else {
+        FILE_GENERIC_READ | WRITE_DAC
+    };
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_ptr()),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC).0,
+            access.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             Some(&attributes),
             if create { OPEN_ALWAYS } else { OPEN_EXISTING },
@@ -404,13 +409,20 @@ fn unsafe_file(reason: &str) -> io::Error {
     io::Error::other(format!("Небезопасный файл локальных данных: {reason}"))
 }
 
+/// Keeps the Win32 error kind (notably `NotFound` for absent SQLite sidecars)
+/// while still adding the failing operation to the message.
 fn win_error(context: &str, error: windows::core::Error) -> io::Error {
+    let hresult = error.code().0 as u32;
+    if hresult & 0xffff_0000 == 0x8007_0000 {
+        let code = io::Error::from_raw_os_error((hresult & 0xffff) as i32);
+        return io::Error::new(code.kind(), format!("{context}: {error}"));
+    }
     io::Error::other(format!("{context}: {error}"))
 }
 
 fn win32_error(context: &str, status: WIN32_ERROR) -> io::Error {
     let code = io::Error::from_raw_os_error(status.0 as i32);
-    io::Error::other(format!("{context}: {code}"))
+    io::Error::new(code.kind(), format!("{context}: {code}"))
 }
 
 #[cfg(test)]
@@ -430,10 +442,32 @@ mod tests {
         ))
     }
 
+    /// exFAT and some network shares do not store security descriptors. The
+    /// production app-data directory is NTFS; on a non-ACL filesystem the
+    /// secure path correctly fails closed, so the ACL tests skip there.
+    fn acl_test_dir(test: &str) -> Option<std::path::PathBuf> {
+        let dir = temporary_dir(test);
+        fs::create_dir_all(&dir).ok()?;
+        let probe = dir.join(".probe");
+        match private_file(&probe, true) {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                Some(dir)
+            }
+            Err(error) if error.to_string().contains("DACL is not private") => {
+                eprintln!("skipping {test}: filesystem does not store DACLs");
+                let _ = fs::remove_dir_all(&dir);
+                None
+            }
+            Err(_) => Some(dir),
+        }
+    }
+
     #[test]
     fn creates_reopens_and_replaces_a_private_file() {
-        let dir = temporary_dir("write");
-        fs::create_dir_all(&dir).unwrap();
+        let Some(dir) = acl_test_dir("write") else {
+            return;
+        };
         let path = dir.join("window.json");
 
         write_atomic(&path, b"one").unwrap();
@@ -441,6 +475,7 @@ mod tests {
         let mut contents = String::new();
         file.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "one");
+        drop(file);
 
         write_atomic(&path, b"two").unwrap();
         let mut file = private_file(&path, false).unwrap();
@@ -453,16 +488,18 @@ mod tests {
 
     #[test]
     fn rejects_a_directory() {
-        let dir = temporary_dir("directory");
-        fs::create_dir_all(&dir).unwrap();
+        let Some(dir) = acl_test_dir("directory") else {
+            return;
+        };
         assert!(private_file(&dir, false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn rejects_a_hard_link() {
-        let dir = temporary_dir("hardlink");
-        fs::create_dir_all(&dir).unwrap();
+        let Some(dir) = acl_test_dir("hardlink") else {
+            return;
+        };
         let path = dir.join("data");
         let link = dir.join("link");
         write_atomic(&path, b"data").unwrap();
@@ -475,8 +512,9 @@ mod tests {
 
     #[test]
     fn rejects_a_symlink_when_it_can_be_created() {
-        let dir = temporary_dir("symlink");
-        fs::create_dir_all(&dir).unwrap();
+        let Some(dir) = acl_test_dir("symlink") else {
+            return;
+        };
         let target = dir.join("target");
         let link = dir.join("link");
         write_atomic(&target, b"target").unwrap();

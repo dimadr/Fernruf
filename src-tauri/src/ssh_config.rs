@@ -370,11 +370,7 @@ fn aliases(home: &Path) -> Result<Vec<String>, String> {
 #[tauri::command]
 pub async fn ssh_aliases(lock: State<'_, crate::applock::AppLock>) -> Result<Vec<String>, String> {
     lock.guard(std::time::Instant::now())?;
-    tauri::async_runtime::spawn_blocking(|| {
-        aliases(&PathBuf::from(
-            std::env::var_os("HOME").ok_or("HOME not set")?,
-        ))
-    })
+    tauri::async_runtime::spawn_blocking(|| aliases(&crate::platform::paths::home_dir()?))
     .await
     .map_err(|e| e.to_string())?
 }
@@ -425,7 +421,7 @@ pub(crate) fn details(alias: &str) -> Result<HostDetails, String> {
     if !valid_alias(alias) {
         return Err("Invalid SSH alias".into());
     }
-    let output = std::process::Command::new("/usr/bin/ssh")
+    let output = std::process::Command::new(crate::platform::openssh::program("ssh"))
         .args(["-G", "-T"])
         .arg(alias)
         .stdin(std::process::Stdio::null())
@@ -665,29 +661,36 @@ mod tests {
         f.put("z.inc", "Host server-*\nHostName second\n");
         f.put("conditional", "Host server-one hidden\nUser synthetic\n");
         assert_eq!(aliases(&f.0).unwrap(), ["server-one"]);
-        // Compare effective OpenSSH settings using absolute fixture Includes.
-        let config = f.0.join(".ssh/config");
-        fs::write(
-            &config,
-            format!(
-                "Include {}/*.inc\nMatch host first\nInclude {}/conditional\n",
-                f.0.join(".ssh").display(),
-                f.0.join(".ssh").display()
-            ),
-        )
-        .unwrap();
-        let out = std::process::Command::new("/usr/bin/ssh")
-            .args(["-G", "-T", "-F"])
-            .arg(config)
-            .arg("server-one")
-            .output()
+        // Windows OpenSSH rejects config files whose inherited ACL contains a
+        // foreign SID (the system %TEMP% ACL does). The `ssh -G` comparison is
+        // therefore Unix-only here; Windows runtime coverage belongs to FR-011
+        // against the real `%USERPROFILE%\.ssh\config`.
+        #[cfg(unix)]
+        {
+            // Compare effective OpenSSH settings using absolute fixture Includes.
+            let config = f.0.join(".ssh/config");
+            fs::write(
+                &config,
+                format!(
+                    "Include {}/*.inc\nMatch host first\nInclude {}/conditional\n",
+                    f.0.join(".ssh").display(),
+                    f.0.join(".ssh").display()
+                ),
+            )
             .unwrap();
-        assert!(out.status.success());
-        assert!(
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .lines()
-                .any(|s| s == "user synthetic")
-        );
+            let out = std::process::Command::new(crate::platform::openssh::program("ssh"))
+                .args(["-G", "-T", "-F"])
+                .arg(config)
+                .arg("server-one")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .lines()
+                    .any(|s| s == "user synthetic")
+            );
+        }
     }
 }

@@ -125,6 +125,9 @@ pub trait ManagedChild: Send {
     fn terminate_tree(&self) -> Result<()>;
 }
 
+pub mod openssh;
+pub mod paths;
+
 #[cfg(windows)]
 pub mod windows;
 

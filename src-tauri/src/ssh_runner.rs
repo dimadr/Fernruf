@@ -61,7 +61,7 @@ pub fn valid_alias(host: &str) -> bool {
 }
 
 fn command(host: &str, remote: &str) -> Command {
-    let mut command = Command::new("/usr/bin/ssh");
+    let mut command = Command::new(crate::platform::openssh::program("ssh"));
     command.args([
         "-n",
         "-T",

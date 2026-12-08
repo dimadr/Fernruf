@@ -82,7 +82,7 @@ async fn plan(document: &ssh_runner::Document, host: &str) -> Result<Unlock, Str
     if !ssh_runner::valid_alias(host) {
         return Err("Invalid SSH alias".into());
     }
-    let mut command = Command::new("/usr/bin/ssh");
+    let mut command = Command::new(crate::platform::openssh::program("ssh"));
     command.args([
         "-G",
         "-T",
@@ -136,6 +136,10 @@ pub async fn ssh_unlock_keys(
     host: String,
     lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<Vec<String>, String> {
+    if cfg!(windows) {
+        let _ = (&host, &lock);
+        return Err("Разблокировка ключей через ssh-agent недоступна в Windows".into());
+    }
     lock.guard(std::time::Instant::now())?;
     let document = ssh_runner::document()?;
     let keys = plan(&document, &host).await?.keys;
@@ -149,45 +153,54 @@ pub async fn ssh_unlock(
     key: String,
     lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<(), crate::host_error::HostError> {
-    lock.guard(std::time::Instant::now())?;
-    let document = ssh_runner::document()?;
-    let plan = plan(&document, &host).await?;
-    if !plan.keys.contains(&key) {
-        return Err("IdentityFile изменился".into());
-    }
-    let mut command = Command::new("/usr/bin/ssh-add");
-    #[cfg(target_os = "macos")]
-    command
-        .env(
-            "SSH_ASKPASS",
-            env::current_exe().map_err(|e| e.to_string())?,
-        )
-        .env("SSH_MANAGER_LOCAL_ASKPASS", "1")
-        .env("APPLE_SSH_ADD_BEHAVIOR", "openssh");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        let helper = [
-            "/usr/lib/openssh/gnome-ssh-askpass",
-            "/usr/bin/ssh-askpass",
-            "/usr/libexec/openssh/ssh-askpass",
-        ]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())
-        .ok_or("Установите системный ssh-askpass")?;
-        command.env("SSH_ASKPASS", helper);
+        let _ = (host, key, lock);
+        Err("Разблокировка ключей через ssh-agent недоступна в Windows".into())
     }
-    command
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env("SSH_AUTH_SOCK", plan.socket)
-        .args(plan.constraints)
-        .arg("--")
-        .arg(key);
-    let result = ssh_runner::bounded_in(&document, command, Duration::from_secs(120)).await?;
-    if !result.status.success() {
-        return Err("Локальная разблокировка отменена или не удалась".into());
+    #[cfg(unix)]
+    {
+        lock.guard(std::time::Instant::now())?;
+        let document = ssh_runner::document()?;
+        let plan = plan(&document, &host).await?;
+        if !plan.keys.contains(&key) {
+            return Err("IdentityFile изменился".into());
+        }
+        let mut command = Command::new(crate::platform::openssh::program("ssh-add"));
+        #[cfg(target_os = "macos")]
+        command
+            .env(
+                "SSH_ASKPASS",
+                env::current_exe().map_err(|e| e.to_string())?,
+            )
+            .env("SSH_MANAGER_LOCAL_ASKPASS", "1")
+            .env("APPLE_SSH_ADD_BEHAVIOR", "openssh");
+        #[cfg(not(target_os = "macos"))]
+        {
+            let helper = [
+                "/usr/lib/openssh/gnome-ssh-askpass",
+                "/usr/bin/ssh-askpass",
+                "/usr/libexec/openssh/ssh-askpass",
+            ]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .ok_or("Установите системный ssh-askpass")?;
+            command.env("SSH_ASKPASS", helper);
+        }
+        command
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("SSH_AUTH_SOCK", plan.socket)
+            .args(plan.constraints)
+            .arg("--")
+            .arg(key);
+        let result =
+            ssh_runner::bounded_in(&document, command, Duration::from_secs(120)).await?;
+        if !result.status.success() {
+            return Err("Локальная разблокировка отменена или не удалась".into());
+        }
+        crate::probe(&document, host, false).await?;
+        Ok(())
     }
-    crate::probe(&document, host, false).await?;
-    Ok(())
 }
 
 #[cfg(test)]
