@@ -51,7 +51,7 @@ Stage 1 не начинался. Push, merge, tag, release и GitHub Actions н�
 | 1.2 `terminal.rs` / ConPTY + Job | не начат | заменить `portable-pty` на `PtySystem`, подключить Job Object |
 | 1.3 Unix-gated модули | не начат | `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
-| 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe` |
+| 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
 
 ### Выполнено
@@ -95,8 +95,8 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
   (`OpenSSH_for_Windows_9.5p2`).
 - `ssh_config::tests` — 6/6; сравнение с реальным `ssh -G` оставлено
   Unix-only: Windows OpenSSH отклоняет конфиг во `%TEMP%` из-за постороннего
-  ACE в унаследованном ACL. Runtime-проверка на реальном
-  `%USERPROFILE%\.ssh\config` — задача FR-011.
+  ACE в унаследованном ACL. **Это не исправление:** нативный `ssh -G`-тест с
+  корректным private DACL остаётся незакрытой задачей Stage 1.
 - `history::tests` — 5/5 после сохранения `NotFound` у отсутствующих
   sidecar-файлов.
 - `auth::tests` — 2/2.
@@ -106,6 +106,10 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
 
 ### Оставшиеся блокеры
 
+- **Открытая задача Stage 1:** вернуть нативный Windows-тест `ssh -G` на
+  конфиге с корректным private DACL (не `%TEMP%` с чужим ACE). Unix-only
+  сравнение не закрывает этот пункт; сейчас проверен только резолвер
+  `System32\OpenSSH\ssh.exe` через `ssh -V`.
 - `terminal.rs` всё ещё использует `portable-pty`; нужен ConPTY + Job Object.
 - Unix-gated `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot`.
 - `applock.rs` — Windows stub без Credential Manager/Hello.

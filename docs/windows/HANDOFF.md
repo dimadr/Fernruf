@@ -462,11 +462,15 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
 - OpenSSH probe только читает; служба агента не включалась, ACL и конфиг не
   менялись.
 
-## 11. Следующий этап (Stage 1, не начат)
+## 11. Следующий этап
 
-1. Исправить `window_geometry.rs`/`local::private_file`: Windows-безопасный
-   файл с private DACL и отказом от reparse, затем повторить native
-   `cargo check --lib`.
+Актуальный статус Stage 1 ведётся в `WORKLOG.md`, раздел
+«Stage 1 — Current Status». Stage 1.1 (SecureFs, system OpenSSH paths)
+закрыт; отдельная незакрытая задача — native `ssh -G`-тест с корректным
+private DACL, а не исключение из Windows-тестов.
+
+1. ~~Исправить `window_geometry.rs`/`local::private_file`~~ — выполнено в
+   Stage 1.1 (`18f12d0`).
 2. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код
    и снять матрицу ошибок на реальном `ssh.exe`.
 3. Заменить `portable-pty` в `terminal.rs` на `PtySystem`; подключить Job
