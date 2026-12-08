@@ -6,6 +6,7 @@
 Worktree: `/Volumes/WORK1/Development/Windows`
 Исходный worktree: `/Volumes/WORK1/Development/projects/ssh-manager` — не изменялся; там остаётся незакоммиченная работа GLM-5.4 по 0.8.3 (FR-011/FR-012).
 Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь `dimadr`, компьютер `DMITRY`, русская локаль; рабочая копия `D:\Development\Fernruf`.
+Подробный журнал работ, ошибок и проверок: `docs/windows/WORKLOG.md`.
 
 Статус: Stage 0 lab проверен нативно. На Windows прошли 9/9 unit-тестов и
 8/8 integration-тестов, `cargo fmt` и `cargo clippy -D warnings` чисты,
