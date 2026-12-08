@@ -92,6 +92,18 @@ pub fn private_file(path: &Path, create: bool) -> std::io::Result<std::fs::File>
     Ok(file)
 }
 
+#[cfg(windows)]
+pub fn private_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    crate::platform::windows::file::private_file(path, create)
+}
+
+/// Windows-only atomic replacement. The macOS branch keeps its existing write
+/// path until the same helper is ported there separately.
+#[cfg(windows)]
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::platform::windows::file::write_atomic(path, bytes)
+}
+
 pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
     #[cfg(unix)]
     {
@@ -106,6 +118,12 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        // The main database may not exist yet; create it with the private DACL
+        // before SQLite opens it. Sidecars are fixed after WAL is enabled.
+        private_file(path, true).map_err(|e| e.to_string())?;
+    }
     let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_secs(3))
@@ -118,5 +136,20 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
     }
     conn.execute_batch(&format!("PRAGMA synchronous=NORMAL;\n{schema}"))
         .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        // SQLite creates -wal/-shm itself with inherited access. They are
+        // reachable only through the app-data directory, but apply the same
+        // private DACL and reparse checks as the main database.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match private_file(Path::new(&sidecar), false) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
     Ok(conn)
 }

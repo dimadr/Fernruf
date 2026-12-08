@@ -40,6 +40,45 @@ Stage 1 не начинался. Push, merge, tag, release и GitHub Actions н�
 
 ---
 
+## Stage 1 — Current Status
+
+Обновлено: 2026-12-08, начало Stage 1.
+Ветка: `windows-foundation`. macOS-ветка не изменяется.
+
+| Этап | Статус | Результат |
+| --- | --- | --- |
+| 1.1 `local::private_file` + `window_geometry` | в работе | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json` |
+| 1.2 `terminal.rs` / ConPTY + Job | не начат | заменить `portable-pty` на `PtySystem`, подключить Job Object |
+| 1.3 Unix-gated модули | не начат | `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
+| 1.4 `applock` | не начат | Windows Credential Manager/Hello |
+| 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe` |
+| 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
+
+### Выполнено
+
+- Stage 0 закрыт на `71db8cd`; Stage 1 разрешён.
+
+### Текущая работа
+
+- Реализация Windows `private_file` и атомарной записи геометрии окна.
+
+### Нативные тесты
+
+- Пока нет; после реализации — `cargo check --lib`, затем unit-тесты
+  `SecureFs`.
+
+### Оставшиеся блокеры
+
+- `window_geometry.rs:57/64` → `local::private_file` (`#[cfg(unix)]`).
+- Далее последуют `terminal.rs` и Unix-gated модули.
+
+### Следующий шаг
+
+- Добавить `platform/windows/file.rs`, делегировать `local::private_file`,
+  проверить нативно.
+
+---
+
 ## 1. Задача и ограничения
 
 Цель Stage 0:

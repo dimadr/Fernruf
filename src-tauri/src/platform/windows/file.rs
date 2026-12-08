@@ -1,0 +1,489 @@
+//! Windows secure file primitives for Fernruf local data.
+//!
+//! The macOS implementation checks `O_NOFOLLOW`, `nlink == 1`, `uid == euid`
+//! and mode `0600`. The Windows implementation keeps the same guarantees with
+//! native objects instead of a compile-only stub:
+//!
+//! - new files are created with a protected DACL that grants only the current
+//!   token user;
+//! - files are opened with `FILE_FLAG_OPEN_REPARSE_POINT`; reparse points,
+//!   directories and hard links are rejected;
+//! - the owner must belong to the current token and the DACL must be the
+//!   private one above. If the file is ours but the DACL is inherited or too
+//!   broad, the private DACL is applied and re-verified; a foreign owner is
+//!   rejected;
+//! - `write_atomic` writes a private temporary file in the target directory,
+//!   flushes it and replaces the destination with
+//!   `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+//!
+//! No secret material is read, formatted or logged here. Errors carry only the
+//! Win32 operation name and a short reason.
+
+use std::{
+    ffi::{OsString, c_void},
+    fs::{self, File},
+    io::{self, Write},
+    mem::size_of,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::Path,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree, WIN32_ERROR},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, ACE_FLAGS,
+            AclSizeInformation, AddAccessAllowedAceEx, CheckTokenMembership,
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+            GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl,
+            InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED,
+            SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
+        },
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
+        },
+        System::{
+            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    },
+    core::{BOOL, PCWSTR},
+};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Opens or creates a local data file with the Windows equivalent of mode
+/// `0600`: a protected DACL for the current token user, no reparse point and
+/// no hard links.
+pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
+    let user = CurrentUser::new()?;
+    let acl = AclStorage::private_for(user.sid())?;
+    let descriptor = private_security_descriptor(acl.as_ptr())?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&descriptor as *const SECURITY_DESCRIPTOR).cast_mut().cast(),
+        bInheritHandle: BOOL(0),
+    };
+
+    let path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            Some(&attributes),
+            if create { OPEN_ALWAYS } else { OPEN_EXISTING },
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| win_error("CreateFileW", error))?;
+
+    // Own the handle immediately so every error path closes it.
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    let handle = HANDLE(file.as_raw_handle());
+
+    let info = file_information(handle)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return Err(unsafe_file("not a regular file"));
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(unsafe_file("hard link count is not one"));
+    }
+
+    let (owner, dacl, security) = security_info(handle)?;
+    let verdict = (|| {
+        if !token_contains(&user, owner)? {
+            return Err(unsafe_file("owner is not the current user"));
+        }
+        if dacl_is_private(security, dacl, user.sid()) {
+            return Ok(());
+        }
+
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(acl.as_ptr()),
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(win32_error("SetSecurityInfo", status));
+        }
+
+        let (_, dacl, security) = security_info(handle)?;
+        let private = dacl_is_private(security, dacl, user.sid());
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(security)));
+        }
+        if private {
+            Ok(())
+        } else {
+            Err(unsafe_file("DACL is not private"))
+        }
+    })();
+
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(security)));
+    }
+    verdict?;
+    Ok(file)
+}
+
+/// Replaces `path` through a private temporary file in the same directory.
+/// `MoveFileExW` is atomic on a local NTFS volume; `MOVEFILE_WRITE_THROUGH`
+/// makes the replacement durable before it returns.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut temporary = OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(".{}.{}.{}.tmp", std::process::id(), stamp, counter));
+    let temporary = parent.join(temporary);
+
+    let result = (|| {
+        let mut file = private_file(&temporary, true)?;
+        file.set_len(0)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    let from = wide(from);
+    let to = wide(to);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| win_error("MoveFileExW", error))
+}
+
+fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) }
+        .map_err(|error| win_error("GetFileInformationByHandle", error))?;
+    Ok(info)
+}
+
+/// Returns the owner SID, DACL and the security descriptor allocation that
+/// must be released with `LocalFree`.
+fn security_info(handle: HANDLE) -> io::Result<(PSID, *mut ACL, *mut c_void)> {
+    let mut owner = PSID::default();
+    let mut dacl = ptr::null_mut();
+    let mut security = PSECURITY_DESCRIPTOR::default();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut security),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(win32_error("GetSecurityInfo", status));
+    }
+    Ok((owner, dacl, security.0))
+}
+
+fn dacl_is_private(security: *mut c_void, dacl: *const ACL, user: PSID) -> bool {
+    if security.is_null() || dacl.is_null() {
+        return false;
+    }
+
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe {
+        GetSecurityDescriptorControl(PSECURITY_DESCRIPTOR(security), &mut control, &mut revision)
+    }
+    .is_err()
+    {
+        return false;
+    }
+    if control & SE_DACL_PROTECTED.0 == 0 {
+        return false;
+    }
+
+    let mut info = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    if info.AceCount != 1 {
+        return false;
+    }
+
+    let mut ace = ptr::null_mut();
+    if unsafe { GetAce(dacl, 0, &mut ace) }.is_err() || ace.is_null() {
+        return false;
+    }
+    let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+    if unsafe { (*ace).Header.AceType } != ACCESS_ALLOWED_ACE_TYPE as u8 {
+        return false;
+    }
+    if unsafe { (*ace).Mask } & FILE_ALL_ACCESS.0 != FILE_ALL_ACCESS.0 {
+        return false;
+    }
+
+    let sid = PSID(unsafe { ptr::addr_of!((*ace).SidStart) }.cast_mut().cast());
+    unsafe { EqualSid(sid, user).is_ok() }
+}
+
+struct CurrentUser {
+    // `Vec<usize>` keeps the buffer at least pointer-aligned for TOKEN_USER.
+    buffer: Vec<usize>,
+}
+
+impl CurrentUser {
+    fn new() -> io::Result<Self> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(|error| win_error("OpenProcessToken", error))?;
+
+        let result = (|| {
+            let mut length = 0u32;
+            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut length) };
+            if length == 0 {
+                return Err(io::Error::other(
+                    "GetTokenInformation returned an empty token user",
+                ));
+            }
+            let words = (length as usize).div_ceil(size_of::<usize>());
+            let mut buffer = vec![0usize; words.max(1)];
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buffer.as_mut_ptr().cast()),
+                    (buffer.len() * size_of::<usize>()) as u32,
+                    &mut length,
+                )
+            }
+            .map_err(|error| win_error("GetTokenInformation", error))?;
+            Ok(Self { buffer })
+        })();
+
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        result
+    }
+
+    fn sid(&self) -> PSID {
+        unsafe { (*self.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+struct AclStorage {
+    // `Vec<u32>` keeps the ACL aligned to 4 bytes.
+    words: Vec<u32>,
+}
+
+impl AclStorage {
+    fn private_for(user: PSID) -> io::Result<Self> {
+        let sid_length = unsafe { GetLengthSid(user) } as usize;
+        let size = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()
+            + sid_length;
+        let words = size.div_ceil(size_of::<u32>());
+        let mut words = vec![0u32; words.max(1)];
+        let acl = words.as_mut_ptr().cast::<ACL>();
+
+        unsafe {
+            InitializeAcl(acl, size as u32, ACL_REVISION)
+                .map_err(|error| win_error("InitializeAcl", error))?;
+            AddAccessAllowedAceEx(acl, ACL_REVISION, ACE_FLAGS(0), FILE_ALL_ACCESS.0, user)
+                .map_err(|error| win_error("AddAccessAllowedAceEx", error))?;
+        }
+        Ok(Self { words })
+    }
+
+    fn as_ptr(&self) -> *const ACL {
+        self.words.as_ptr().cast()
+    }
+}
+
+fn private_security_descriptor(acl: *const ACL) -> io::Result<SECURITY_DESCRIPTOR> {
+    let mut descriptor = SECURITY_DESCRIPTOR {
+        Revision: 0,
+        Sbz1: 0,
+        Control: SECURITY_DESCRIPTOR_CONTROL(0),
+        Owner: PSID::default(),
+        Group: PSID::default(),
+        Sacl: ptr::null_mut(),
+        Dacl: ptr::null_mut(),
+    };
+    unsafe {
+        InitializeSecurityDescriptor(
+            PSECURITY_DESCRIPTOR((&mut descriptor as *mut SECURITY_DESCRIPTOR).cast()),
+            SECURITY_DESCRIPTOR_REVISION,
+        )
+        .map_err(|error| win_error("InitializeSecurityDescriptor", error))?;
+        SetSecurityDescriptorDacl(
+            PSECURITY_DESCRIPTOR((&mut descriptor as *mut SECURITY_DESCRIPTOR).cast()),
+            true,
+            Some(acl),
+            false,
+        )
+        .map_err(|error| win_error("SetSecurityDescriptorDacl", error))?;
+        SetSecurityDescriptorControl(
+            PSECURITY_DESCRIPTOR((&mut descriptor as *mut SECURITY_DESCRIPTOR).cast()),
+            SE_DACL_PROTECTED,
+            SE_DACL_PROTECTED,
+        )
+        .map_err(|error| win_error("SetSecurityDescriptorControl", error))?;
+    }
+    Ok(descriptor)
+}
+
+fn token_contains(user: &CurrentUser, sid: PSID) -> io::Result<bool> {
+    if unsafe { EqualSid(user.sid(), sid) }.is_ok() {
+        return Ok(true);
+    }
+    let mut member = BOOL(0);
+    unsafe { CheckTokenMembership(None, sid, &mut member) }
+        .map_err(|error| win_error("CheckTokenMembership", error))?;
+    Ok(member.as_bool())
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn unsafe_file(reason: &str) -> io::Error {
+    io::Error::other(format!("Небезопасный файл локальных данных: {reason}"))
+}
+
+fn win_error(context: &str, error: windows::core::Error) -> io::Error {
+    io::Error::other(format!("{context}: {error}"))
+}
+
+fn win32_error(context: &str, status: WIN32_ERROR) -> io::Error {
+    let code = io::Error::from_raw_os_error(status.0 as i32);
+    io::Error::other(format!("{context}: {code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn temporary_dir(test: &str) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "fernruf-securefs-{test}-{}-{stamp}-{counter}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn creates_reopens_and_replaces_a_private_file() {
+        let dir = temporary_dir("write");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("window.json");
+
+        write_atomic(&path, b"one").unwrap();
+        let mut file = private_file(&path, false).unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "one");
+
+        write_atomic(&path, b"two").unwrap();
+        let mut file = private_file(&path, false).unwrap();
+        contents.clear();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "two");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_directory() {
+        let dir = temporary_dir("directory");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(private_file(&dir, false).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_hard_link() {
+        let dir = temporary_dir("hardlink");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data");
+        let link = dir.join("link");
+        write_atomic(&path, b"data").unwrap();
+        if fs::hard_link(&path, &link).is_ok() {
+            assert!(private_file(&path, false).is_err());
+            let _ = fs::remove_file(&link);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_symlink_when_it_can_be_created() {
+        let dir = temporary_dir("symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("link");
+        write_atomic(&target, b"target").unwrap();
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert!(private_file(&link, false).is_err());
+            let _ = fs::remove_file(&link);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

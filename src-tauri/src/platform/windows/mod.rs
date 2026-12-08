@@ -7,6 +7,9 @@
 //! - `ProcessTree` / `ManagedChild`: Job Object with `KILL_ON_JOB_CLOSE` and an
 //!   explicit I/O completion port for accounting.
 //!
-//! `SecureFs`, `SecretStore`, `Biometric`, `SessionEvents`, `OpenSsh`,
-//! `LocalFs` and `Paths` stay in their current modules until their Windows
-//! requirements are tested. This file is a marker, not a second implementation.
+//! `SecureFs` is implemented in [`file`]: private DACL, reparse/hard-link
+//! rejection and atomic replacement. `SecretStore`, `Biometric`,
+//! `SessionEvents`, `OpenSsh`, `LocalFs` and `Paths` stay in their current
+//! modules until their Windows requirements are tested.
+
+pub mod file;

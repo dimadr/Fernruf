@@ -1,4 +1,6 @@
-use std::{io::{Read, Write}, path::Path};
+use std::{io::Read, path::Path};
+#[cfg(not(windows))]
+use std::io::Write;
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
 use crate::local;
@@ -61,9 +63,19 @@ fn read(path: &Path) -> Option<Record> {
 }
 
 fn write(path: &Path, record: Record) -> std::io::Result<()> {
-    let mut file = local::private_file(path, true)?;
-    file.set_len(0)?;
-    file.write_all(&serde_json::to_vec(&record).map_err(std::io::Error::other)?)
+    let bytes = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+    #[cfg(windows)]
+    {
+        // A private temporary file plus an atomic replace: a crash or a
+        // concurrent reader never sees a half-written geometry record.
+        local::write_private_atomic(path, &bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut file = local::private_file(path, true)?;
+        file.set_len(0)?;
+        file.write_all(&bytes)
+    }
 }
 
 fn area<R: tauri::Runtime>(window: &WebviewWindow<R>) -> Option<(f64, f64, f64)> {
