@@ -1,8 +1,10 @@
 # Windows OpenSSH adapter
 
-Status: design and probe plan. No native Windows run has been performed on this
-workstation, so every statement marked **unconfirmed** still needs the check
-listed next to it.
+Status: design and probe plan, plus a native read-only probe on Windows 11 x64
+(build 26300). The probe confirmed the system binary, version, signature, PATH,
+`.ssh` layout and the disabled agent. Runtime FR-011/FR-012 checks and the
+product adapter are still **unconfirmed**; each statement marked that way still
+needs the check listed next to it.
 
 Scope: the Windows port of Fernruf's OpenSSH integration. FR-011 (password
 authentication) and FR-012 (SSH error classification) are being implemented for
@@ -81,10 +83,22 @@ different boundary.
 version and hashes. It is read-only and does not run an untrusted candidate
 version probe.
 
+Native probe result (2026-12-07): `C:\WINDOWS\System32\OpenSSH\ssh.exe`,
+`OpenSSH_for_Windows_9.5p2`, SHA-256
+`98D447730047F5DF91373E852D057928A921C3D1E89938700AB656BA84B19DC8`,
+Authenticode `Valid`, signer `CN=Microsoft Windows, O=Microsoft Corporation`,
+thumbprint `667BBA1E1F478221AA65DE4F75187A751B03A453`. The probe records the
+`Get-AuthenticodeSignature` result; whether the package is catalog-signed or
+embedded-signed is still not distinguished.
+
 ## 3. Version and capabilities
 
 Windows OpenSSH is an optional feature whose version follows the Windows build.
 Do not assume the upstream OpenSSH version or the macOS option set.
+
+Native probe: `OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2`,
+product version `OpenSSH_9.5p2 for Windows`. Argument acceptance and `ssh -G`
+were not exercised.
 
 - Parse `ssh -V` output (`OpenSSH_for_Windows_X.YpZ, LibreSSL ...`) into a
   capability record.
@@ -104,6 +118,10 @@ Do not assume the upstream OpenSSH version or the macOS option set.
 ## 4. Paths and configuration
 
 Windows OpenSSH does not use the Unix `/etc/ssh` layout or Git Bash's `HOME`.
+
+Native probe: profile `C:\Users\dimadr`, `.ssh` exists, `config` is 6 564 bytes,
+`known_hosts` is 28 721 bytes, and the system-wide
+`C:\ProgramData\ssh\ssh_config` is absent. `ssh -G` was not run.
 
 - Resolve the canonical profile with
   `SHGetKnownFolderPath(FOLDERID_Profile)`. Do not trust an inherited
@@ -140,6 +158,11 @@ The Windows OpenSSH agent is a service, not a Unix socket:
   agent. Reject Unix socket paths on Windows.
 
 Detection:
+
+Native probe: service `ssh-agent` is `Stopped` with start type `Disabled`; no
+`ssh-agent` process and no `\\.\pipe\openssh-ssh-agent`; `SSH_AUTH_SOCK` is not
+set; `ssh-add -l` returns `exit=2` and `Error connecting to agent`. The probe
+did not start or enable the service.
 
 - Run `ssh-add.exe -l` with a bounded timeout (10 seconds is enough on a local
   machine). Exit code 0 means keys exist, 1 means no identities, 2 means the

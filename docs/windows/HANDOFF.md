@@ -5,11 +5,15 @@
 База: `1f0db3b` (0.8.2)
 Worktree: `/Volumes/WORK1/Development/Windows`
 Исходный worktree: `/Volumes/WORK1/Development/projects/ssh-manager` — не изменялся; там остаётся незакоммиченная работа GLM-5.4 по 0.8.3 (FR-011/FR-012).
+Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь `dimadr`, компьютер `DMITRY`, русская локаль; рабочая копия `D:\Development\Fernruf`.
 
-Статус: код PoC написан и проверен кросс-компиляцией под
-`x86_64-pc-windows-msvc`; нативной Windows-машины на этом рабочем месте нет,
-поэтому runtime-тесты не выполнялись. Локальный commit в ветку; push, merge,
-tag, release и GitHub Actions не выполнялись.
+Статус: Stage 0 lab проверен нативно. На Windows прошли 9/9 unit-тестов и
+8/8 integration-тестов, `cargo fmt` и `cargo clippy -D warnings` чисты,
+smoke-run завершился с `degraded: false`. Продукт нативно доходит до
+type-check, но `cargo check --lib` падает на `window_geometry.rs` из-за
+Unix-only `local::private_file`; это первый продуктовый блокер, а не
+отсутствие Windows-машины. Локальный commit в ветку; push, merge, tag,
+release и GitHub Actions не выполнялись.
 
 ## 1. Цель этапа
 
@@ -38,16 +42,32 @@ PoC не является продуктовой интеграцией и не 
 - Добавлен скелет `src-tauri/src/platform/{mod.rs,windows/mod.rs,macos/mod.rs}`
   и одна строка `mod platform;` в `lib.rs`; поведение macOS не менялось.
 - В `.gitignore` добавлен `/.build/`.
+- Нативно на `ssh 102` проверены lab-тесты, `cargo fmt`, `cargo clippy`,
+  smoke-run и read-only OpenSSH probe; результат ниже.
+- Rust поставлен standalone в `D:\Development\tools\rust` (1.100.1), потому что
+  rustup на exFAT падает на создании hardlink. `CARGO_HOME`, `TEMP` и `TMP`
+  вынесены на `D:`; на `C:` ничего не устанавливалось.
+- Исправлены дефекты, найденные только нативно:
+  `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` теперь получает само значение `HPCON`;
+  pipe-концы закрываются после `CreateProcessW`; child получает
+  `STARTF_USESTDHANDLES` с невалидными std-handle; `read_until` сохраняет
+  байты после маркера в `pending`; тесты размера консоли больше не зависят от
+  локализованного `mode con`.
+- `cargo check --locked --lib` для продукта запущен нативно с MSVC; зависимости,
+  включая bundled SQLite, собрались, после чего product crate упал на
+  `window_geometry.rs` (см. §5.3).
 
 ## 3. Реализованные гарантии PoC
 
 - **Job до первой инструкции.** Предпочтительный путь:
   `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_JOB_LIST`, `bInheritHandles=false`.
-  После `CreateProcessW` вызывается `IsProcessInJob`; при отрицательном
-  результате процесс завершается.
+  После `CreateProcessW` вызывается `IsProcessInJob`; при `false` или ошибке
+  запроса процесс завершается.
 - **Разрешённый fallback.** `CREATE_SUSPENDED` → `AssignProcessToJobObject` →
   повторная `IsProcessInJob` → `ResumeThread`. Любая ошибка до resume
-  завершает процесс; resume не выполняется.
+  завершает процесс; resume не выполняется. `ResumeThread` должен вернуть
+  previous suspend count `1`; `0` или `>1` считаются нарушением и завершают
+  процесс.
 - **Breakaway запрещён.** Не выставляются
   `JOB_OBJECT_LIMIT_BREAKAWAY_OK` и
   `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`. Тест запускает helper, который
@@ -67,12 +87,24 @@ PoC не является продуктовой интеграцией и не 
   `DeleteProcThreadAttributeList`; тест сравнивает `GetProcessHandleCount`
   до и после шести сессий.
 
+Нативно на Windows 11 `26300` подтверждено:
+
+- `strategy=AttributeJobList`, `in_job=true`; fallback не потребовался;
+- `descendant_process_is_in_the_job` и
+  `leader_exit_does_not_orphan_descendant` проходят;
+- breakaway helper получает `ERROR_ACCESS_DENIED (5)`;
+- HANDLE не растут: `before=103 after=103` на шести сессиях;
+- `ResizePseudoConsole(120, 40)` виден дочернему процессу как `120x40`
+  (`console_size.exe`, `GetConsoleScreenBufferInfo`);
+- teardown с живым child укладывается в deadline и даёт `degraded: false`;
+- `read_until` не теряет байты после маркера (два unit-теста на pending-buffer).
+
 ## 4. Файлы
 
 | Путь | Назначение |
 | --- | --- |
 | `lab/conpty-job/Cargo.toml` | отдельный crate; `windows 0.101` только для Windows |
-| `lab/conpty-job/src/win/session.rs` | ConPTY, Job-атрибут, fallback, close report |
+| `lab/conpty-job/src/win/session.rs` | ConPTY, Job-атрибут, fallback, close report, pending-buffer |
 | `lab/conpty-job/src/win/job.rs` | Job, IOCP, accounting, bounded worker |
 | `lab/conpty-job/src/win/io.rs` | reader/writer threads, cancellation |
 | `lab/conpty-job/src/win/handles.rs` | RAII HANDLE и attribute list |
@@ -80,18 +112,22 @@ PoC не является продуктовой интеграцией и не 
 | `lab/conpty-job/src/cmdline.rs` | Windows quoting, unit-тесты |
 | `lab/conpty-job/src/main.rs` | интерактивный smoke-run |
 | `lab/conpty-job/src/bin/breakaway_child.rs` | helper для breakaway-теста |
-| `lab/conpty-job/tests/poc.rs` | 7 Windows integration-тестов |
+| `lab/conpty-job/src/bin/console_size.rs` | locale-independent размер консоли для тестов |
+| `lab/conpty-job/tests/poc.rs` | 8 Windows integration-тестов |
 | `scripts/windows/openssh-probe.ps1` | read-only диагностика OpenSSH |
-| `docs/windows/openssh.md` | доверие, пути, агент, FR-011/FR-012 |
+| `docs/windows/openssh.md` | доверие, пути, агент, FR-011/FR-012, нативные findings |
 | `docs/windows/BUILD.md` | нативная сборка и запуск |
 | `docs/windows/ci/windows-foundation.yml` | неактивный manual-only шаблон |
 | `src-tauri/src/platform/mod.rs` | границы PtySystem/ProcessTree + карта подсистем |
 | `src-tauri/src/platform/windows/mod.rs` | маркер Windows-адаптеров |
 | `src-tauri/src/platform/macos/mod.rs` | маркер: macOS остаётся эталоном |
 
+Временный `lab/conpty-job/tests/diag.rs` использовался для диагностики и
+удалён; в коммит он не входит.
+
 ## 5. Что фактически проверено
 
-macOS arm64, без Windows runtime:
+### 5.1 macOS arm64, кросс-проверка (ранее в этой ветке)
 
 ```text
 cargo fmt --all -- --check
@@ -107,93 +143,276 @@ cargo check --target x86_64-pc-windows-msvc --all-targets
 
 rustc --edition 2024 --target x86_64-pc-windows-msvc
   --crate-type lib --emit metadata src-tauri/src/platform/mod.rs
-  -> OK (скелет компилируется как отдельный модуль; не продуктовая интеграция)
+  -> OK (скелет компилируется как отдельный модуль)
 
 cargo check --target x86_64-pc-windows-msvc --lib
   (src-tauri, продукт)
   -> failed в libsqlite3-sys: bundled SQLite компилируется clang'ом
      с --target=x86_64-pc-windows-msvc, macOS SDK не содержит
      Windows-заголовков; ошибка "stdlib.h file not found".
-     Это остановка в C build script до проверки Rust-кода продукта.
-
-cargo clippy --target x86_64-pc-windows-msvc
-  -> не запускался: 'cargo-clippy' не установлен для
-     stable-aarch64-apple-darwin.
 ```
 
-Отдельно, по чтению кода: `src-tauri/src/host_error.rs` компилируется на всех
-платформах и импортирует `crate::host_setup::connection_failure`, а
-`host_setup` — `#[cfg(unix)]`. На нативной Windows-сборке это даст `E0432`,
-пока общие helpers FR-011/FR-012 не вынесены в platform-neutral модуль. Это
-вывод из кода, не результат нативного запуска.
+Эти строки фиксируют кросс-проверку, а не нативный runtime. Нативный запуск
+ниже использует MSVC и реальный Windows.
 
-## 6. Что не проверено (требует Windows 11 x64)
+### 5.2 Нативный lab: Windows 11 x64, build 26300
 
-Все runtime-свойства Win32:
+Окружение:
 
-- `CreatePseudoConsole` / `ResizePseudoConsole` / `ClosePseudoConsole`;
-- фактическое поведение `ClosePseudoConsole` на конкретной сборке Windows 11
-  (включая 24H2) и достаточность дренажа;
-- `PROC_THREAD_ATTRIBUTE_JOB_LIST` на целевой сборке и сохранность `lpValue`
-  до удаления attribute list;
-- `IsProcessInJob` при вложенных Job (если сам процесс уже в Job);
-- `ResumeThread` и suspended-fallback;
-- `CancelSynchronousIo` для блокирующих `ReadFile`/`WriteFile`;
-- доставка сообщений Job через IOCP и `ActiveProcesses`;
-- `start /b` и наследование Job потомками `cmd.exe`;
-- код ошибки breakaway (`ERROR_ACCESS_DENIED`, 5);
-- реальный рост/стабильность HANDLE;
-- видимость resize для дочернего процесса;
-- поведение тестов при антивирусе и на медленной машине.
+```text
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-pc-windows-msvc
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+```
 
-Windows OpenSSH (подробно в `docs/windows/openssh.md`):
+Команды (в `cmd.exe` на `ssh 102`):
 
-- версия и набор опций системного `ssh.exe` на целевой сборке;
-- Authenticode/каталог-подпись и точная политика доверия;
-- `ssh -G` на Windows;
-- пути `.ssh\config` / `known_hosts` и CRLF;
-- служба `ssh-agent`, pipe `\\.\pipe\openssh-ssh-agent`, коды `ssh-add -l`;
-- поддержка `ssh-add -c` / `-t`;
-- persistence ключей агента после reboot/logon;
-- ACL приватных ключей и `StrictModes`;
-- тексты ошибок для FR-012;
-- поведение ProxyJump/ProxyCommand и защита от подмены `ssh.exe` в PATH/CWD;
-- парольный prompt FR-011 в ConPTY (эхо, Backspace, resize).
+```bat
+cd /d D:\Development\Fernruf\lab\conpty-job
+set PATH=D:\Development\tools\rust\bin;%PATH%
+set CARGO_HOME=D:\Development\tools\cargo-home
+set TEMP=D:\Development\tmp
+set TMP=D:\Development\tmp
+cargo test --locked -- --nocapture --test-threads=1
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo run --locked --bin fernruf-conpty-poc
+```
+
+Результат:
+
+```text
+9 unit tests passed (7 cmdline + 2 pending-buffer)
+8 integration tests passed, 0 failed
+handle_count_is_stable_across_sessions: before=103 after=103
+integration suite: finished in 4.10s
+
+cargo clippy --locked --all-targets -- -D warnings  -> exit 0
+cargo fmt --all -- --check                          -> exit 0
+```
+
+Smoke-run:
+
+```text
+shell: C:\WINDOWS\system32\WindowsPowerShell\v1.0\powershell.exe ["-NoLogo"]
+pid=6208 strategy=AttributeJobList in_job=true
+POC_MAIN_OK
+POC_RESIZED
+
+CloseReport {
+    job_terminate_ok: true,
+    job_empty: true,
+    active_processes: 0,
+    pseudo_console_closed: true,
+    reader_joined: true,
+    writer_joined: true,
+    drained_bytes: 32,
+    elapsed: 11.4882ms,
+    degraded: false,
+    job: JobSnapshot {
+        new_processes: 1,
+        exit_processes: 0,
+        abnormal_exits: 0,
+        active_zero_messages: 0,
+        last_message: 6,
+    },
+    errors: [],
+}
+```
+
+`exit=259` (`STILL_ACTIVE`) для живого shell — ожидаемое состояние; он не
+означает ошибку. Полный вывод smoke-run сохранён в
+`.build/smoke.txt` (локальный ignored-артефакт).
+
+### 5.3 Нативный product check
+
+```bat
+cd /d D:\Development\Fernruf\src-tauri
+set PATH=D:\Development\tools\rust\bin;%PATH%
+set CARGO_HOME=D:\Development\tools\cargo-home
+set CARGO_TARGET_DIR=D:\Development\Fernruf\.build\product-target
+set TEMP=D:\Development\tmp
+set TMP=D:\Development\tmp
+cargo check --locked --lib
+```
+
+Зависимости, включая bundled SQLite, собрались нативно; check дошёл до
+`ssh-manager` и завершился двумя ошибками:
+
+```text
+error[E0425]: cannot find function `private_file` in module `local`
+  --> src\window_geometry.rs:57:27
+  --> src\window_geometry.rs:64:27
+note: found an item that was configured out
+  --> src\local.rs:75:8
+   | #[cfg(unix)]
+   | pub fn private_file(path: &Path, create: bool) -> std::io::Result<std::fs::File>
+```
+
+Дополнительно два warning'а:
+
+```text
+warning: unused import: `fs::File`            src\terminal.rs:4
+warning: variable does not need to be mutable src\terminal.rs:393
+```
+
+Ранее по чтению кода предполагалось, что первым упадёт `host_error.rs`
+из-за `host_setup::connection_failure`. Нативный check это не подтвердил:
+`host_error.rs` компилируется, а первая ошибка — `window_geometry.rs` /
+`local::private_file`. Это фактическая поправка к предыдущему handoff.
+
+`libsqlite3-sys` на нативном MSVC не был блокером; прежняя ошибка
+`stdlib.h file not found` относилась к кросс-компиляции с macOS clang.
+Tauri/WebView2/NSIS и фронтенд в этом check не участвовали.
+
+### 5.4 OpenSSH probe
+
+Скрипт запущен read-only как обычный пользователь:
+
+```bat
+cd /d D:\Development\Fernruf
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\openssh-probe.ps1 -OutputPath D:\Development\tmp\openssh-probe.txt
+```
+
+Время отчёта: `2026-12-07T20:38:26+03:00`. Факты:
+
+| Параметр | Значение |
+| --- | --- |
+| `ssh.exe` | `C:\WINDOWS\System32\OpenSSH\ssh.exe`, 1 256 448 bytes |
+| Версия | `OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2` |
+| Product version | `OpenSSH_9.5p2 for Windows` |
+| SHA-256 | `98D447730047F5DF91373E852D057928A921C3D1E89938700AB656BA84B19DC8` |
+| Authenticode | `Valid`, signer `CN=Microsoft Windows, O=Microsoft Corporation` |
+| Signer thumbprint | `667BBA1E1F478221AA65DE4F75187A751B03A453` |
+| PATH | только `C:\WINDOWS\System32\OpenSSH\ssh.exe`; CWD-shadow нет |
+| `ssh-keygen.exe`, `ssh-add.exe`, `ssh-agent.exe` | та же версия, `Valid`, Microsoft |
+| Служба `ssh-agent` | `Stopped`, start type `Disabled` |
+| Процесс агента / pipe | процессов нет; `openssh-ssh-agent` отсутствует |
+| `SSH_AUTH_SOCK` | не задан (ожидаемо для Windows-агента) |
+| `ssh-add -l` | `exit=2`, `Error connecting to agent: No such file or directory` |
+| `.ssh` | `C:\Users\dimadr\.ssh`, owner `Dmitry\dimadr` |
+| ACL `.ssh` | inherited FullControl: `NT AUTHORITY\СИСТЕМА`, `BUILTIN\Администраторы`, `Dmitry\dimadr` |
+| Weak ACL | `none` для `.ssh`, `.ssh\config`, `.ssh\known_hosts` |
+| `config` / `known_hosts` | 6 564 / 28 721 bytes, существуют |
+| System-wide config | `C:\ProgramData\ssh\ssh_config` и `ssh_config.d` отсутствуют |
+| `SSH_ASKPASS`, `DISPLAY`, `GIT_SSH`, `GIT_SSH_COMMAND` | не заданы |
+
+Скрипт не читал приватные ключи и не менял службу, ACL, конфиг или
+переменные. Агент намеренно не включался.
+
+Нативный отчёт сохранён в `.build/openssh-probe.txt` (локальный ignored-
+артефакт). В ходе проверки исправлено представление `ssh -V` и `ssh-add -l`
+в PowerShell 5.1: native stderr больше не превращается в
+`NativeCommandError`, версия и код выхода читаются как текст.
+
+### 5.5 Что не запускалось
+
+- FR-011: реальный password prompt в ConPTY, эхо, Backspace, resize.
+- FR-012: матрица refused/timeout/DNS/auth/hostkey на Windows `ssh.exe`.
+- `ssh -G` и фактическая приёмка всех аргументов на 9.5p2.
+- `ssh-add -c` / `-t`, running/empty agent, persistence после reboot/logon.
+- ProxyJump/ProxyCommand hijack и quoting.
+- Tauri/WebView2/NSIS, иконки, installer, фронтенд.
+- Антивирус/медленная машина и длительный soak (HANDLE-тест покрывает шесть
+  сессий, не часы работы).
+
+### 5.6 Аудит Job Object и ClosePseudoConsole
+
+Проверены пять пунктов первичного аудита; код менялся только там, где
+fail-closed путь был неполным.
+
+| Риск | Реализация | Нативное подтверждение |
+| --- | --- | --- |
+| Race между `CreateProcessW` и назначением в Job | `PROC_THREAD_ATTRIBUTE_JOB_LIST` в attribute list, `bInheritHandles=false`; массив job-handle и attribute list живут до конца `CreateProcessW`. В этом пути пост-спавн назначения нет. | `descendant_process_is_in_the_job` видит `active >= 2`; `breakaway_is_denied` получает `code=5`. |
+| Безопасность fallback | `CREATE_SUSPENDED` → `AssignProcessToJobObject` → `IsProcessInJob` → `ResumeThread`; при любой ошибке — `TerminateProcess`, resume не выполняется. | `suspended_fallback_attaches_before_resume` проходит: `strategy=SuspendedAssign`, `in_job=true`, shell отвечает только после resume. |
+| Завершение при ошибке назначения | Ошибка `AssignProcessToJobObject`, `IsProcessInJob=false`, ошибка `IsProcessInJob`, ошибка `ResumeThread` и `previous != 1` завершают процесс. | Нормальные пути покрыты тестами; принудительная инъекция отказа Win32 не выполнялась. |
+| `KILL_ON_JOB_CLOSE` и дерево | Флаг выставлен в `Job::new`; `TerminateJobObject` и `wait_empty` по `ActiveProcesses`; `Drop` повторно завершает Job. | `leader_exit_does_not_orphan_descendant`, `descendant_process_is_in_the_job`; `active_processes=0` в `CloseReport`. |
+| Зависание `ClosePseudoConsole` | Закрытие на отдельном потоке с deadline; reader дренирует параллельно; по истечении deadline — `degraded`, а не блокировка. | `close_is_bounded_with_a_running_child`: close с живым child уложился в bound, отчёт чистый; smoke `degraded=false`. |
+
+Найденный дефект: в пути `AttributeJobList` и fallback ошибка
+`IsProcessInJob` (`Err`, а не `false`) возвращалась через `?` без
+`TerminateProcess`; процесс мог остаться жив, а контейнер — недоказанным.
+Добавлен `process_in_job_or_terminate`: при ошибке запроса child завершается,
+затем возвращается ошибка. Дополнительно fallback теперь требует
+`ResumeThread` previous count `1`; `0` означает, что child уже мог исполнять
+код до назначения, `>1` — что он ещё приостановлен. Оба случая завершают
+процесс.
+
+Повторный нативный прогон после исправления:
+
+```text
+9/9 unit tests passed
+8/8 integration tests passed
+targeted 5/5 (descendant, leader exit, breakaway, fallback, bounded close)
+cargo clippy --locked --all-targets -- -D warnings -> exit 0
+cargo fmt --all -- --check -> exit 0
+smoke CloseReport: degraded=false, active_processes=0, errors=[]
+```
+
+Ограничение: сбой `IsProcessInJob`/`ResumeThread` не инжектировался — для
+этого пришлось бы менять публичный API или подменять Win32. Штатные пути
+проверены нативно, аварийные пути завершают процесс по коду.
+
+## 6. Что осталось непроверенным
+
+Перечисленное выше — не «сделано по документации», а реальные пробелы:
+
+- поведение `ClosePseudoConsole` под длительной нагрузкой и на других
+  сборках Windows 11 (проверена только 26300);
+- `IsProcessInJob` при вложенных Job, если сам Fernruf уже в Job;
+- `CancelSynchronousIo` при подвисшем `ReadFile`/`WriteFile` (тесты
+  завершения проходят, но не гарантируют все состояния драйвера);
+- доставка Job-сообщений через IOCP под нагрузкой (проверены базовые
+  `new_processes`/`exit_processes`);
+- OpenSSH-сценарии FR-011/FR-012, агент и ключевые ACL на реальном `ssh.exe`;
+- продуктовый Windows-порт: `terminal.rs`, `Paths`, `SecureFs`, `OpenSsh`,
+  `applock`, Tauri bundle.
 
 ## 7. Блокеры
 
-1. **Нет нативной Windows 11 x64 машины/VM.** На рабочем месте нет Wine,
-   QEMU/VMware/Parallels/UTM и Windows-хоста в `~/.ssh/config`. Без этого
-   нельзя честно закрыть Stage 0 runtime-gate.
-2. **Продукт не собирается кросс-компиляцией** из-за bundled SQLite и
-   отсутствия MSVC C-заголовков на macOS. Нужна нативная MSVC-сборка.
-3. **`host_error` / `host_setup`:** общий код FR-011/FR-012 под `cfg(unix)`;
-   перед Windows-сборкой нужен platform-neutral слой.
-4. **Unix-gated функциональность:** `backup`, `host_setup`, `sftp`, `sync`,
+1. **`window_geometry.rs` / `local::private_file`.** Фактическая нативная
+   ошибка `E0425`: `window_geometry` вызывает Unix-only `private_file`.
+   Нужен Windows-безопасный файл (private DACL, отказ от reparse/симлинков,
+   атомарная замена) или платформенный адаптер. Это первый product-блокер.
+2. **Unix-gated функциональность.** `backup`, `host_setup`, `sftp`, `sync`,
    `workspace_snapshot` отсутствуют на Windows; их команды исчезают.
-5. **`terminal.rs` всё ещё на `portable-pty`.** Job Object и ConPTY из lab
+3. **`terminal.rs` всё ещё на `portable-pty`.** Job Object и ConPTY из lab
    ещё не подключены к продукту.
-6. **`applock.rs`:** вне macOS стоит заглушка `PlatformStore`; Windows
+4. **`applock.rs`:** вне macOS стоит заглушка `PlatformStore`; Windows
    Credential Manager/Hello не реализованы.
-7. **Tauri/WebView2/NSIS** требуют нативной проверки; иконки и ресурсы не
-   проверялись.
+5. **OpenSSH-агент выключен.** Служба `ssh-agent` — `Stopped`/`Disabled`;
+   FR-011/FR-012 и key-agent сценарии не проверены. Включать службу без
+   разрешения владельца нельзя.
+6. **Tauri/WebView2/NSIS** требуют нативной сборки; иконки, ресурсы и
+   installer не проверялись.
+7. **Среда сборки на exFAT.** `rustup` не работает из-за hardlink; нужен
+   standalone Rust или NTFS-раздел. Cargo не распаковывает некоторые crates
+   с mtime 1970 (`os error 87`); помогает предварительная распаковка
+   `tar.exe -xmf` и `.cargo-ok`. Это ограничение стенда, не продукта.
 
 ## 8. OpenSSH и FR-011/FR-012
 
-- `docs/windows/openssh.md` фиксирует resolver, доверие, пути, агент,
-  парольный сценарий и классификацию ошибок.
-- `scripts/windows/openssh-probe.ps1` только читает: resolved `ssh.exe`,
-  SHA-256, Authenticode, версию, PATH/CWD-кандидатов, службу и pipe агента,
-  `.ssh`, ACL с SID-проверкой, `ssh-add -l`, связанные переменные.
-- Скрипт не печатает содержимое приватных ключей и ключевой материал агента.
+- Нативно подтверждено: системный `ssh.exe` — 9.5p2, подписан Microsoft,
+  Authenticode `Valid`, PATH не подменён, CWD-shadow отсутствует.
+- `.ssh` и его `config`/`known_hosts` не имеют weak ACE из проверяемого
+  набора (`Everyone`, `BUILTIN\Users`, `Authenticated Users`, `INTERACTIVE`);
+  владелец — `dimadr`. Это не отменяет требование явной DACL для файлов,
+  которые создаёт Fernruf, и не доказывает, что `ssh.exe` примет ключ.
+- Агент выключен: `ssh-add -l` возвращает 2, pipe отсутствует. Fernruf должен
+  различать stopped/disabled/running/empty и не запускать службу сам.
+- `ssh -V` пишет в stderr; на PowerShell 5.1 это error record. Probe теперь
+  вызывает его через `cmd.exe` и сохраняет чистую строку. Продуктовый
+  resolver должен читать stderr как данные, а не как сбой PowerShell.
 - FR-011 в 0.8.3: запись `PreferredAuthentications password,keyboard-interactive`
   и `PubkeyAuthentication no`; пароль вводится пользователем в PTY; приложение
-  его не хранит и не передаёт. На Windows нужно проверить prompt в ConPTY.
+  его не хранит и не передаёт. На Windows prompt в ConPTY ещё не проверен.
 - FR-012: классификатор опирается на английские слова OpenSSH и код 255;
   на Windows нужно снять реальную матрицу refused/timeout/DNS/auth/hostkey,
   включая CRLF и возможные Winsock-формулировки. Не угадывать причину.
+- `ssh -G`, `Include`/`Match`, ProxyJump/ProxyCommand и `known_hosts` CRLF
+  остаются непроверенными; см. `docs/windows/openssh.md`.
 - Работа GLM не дублируется: macOS-код FR-011/FR-012 не менялся; Windows-ветка
-  только описывает адаптацию.
+  только описывает адаптацию и фиксирует probe.
 
 ## 9. Границы платформы
 
@@ -218,33 +437,54 @@ Windows OpenSSH (подробно в `docs/windows/openssh.md`):
 - `Auto` переходит на suspended-fallback только по
   `Error::UnsupportedAttribute`; прочие ошибки не маскируются. Коды 50/87/120
   считаются признаком неподдерживаемого атрибута; на Windows 11 атрибут
-  поддерживается, поэтому путь фактически не должен срабатывать.
+  поддерживается, поэтому путь фактически не срабатывает.
 - Integration-тесты сериализованы мьютексом: иначе HANDLE-тест видит сессии
   соседних тестов.
 - CI-шаблон лежит вне `.github/workflows` и имеет только
   `workflow_dispatch`; Actions не запускались.
+- `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` получает `HPCON` как значение
+  (`lpValue`), а `PROC_THREAD_ATTRIBUTE_JOB_LIST` — указатель на массив
+  job-handle. Смешивать эти формы нельзя: первая ошибка давала дочернему
+  процессу `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
+- Pipe-концы pseudoconsole закрываются после `CreateProcessW`; дочерний
+  процесс получает `STARTF_USESTDHANDLES` с `INVALID_HANDLE_VALUE`, чтобы не
+  унаследовать перенаправленные stdio родителя.
+- Проверка Job после `CreateProcessW` fail-closed: `IsProcessInJob=false` и
+  ошибка запроса завершают child; fallback требует `ResumeThread` previous
+  suspend count `1`, иначе процесс завершается.
+- `read_until` хранит хвост после маркера в `pending`; `read_available` и
+  следующий `read_until` его видят, `close` учитывает его в `drained_bytes`.
+- В тестах размер консоли читается `console_size.exe` через
+  `GetConsoleScreenBufferInfo`, а не парсится локализованный `mode con`.
+- На стенде используется standalone Rust 1.100.1 на `D:`; rustup отвергнут
+  из-за exFAT hardlink. `CARGO_HOME`/`TEMP`/`TMP` также на `D:`.
+- OpenSSH probe только читает; служба агента не включалась, ACL и конфиг не
+  менялись.
 
-## 11. Следующий этап (Stage 1)
+## 11. Следующий этап (Stage 1, не начат)
 
-1. Получить Windows 11 x64 (физическая машина или VM), записать build/revision.
-2. Запустить `lab/conpty-job`: `cargo test -- --nocapture` и `cargo run`;
-   сохранить полный `CloseReport` и результаты всех 8 integration-тестов.
-3. Запустить `openssh-probe.ps1`, сохранить отчёт; определить версию OpenSSH,
-   Authenticode-статус, ACL и состояние агента.
-4. Снять матрицу FR-012 на реальном `ssh.exe`; проверить prompt FR-011 в ConPTY.
-5. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код;
-   после этого нативная Windows-сборка перестанет падать на `host_error`.
-6. Заменить `portable-pty` в `terminal.rs` на `PtySystem`; подключить Job
+1. Исправить `window_geometry.rs`/`local::private_file`: Windows-безопасный
+   файл с private DACL и отказом от reparse, затем повторить native
+   `cargo check --lib`.
+2. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код
+   и снять матрицу ошибок на реальном `ssh.exe`.
+3. Заменить `portable-pty` в `terminal.rs` на `PtySystem`; подключить Job
    Object и bounded close; macOS оставить за адаптером.
-7. Реализовать `Paths` (Known Folders), `OpenSsh` (resolver/trust/agent) и
-   `SecureFs` (ACL/reparse/atomic replace) до portирования host setup/TOFU.
-8. Только после зелёных gate'ов добавлять CI-job для продукта.
+4. Реализовать `Paths` (Known Folders), `OpenSsh` (resolver/trust/agent) и
+   `SecureFs` (ACL/reparse/atomic replace) до портирования host setup/TOFU.
+5. Проверить `ssh -G`, аргументы 9.5p2, ProxyJump/ProxyCommand, CRLF и
+   `known_hosts`.
+6. Собрать Tauri/WebView2/NSIS нативно; проверить иконки, ресурсы и installer.
+7. Только после зелёных gate'ов добавлять CI-job для продукта.
 
 ## 12. Правила и безопасность
 
 - Секреты не добавлялись в код, тесты, логи или документы; probe не читает
-  приватные ключи.
-- Серверная инфраструктура не изменялась; SSH-конфиг и ключи не трогались.
+  приватные ключи и не печатает ключевой материал агента.
+- На `C:` ничего не устанавливалось; инструменты, кэши, temp и build outputs
+  размещены на `D:`.
+- Серверная инфраструктура не изменялась; SSH-конфиг, ключи, WireGuard и
+  firewall не трогались. Служба `ssh-agent` не включалась.
 - Исходный macOS-worktree не изменялся; сборки шли в
   `/Volumes/WORK1/Development/Windows/.build/` (в `.gitignore`).
 - Push, merge, tag, release и GitHub Actions не выполнялись.

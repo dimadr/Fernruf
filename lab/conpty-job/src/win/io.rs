@@ -29,11 +29,11 @@ fn publish_thread_handle(slot: &ThreadHandleSlot) {
 }
 
 fn cancel_thread(slot: &ThreadHandleSlot) {
-    if let Ok(stored) = slot.lock() {
-        if let Some(handle) = stored.as_ref() {
-            unsafe {
-                let _ = CancelSynchronousIo(handle.get());
-            }
+    if let Ok(stored) = slot.lock()
+        && let Some(handle) = stored.as_ref()
+    {
+        unsafe {
+            let _ = CancelSynchronousIo(handle.get());
         }
     }
 }

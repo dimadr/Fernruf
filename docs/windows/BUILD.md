@@ -1,53 +1,129 @@
 # Windows build and run
 
-Status: the Stage 0 lab is written and cross-compiles; it has not been run on a
-native Windows machine from this workstation. The product application is not
-ported yet. Do not read a cross-target `cargo check` as runtime proof.
+Status: the Stage 0 lab has run natively on Windows 11 x64 (build 26300)
+through `ssh 102`: 9 unit tests, 8 integration tests, `cargo fmt` and
+`cargo clippy -D warnings` pass, and the smoke run reports `degraded: false`.
+The product is still not ported: a native `cargo check --lib` fails in
+`window_geometry.rs` because `local::private_file` is Unix-only. Do not read a
+cross-target `cargo check` as runtime proof.
 
 ## 1. Native prerequisites
 
-Target: Windows 11 x64, Rust MSVC.
+Tested configuration:
 
-- Windows 11 x64 (22H2 or newer; 24H2 recommended for the current
-  `ClosePseudoConsole` behaviour).
-- Visual Studio 2022 Build Tools with **Desktop development with C++**, the
-  MSVC v143 toolset and a Windows 11 SDK.
-- Rust stable with the MSVC host:
-  `rustup default stable-x86_64-pc-windows-msvc`.
-- PowerShell 5.1 or newer for `scripts/windows/openssh-probe.ps1`.
-- Node.js 20 or newer and the WebView2 Evergreen runtime only for the product,
-  not for the lab.
+- Windows 11 Pro `10.0.26300`, x64, user `dimadr`, computer `DMITRY`, Russian
+  UI. Run as the normal desktop user, not as Administrator.
+- Visual Studio 18 Community `18.10.1` with the MSVC `14.44`, `14.51` and
+  `14.52` toolsets and Windows SDK `10.0.26100.0` (preexisting; reused).
+- Git for Windows at `C:\Program Files\Git\cmd\git.exe` and Node.js
+  (preexisting; not needed by the lab).
+- Rust `1.100.1` installed standalone at `D:\Development\tools\rust`;
+  `rustc -Vv` reports `host: x86_64-pc-windows-msvc`.
+- `D:` is exFAT. No component was installed on `C:`.
 
-Check the toolchain in a normal PowerShell window:
+Use only `D:` for tools, caches, temp files and build outputs unless the owner
+approves a `C:` installation:
 
-```powershell
-rustc -Vv
-cargo -V
-rustup target list --installed
+```bat
+set PATH=D:\Development\tools\rust\bin;%PATH%
+set CARGO_HOME=D:\Development\tools\cargo-home
+set TEMP=D:\Development\tmp
+set TMP=D:\Development\tmp
 ```
 
-`rustc -Vv` must report `host: x86_64-pc-windows-msvc`. If `link.exe` is not
-found later, open **Developer PowerShell for VS 2022** or install the C++
-workload; a GNU target is not supported by this PoC.
+### exFAT: rustup and Cargo registry workarounds
+
+`rustup-init.exe` fails on exFAT when it tries to create hardlinks:
+
+```text
+could not create link ... rust-analyzer.exe: Неверная функция (os error 1)
+```
+
+Use the standalone Rust zip (as on this bench) or an NTFS volume. Do not switch
+to the GNU target; the PoC requires MSVC.
+
+Cargo can also fail while unpacking a crate whose archive has a 1970 timestamp:
+
+```text
+failed to set mtime for ...\.cargo_vcs_info.json
+Параметр задан неверно. (os error 87)
+```
+
+`tar.exe` can extract the same archive with `-m` (do not restore mtimes). The
+bench used a local helper, `D:\Development\tools\cargo-prep.ps1` (not committed),
+which downloads every crates.io package from `Cargo.lock`, extracts it with
+`tar.exe -xmf`, and writes Cargo's `.cargo-ok` file. This is a local workaround
+for exFAT, not a supported Cargo interface; an NTFS `CARGO_HOME` avoids it.
+
+### Git on exFAT
+
+`D:` has no ownership metadata, so Git may reject the checkout as "dubious
+ownership". Pass the exception per command; do not add a global Git exception:
+
+```bat
+git -c safe.directory=D:/Development/Fernruf status
+```
 
 ## 2. Lab: ConPTY and Job Object
 
 The lab is a standalone crate. It does not touch the product Cargo manifests.
 
-```powershell
-cd lab\conpty-job
-cargo test
-cargo test -- --nocapture
-cargo run
+```bat
+cd /d D:\Development\Fernruf\lab\conpty-job
+set PATH=D:\Development\tools\rust\bin;%PATH%
+set CARGO_HOME=D:\Development\tools\cargo-home
+set TEMP=D:\Development\tmp
+set TMP=D:\Development\tmp
+cargo test --locked -- --nocapture --test-threads=1
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo run --locked --bin fernruf-conpty-poc
 ```
 
-Expected:
+Native result on build 26300:
 
-- 7 unit tests pass (Windows command-line quoting, which also run on macOS).
-- 8 integration tests pass. They create real `cmd.exe` sessions through ConPTY;
-  no SSH server is needed.
-- `cargo run` prints the resolved shell, PID, spawn strategy, `in_job=true`,
-  `POC_MAIN_OK`, `POC_RESIZED`, and a `CloseReport` with `degraded: false`.
+```text
+9 unit tests passed (7 command-line quoting + 2 pending-buffer)
+8 integration tests passed, 0 failed
+handle_count_is_stable_across_sessions: before=103 after=103
+integration suite: finished in 4.10s
+
+cargo clippy --locked --all-targets -- -D warnings  -> exit 0
+cargo fmt --all -- --check                          -> exit 0
+```
+
+Expected smoke output:
+
+```text
+shell: C:\WINDOWS\system32\WindowsPowerShell\v1.0\powershell.exe ["-NoLogo"]
+pid=6208 strategy=AttributeJobList in_job=true
+POC_MAIN_OK
+POC_RESIZED
+
+CloseReport {
+    job_terminate_ok: true,
+    job_empty: true,
+    active_processes: 0,
+    pseudo_console_closed: true,
+    reader_joined: true,
+    writer_joined: true,
+    drained_bytes: 32,
+    elapsed: 11.4882ms,
+    degraded: false,
+    job: JobSnapshot {
+        new_processes: 1,
+        exit_processes: 0,
+        abnormal_exits: 0,
+        active_zero_messages: 0,
+        last_message: 6,
+    },
+    errors: [],
+}
+```
+
+`exit=259` (`STILL_ACTIVE`) for a live interactive shell is expected, not a
+failure. The report distinguishes a missing Job member, a timed-out
+`ClosePseudoConsole`, an unjoined reader/writer and a non-empty job.
 
 The integration tests take a process-wide mutex because the HANDLE-leak test
 would otherwise see sessions created by other tests. Do not run them in
@@ -55,7 +131,7 @@ parallel with a second copy of the suite.
 
 | Test | What it proves |
 | --- | --- |
-| `interactive_roundtrip_and_resize` | Bidirectional ConPTY I/O and `ResizePseudoConsole` |
+| `interactive_roundtrip_and_resize` | Bidirectional ConPTY I/O and `ResizePseudoConsole`; the child observes `120x40` |
 | `descendant_process_is_in_the_job` | A child started by `cmd.exe` is contained |
 | `leader_exit_does_not_orphan_descendant` | The tree survives leader exit and is still terminated |
 | `breakaway_is_denied` | A child asking for `CREATE_BREAKAWAY_FROM_JOB` gets `ERROR_ACCESS_DENIED` |
@@ -64,19 +140,20 @@ parallel with a second copy of the suite.
 | `handle_count_is_stable_across_sessions` | No monotonic HANDLE growth across six sessions |
 | `resize_is_visible_to_the_child` | The child observes 120x40, not only the host |
 
-If a test fails, keep the full `CloseReport` from the panic output and the
-Windows build number (`winver`). The report distinguishes a missing Job member,
-a timed-out `ClosePseudoConsole`, an unjoined reader/writer and a non-empty job.
+`console_size.exe` is a small helper that calls `GetConsoleScreenBufferInfo`.
+The tests do not parse localized `mode con` labels, so the Russian UI on this
+bench cannot produce false positives.
 
-Run as a normal user. Administrator rights are not required and would change
-the ACL and process environment under test.
+The `read_until` implementation keeps bytes after the marker in a pending
+buffer. A split channel chunk therefore cannot lose the beginning of the next
+line; two unit tests cover the buffer, and the resize tests exercise it.
 
 ## 3. Product: current state
 
 Do **not** expect `npm run tauri build` to work yet. Stage 0 delivers the
 primitives, not the port. The intended native commands, once Stage 1 lands, are:
 
-```powershell
+```bat
 npm ci
 npm run check
 node --test tests/
@@ -88,17 +165,49 @@ cd ..
 npm run tauri build
 ```
 
-Known Windows blockers in this branch (not exhaustive until a native build):
+Actual native product check:
 
-- The cross-target product check fails before Rust type-checking:
-  `libsqlite3-sys` compiles bundled SQLite with the host clang targeting
-  `x86_64-pc-windows-msvc`, and the macOS SDK has no Windows C headers
-  (`stdlib.h` not found). A native MSVC build may pass this step; the failure
-  is not evidence about the Rust code.
-- `src-tauri/src/host_error.rs` is compiled on every platform but imports
-  `crate::host_setup::connection_failure`; `host_setup` is `#[cfg(unix)]`.
-  This is a code-inspection finding: a native Windows build would fail with
-  `E0432` until FR-011/FR-012 helpers are split into platform-neutral code.
+```bat
+cd /d D:\Development\Fernruf\src-tauri
+set PATH=D:\Development\tools\rust\bin;%PATH%
+set CARGO_HOME=D:\Development\tools\cargo-home
+set CARGO_TARGET_DIR=D:\Development\Fernruf\.build\product-target
+set TEMP=D:\Development\tmp
+set TMP=D:\Development\tmp
+cargo check --locked --lib
+```
+
+Dependencies, including bundled SQLite, built with MSVC. The check then failed
+in the product crate with two errors:
+
+```text
+error[E0425]: cannot find function `private_file` in module `local`
+  --> src\window_geometry.rs:57:27
+  --> src\window_geometry.rs:64:27
+note: found an item that was configured out
+  --> src\local.rs:75:8
+   | #[cfg(unix)]
+   | pub fn private_file(path: &Path, create: bool) -> std::io::Result<std::fs::File>
+```
+
+and two warnings:
+
+```text
+warning: unused import: `fs::File`            src\terminal.rs:4
+warning: variable does not need to be mutable src\terminal.rs:393
+```
+
+The earlier code-reading prediction that `host_error.rs` would fail first was
+wrong: `host_error.rs` compiles, and `window_geometry.rs`/
+`local::private_file` is the actual first product blocker. The former
+cross-target `libsqlite3-sys` failure (`stdlib.h` not found) was a host-clang
+issue; native MSVC handled bundled SQLite.
+
+Known Windows blockers in this branch:
+
+- `window_geometry.rs` calls Unix-only `local::private_file`; it needs a
+  Windows-safe file with a private DACL, reparse/symlink rejection and atomic
+  replacement, or a platform adapter.
 - `backup`, `host_setup`, `sftp`, `sync` and `workspace_snapshot` are
   `#[cfg(unix)]`; their commands disappear from the Windows build rather than
   being ported.
@@ -108,19 +217,38 @@ Known Windows blockers in this branch (not exhaustive until a native build):
   ConPTY `PtySystem` implementation proven in the lab.
 - `applock.rs` has a non-macOS `PlatformStore` stub; its Windows credential and
   biometric behaviour is not implemented.
-- `rusqlite` with the `bundled` feature needs the MSVC C toolchain and is only
-  proven on macOS so far.
 - The Tauri/WebView2 bundle, icons and NSIS packaging require a native run.
 - `GlobalKnownHostsFile=/dev/null`, `/usr/bin/ssh` and `$HOME` assumptions are
   still present in Unix-gated code and in test fixtures.
+- OpenSSH `ssh-agent` is disabled on the bench; FR-011/FR-012 runtime checks
+  have not been run. Do not start or enable the service without owner approval.
 
-## 4. What was actually run on this workstation
+## 4. What was actually run
 
-macOS arm64 host, no Windows runtime:
+Native Windows 11 x64, build 26300, via `ssh 102`:
+
+```text
+cargo test --locked -- --nocapture --test-threads=1
+  -> 9 unit tests passed
+  -> 8 integration tests passed, 0 failed
+  -> handle count: before=103 after=103
+  -> integration suite finished in 4.10s
+
+cargo clippy --locked --all-targets -- -D warnings   -> exit 0
+cargo fmt --all -- --check                           -> exit 0
+cargo run --locked --bin fernruf-conpty-poc          -> degraded=false,
+                                                        active_processes=0,
+                                                        errors=[]
+
+cargo check --locked --lib (src-tauri, product)
+  -> 2 errors in window_geometry.rs; 2 warnings in terminal.rs
+```
+
+The lab was also cross-checked earlier on macOS arm64:
 
 ```text
 cargo fmt --all -- --check                         OK
-cargo test                                        7/7 passed
+cargo test                                        7/7 passed (macOS)
 cargo check --target x86_64-pc-windows-msvc \
   --all-targets (lab/conpty-job)                   OK
 rustc --edition 2024 --target x86_64-pc-windows-msvc \
@@ -128,15 +256,10 @@ rustc --edition 2024 --target x86_64-pc-windows-msvc \
 cargo check --target x86_64-pc-windows-msvc \
   --lib (src-tauri, product)                       failed in
   libsqlite3-sys: bundled SQLite needs MSVC C headers; the macOS clang has none
-cargo clippy --target x86_64-pc-windows-msvc      not run:
-  'cargo-clippy' is not installed for stable-aarch64-apple-darwin
 ```
 
-The lab cross-target check uses the Windows `windows` crate metadata and the
-Rust MSVC target, but no MSVC linker and no Windows kernel. It proves type and
-borrow correctness only. The product check above stopped in a C build script,
-before any Fernruf Rust code was type-checked; it says nothing about the Rust
-product modules.
+The native run is authoritative for runtime behaviour. The cross-check proves
+type and borrow correctness only.
 
 Builds were isolated from the macOS product worktree:
 
@@ -145,26 +268,53 @@ export CARGO_TARGET_DIR=/Volumes/WORK1/Development/Windows/.build/cargo-target
 export TMPDIR=/Volumes/WORK1/Development/Windows/.build/tmp
 ```
 
-On Windows use the default `target` directory; the isolation above is only for
-the macOS cross-check.
+On Windows, use `target` for the lab and `.build\product-target` for the
+product check; both are task build outputs on `D:`.
+
+The read-only OpenSSH probe was also run natively; see
+`docs/windows/HANDOFF.md` §5.4 and `docs/windows/openssh.md`. It recorded
+OpenSSH 9.5p2, a valid Microsoft signature, the system-only PATH resolution,
+the stopped/disabled agent and no weak ACLs on `.ssh`.
 
 ## 5. Troubleshooting
 
-- **`link.exe` not found** — install the VS 2022 C++ workload or use Developer
+- **`link.exe` not found** — install the VS C++ workload or use Developer
   PowerShell. Do not switch to a GNU target.
 - **`CreatePseudoConsole`/`ResizePseudoConsole` unresolved** — the `windows`
   crate needs `Win32_System_Console`; the lab manifest already enables it.
 - **`ClosePseudoConsole` blocks** — the output pipe is not being drained, or the
   Windows build predates the 24H2 change. The reader must drain independently
-  and teardown must stay bounded. A degraded report is a finding, not a reason
-  to remove the deadline.
+  and teardown must stay bounded. The lab runs `ClosePseudoConsole` on its own
+  thread and reports `degraded` instead of hanging. A degraded report is a
+  finding, not a reason to remove the deadline.
 - **Job not attached** — check `IsProcessInJob` after creation. Never resume a
-  suspended child whose assignment failed; the lab terminates it instead.
+  suspended child whose assignment failed. A failed `IsProcessInJob` query also
+  terminates the child; a query error cannot be treated as "maybe attached".
+- **Fallback resumed too early** — `ResumeThread` must return previous suspend
+  count `1`. A count of `0` means the child was already running before the Job
+  assignment; a count above `1` means it is still suspended. Both are rejected
+  and the child is terminated.
 - **A child escapes the job** — check that no code sets
   `JOB_OBJECT_LIMIT_BREAKAWAY_OK` or `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`.
   `start /b` is not a breakaway; `CREATE_BREAKAWAY_FROM_JOB` is the test.
 - **Tests fail only when run together** — the suite is serialized on purpose;
   a second runner or a leftover session breaks the HANDLE baseline.
+- **`mode con` is localized** — do not parse its labels. Use `console_size.exe`
+  and `GetConsoleScreenBufferInfo`.
+- **Output after a marker disappears** — `read_until` must retain the bytes
+  following the marker in a pending buffer; otherwise a split channel chunk
+  loses the next command's output.
+- **Cargo fails with `os error 87` on exFAT** — a crate archive contains a 1970
+  mtime that exFAT rejects. Pre-extract with `tar.exe -xmf` or use NTFS; see
+  §1.
+- **rustup fails with `os error 1` on exFAT** — hardlink creation is not
+  supported. Use standalone Rust or NTFS; see §1.
+- **`ssh -V` looks like a PowerShell error** — PowerShell 5.1 turns native
+  stderr into error records. The probe routes `ssh -V` and `ssh-add -l` through
+  `cmd.exe`; a product resolver must read stderr as data, not as a PowerShell
+  failure.
+- **`ssh-add -l` exits 2** — on this bench the agent service is stopped and
+  disabled. That is a valid state to report, not a reason to start the service.
 - **Antivirus slows process creation** — collect timings before changing
   deadlines; a slow machine is not a correctness failure.
 

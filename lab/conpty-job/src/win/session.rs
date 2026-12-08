@@ -4,13 +4,14 @@
 //! first instruction executes, breakaway is not permitted, and teardown never
 //! waits forever on ConPTY, a pipe worker or the Job.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -20,8 +21,8 @@ use windows::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
     InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
-    TerminateProcess,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -89,6 +90,9 @@ pub struct CloseReport {
 /// best-effort hard stop but cannot report the result.
 pub struct Session {
     inner: Option<Inner>,
+    /// Bytes received past the last marker returned by `read_until`. They stay
+    /// here so a following `read_until` or `read_available` cannot lose them.
+    pending: RefCell<Vec<u8>>,
 }
 
 impl Session {
@@ -107,7 +111,10 @@ impl Session {
                 Err(error) => return Err(error),
             },
         };
-        Ok(Self { inner: Some(inner) })
+        Ok(Self {
+            inner: Some(inner),
+            pending: RefCell::new(Vec::new()),
+        })
     }
 
     fn inner(&self) -> Result<&Inner> {
@@ -160,7 +167,7 @@ impl Session {
             .reader
             .as_ref()
             .ok_or_else(|| Error::Message("session has no output pipe".to_string()))?;
-        let mut out = Vec::new();
+        let mut out = self.pending.borrow_mut().split_off(0);
         while let Some(chunk) = reader.try_recv() {
             out.extend_from_slice(&chunk);
         }
@@ -174,20 +181,21 @@ impl Session {
             .as_ref()
             .ok_or_else(|| Error::Message("session has no output pipe".to_string()))?;
         let deadline = Instant::now() + timeout;
-        let mut out = Vec::new();
+        let mut out = self.pending.borrow_mut().split_off(0);
 
         loop {
-            if let Some(position) = find_subslice(&out, needle) {
-                out.truncate(position + needle.len());
-                return Ok(out);
+            if let Some(result) = take_through_marker(&mut out, needle) {
+                *self.pending.borrow_mut() = out;
+                return Ok(result);
             }
 
             let now = Instant::now();
             if now >= deadline {
+                let received = out.len();
+                *self.pending.borrow_mut() = out;
                 return Err(Error::Timeout(format!(
-                    "marker {:?} not found within {timeout:?}; received {} bytes",
-                    String::from_utf8_lossy(needle),
-                    out.len()
+                    "marker {:?} not found within {timeout:?}; received {received} bytes",
+                    String::from_utf8_lossy(needle)
                 )));
             }
 
@@ -197,14 +205,15 @@ impl Session {
                     // Check the marker one final time on the next iteration.
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(position) = find_subslice(&out, needle) {
-                        out.truncate(position + needle.len());
-                        return Ok(out);
+                    if let Some(result) = take_through_marker(&mut out, needle) {
+                        *self.pending.borrow_mut() = out;
+                        return Ok(result);
                     }
+                    let received = out.len();
+                    *self.pending.borrow_mut() = out;
                     return Err(Error::Message(format!(
-                        "ConPTY output closed before marker {:?}; received {} bytes",
-                        String::from_utf8_lossy(needle),
-                        out.len()
+                        "ConPTY output closed before marker {:?}; received {received} bytes",
+                        String::from_utf8_lossy(needle)
                     )));
                 }
             }
@@ -254,8 +263,13 @@ impl Session {
     }
 
     pub fn close(self, drain: Duration) -> CloseReport {
-        match self.inner {
-            Some(inner) => inner.close(drain),
+        let Self { inner, pending } = self;
+        match inner {
+            Some(inner) => {
+                let mut report = inner.close(drain);
+                report.drained_bytes += pending.into_inner().len();
+                report
+            }
             None => CloseReport::default(),
         }
     }
@@ -292,15 +306,18 @@ impl Inner {
             .map_err(|e| Error::windows("CreatePseudoConsole", e))?;
         let mut hpc_guard = HpcGuard(Some(hpc));
 
-        // The pseudoconsole owns the child-side pipe ends now.
-        drop(input_read);
-        drop(output_write);
-
         let use_job_attribute = strategy == SpawnStrategy::AttributeJobList;
         let attributes = build_attributes(hpc, use_job_attribute.then_some(job.handle()))?;
 
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        // Do not let the child inherit the host's redirected stdio handles.
+        // The pseudoconsole supplies the child console; these invalid values
+        // keep a daemonized/logging parent from leaking its own handles.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         startup.lpAttributeList = attributes.ptr();
 
         let application = cmdline::wide_path(&config.shell.application)
@@ -347,11 +364,17 @@ impl Inner {
             return Err(Error::windows("CreateProcessW", error));
         }
 
+        // Microsoft requires the pseudoconsole-side pipe ends to stay open
+        // until CreateProcess has attached the child, then to be closed so the
+        // reference count can drop when the pseudoconsole closes its copy.
+        drop(input_read);
+        drop(output_write);
+
         let process = OwnedHandle::new(process_info.hProcess);
         let thread = OwnedHandle::new(process_info.hThread);
 
         if strategy == SpawnStrategy::AttributeJobList {
-            if !process_in_job(process.get(), job.handle())? {
+            if !process_in_job_or_terminate(process.get(), job.handle())? {
                 unsafe {
                     let _ = TerminateProcess(process.get(), 1);
                 }
@@ -370,7 +393,7 @@ impl Inner {
                 return Err(Error::windows("AssignProcessToJobObject", error));
             }
 
-            if !process_in_job(process.get(), job.handle())? {
+            if !process_in_job_or_terminate(process.get(), job.handle())? {
                 unsafe {
                     let _ = TerminateProcess(process.get(), 1);
                 }
@@ -389,6 +412,14 @@ impl Inner {
                     "ResumeThread",
                     windows::core::Error::from_thread(),
                 ));
+            }
+            if previous != 1 {
+                unsafe {
+                    let _ = TerminateProcess(process.get(), 1);
+                }
+                return Err(Error::Message(format!(
+                    "ResumeThread returned previous suspend count {previous}; expected 1, terminated"
+                )));
             }
         }
 
@@ -576,20 +607,25 @@ fn build_attributes(hpc: HPCON, job: Option<HANDLE>) -> Result<AttributeList> {
 
     let mut list = AttributeList::new(storage, ptr);
 
-    // Values referenced by the attribute list must stay alive until the list
-    // is deleted. Keep them boxed and pointer-stable.
-    let hpc_value: Box<[usize]> = Box::new([hpc.0 as usize]);
+    // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE is special: lpValue is the HPCON
+    // handle value itself, not a pointer to a copy of it. Microsoft's sample
+    // passes the handle directly, and the kernel reads it as the attribute
+    // value. Passing a pointer to a boxed copy makes the child fail with
+    // STATUS_DLL_INIT_FAILED (0xC0000142).
+    let hpc_value = hpc.0 as *const c_void;
     unsafe {
         update_proc_thread_attribute(
             list.ptr(),
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            hpc_value.as_ptr() as *const c_void,
+            hpc_value,
             std::mem::size_of::<HPCON>(),
         )
     }
     .map_err(|e| Error::windows("UpdateProcThreadAttribute(PSEUDOCONSOLE)", e))?;
-    list.push_value(hpc_value);
 
+    // PROC_THREAD_ATTRIBUTE_JOB_LIST is different: lpValue must point to an
+    // array of job handles. The boxed value stays alive until the attribute
+    // list is deleted.
     if let Some(job) = job {
         let job_value: Box<[usize]> = Box::new([job.0 as usize]);
         unsafe {
@@ -642,6 +678,20 @@ fn process_in_job(process: HANDLE, job: HANDLE) -> Result<bool> {
     Ok(is_in_job.as_bool())
 }
 
+/// Queries attachment for a freshly created child. A failed query cannot prove
+/// containment, so it terminates the child before returning the error.
+fn process_in_job_or_terminate(process: HANDLE, job: HANDLE) -> Result<bool> {
+    match process_in_job(process, job) {
+        Ok(attached) => Ok(attached),
+        Err(error) => {
+            unsafe {
+                let _ = TerminateProcess(process, 1);
+            }
+            Err(error)
+        }
+    }
+}
+
 fn close_hpc_bounded(hpc: HPCON, timeout: Duration) -> bool {
     let (done_tx, done_rx) = mpsc::channel();
     let _ = thread::Builder::new()
@@ -668,6 +718,14 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Removes and returns everything through the first marker, leaving any bytes
+/// after it in `buffer` so they are not lost by a split read.
+fn take_through_marker(buffer: &mut Vec<u8>, needle: &[u8]) -> Option<Vec<u8>> {
+    let position = find_subslice(buffer, needle)?;
+    let tail = buffer.split_off(position + needle.len());
+    Some(std::mem::replace(buffer, tail))
+}
+
 fn error_win32_code(error: &windows::core::Error) -> i32 {
     // windows-rs stores Win32 failures as HRESULT_FROM_WIN32.
     let hr = error.code().0;
@@ -687,4 +745,24 @@ fn error_win32_code_of(error: &Error) -> i32 {
 
 fn is_unsupported(code: i32) -> bool {
     matches!(code, 50 | 87 | 120) // NOT_SUPPORTED, INVALID_PARAMETER, CALL_NOT_IMPLEMENTED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_through_marker;
+
+    #[test]
+    fn marker_leaves_trailing_bytes_in_the_buffer() {
+        let mut buffer = b"alpha\r\nbravo\r\ntail".to_vec();
+        let head = take_through_marker(&mut buffer, b"bravo").expect("marker");
+        assert_eq!(head, b"alpha\r\nbravo");
+        assert_eq!(buffer, b"\r\ntail");
+    }
+
+    #[test]
+    fn missing_marker_does_not_consume_the_buffer() {
+        let mut buffer = b"alpha\r\nbravo".to_vec();
+        assert!(take_through_marker(&mut buffer, b"missing").is_none());
+        assert_eq!(buffer, b"alpha\r\nbravo");
+    }
 }

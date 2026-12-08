@@ -54,6 +54,20 @@ fn one_shot(command: &str, strategy: SpawnStrategy) -> SessionConfig {
     config(&["/d", "/q", "/c", command], strategy)
 }
 
+fn console_size(session: &Session) -> String {
+    let helper = env!("CARGO_BIN_EXE_console_size");
+    let mut line = String::new();
+    append_arg(&mut line, helper);
+    line.push_str("\r\n");
+    session
+        .write(line.as_bytes())
+        .expect("launch console_size helper");
+    let output = session
+        .read_until(b"CONSOLE_SIZE_END", Duration::from_secs(20))
+        .expect("console_size marker");
+    String::from_utf8_lossy(&output).to_string()
+}
+
 fn assert_clean(report: &fernruf_conpty_poc::CloseReport, context: &str) {
     assert!(!report.degraded, "{context}: degraded close\n{report:#?}");
     assert!(report.job_empty, "{context}: job not empty\n{report:#?}");
@@ -80,14 +94,11 @@ fn interactive_roundtrip_and_resize() {
     assert!(String::from_utf8_lossy(&output).contains("Microsoft Windows"));
 
     session.resize(120, 40).expect("ResizePseudoConsole");
-    session.write(b"mode con\r\n").expect("write mode con");
-    let _ = session
-        .read_until(b"Columns:", Duration::from_secs(10))
-        .expect("read mode con");
-    let output = session
-        .read_until(b"120", Duration::from_secs(10))
-        .expect("child did not observe 120 columns");
-    assert!(String::from_utf8_lossy(&output).contains("120"));
+    let output = console_size(&session);
+    assert!(
+        output.contains("120x40"),
+        "child did not observe 120x40: {output}"
+    );
 
     session.write(b"exit\r\n").expect("write exit");
     let report = session.close(Duration::from_secs(5));
@@ -253,18 +264,11 @@ fn resize_is_visible_to_the_child() {
         .expect("spawn interactive cmd");
 
     session.resize(120, 40).expect("ResizePseudoConsole");
-    session.write(b"mode con\r\n").expect("write mode con");
-
-    // `mode con` reports the console sizes in the child, not just the HPCON
-    // value kept by the host. The typed line contains neither "Columns" nor
-    // "120", so the match cannot come from input echo.
-    let _ = session
-        .read_until(b"Columns:", Duration::from_secs(20))
-        .expect("mode con did not report columns");
-    let output = session
-        .read_until(b"120", Duration::from_secs(10))
-        .expect("child did not observe 120 columns");
-    assert!(String::from_utf8_lossy(&output).contains("120"));
+    let output = console_size(&session);
+    assert!(
+        output.contains("120x40"),
+        "child did not observe 120x40: {output}"
+    );
 
     session.write(b"exit\r\n").expect("write exit");
     let report = session.close(Duration::from_secs(5));

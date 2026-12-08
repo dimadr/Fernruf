@@ -111,7 +111,10 @@ foreach ($tool in $tools) {
             }
             if ($tool -eq 'ssh.exe') {
                 try {
-                    $versionOutput = (& $path -V 2>&1 | Out-String).Trim()
+                    # PowerShell 5.1 turns native stderr into error records and
+                    # prefixes the captured text with "ssh.exe :". Route the
+                    # call through cmd.exe so the version line stays plain.
+                    $versionOutput = (& cmd.exe /d /c ('"' + $path + '" -V 2>&1') | Out-String).Trim()
                     Add-Field 'ssh -V' $versionOutput
                 }
                 catch {
@@ -230,7 +233,7 @@ if (Test-Path -LiteralPath $sshAdd) {
     try {
         $job = Start-Job -ScriptBlock {
             param([string]$Executable)
-            $output = (& $Executable -l 2>&1 | Out-String).Trim()
+            $output = (& cmd.exe /d /c ('"' + $Executable + '" -l 2>&1') | Out-String).Trim()
             'exit=' + $LASTEXITCODE
             $output
         } -ArgumentList $sshAdd
