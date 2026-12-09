@@ -1,7 +1,7 @@
 # Fernruf Windows Stage 0 — полный журнал работ
 
-Дата работы: 2026-12-07 — 2026-12-08
-Последнее обновление: 2026-12-08
+Дата работы: 2026-12-07 — 2026-12-09
+Последнее обновление: 2026-12-09
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2)
 Коммиты Stage 0: `00d1f69`, `cf7a22d`
@@ -30,26 +30,23 @@ Windows 11 x64:
   `degraded=false`, `active_processes=0`, `errors=[]`;
 - HANDLE не растут: `before=103 after=103` на шести сессиях.
 
-Продукт при этом **не портирован**. Нативный `cargo check --lib` для
-`src-tauri` доходит до product crate и падает на `window_geometry.rs`:
-`local::private_file` существует только под `#[cfg(unix)]`. Это первый
-продуктовый блокер, а не проблема стенда.
-
-Stage 1 не начинался. Push, merge, tag, release и GitHub Actions не
-выполнялись.
+Продукт портируется: Stage 1.1 (SecureFs, system OpenSSH paths) и Stage 1.2
+(ConPTY + Job Object) завершены и проверены нативно; актуальный статус и
+открытые блокеры — в разделе «Stage 1 — Current Status». Push, merge, tag,
+release и GitHub Actions не выполнялись.
 
 ---
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-08, Stage 1.1 завершён и проверен нативно.
+Обновлено: 2026-12-09T11:02:10+03:00, Stage 1.2 завершён и проверен нативно.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
-| 1.2 `terminal.rs` / ConPTY + Job | не начат | заменить `portable-pty` на `PtySystem`, подключить Job Object |
-| 1.3 Unix-gated модули | не начат | `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
+| 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
+| 1.3 Unix-gated модули | следующий | `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
@@ -76,17 +73,78 @@ Stage 1 не начинался. Push, merge, tag, release и GitHub Actions н�
   `HOME` на Unix; `ssh_aliases` больше не требует `HOME` в Windows.
 - `auth::ssh_unlock` и `ssh_unlock_keys` на Windows возвращают явную ошибку
   «ssh-agent недоступен», не пытаясь запустить Unix askpass.
-- `Cargo.lock` обновлён: добавлено семейство `windows 0.101`, существующие
-  зависимости разведены по версиям.
-- Stage 1.1 закоммичен локально: `18f12d0`
-  (`feat(windows): add secure file layer and system OpenSSH paths`).
+
+#### Stage 1.2 — ConPTY и Job Object
+
+- Перенесены проверенные в `lab/conpty-job` примитивы в продуктовый
+  `src-tauri/src/platform/windows/conpty/`: `mod.rs`, `session.rs`,
+  `job.rs`, `io.rs`, `handles.rs`, `cmdline.rs` и `tests.rs`.
+- `ConPty::spawn`: проверка размера, создание Job до процесса, два
+  синхронных `CreatePipe`, `CreatePseudoConsole`, `CreateProcessW` с
+  `EXTENDED_STARTUPINFO_PRESENT`; ConPTY-концы труб закрываются сразу после
+  создания процесса, как требует Microsoft.
+- Основной путь вложения — `PROC_THREAD_ATTRIBUTE_JOB_LIST`; резервный
+  `SuspendedAssign` разрешён только при реальной неподдержке атрибута:
+  `CREATE_SUSPENDED` → `AssignProcessToJobObject` → `IsProcessInJob` →
+  `ResumeThread`. При любой ошибке назначения процесс завершается до
+  `ResumeThread`, а не продолжает работу вне Job.
+- Job Object: `KILL_ON_JOB_CLOSE` остаётся страховкой, явный
+  `TerminateJobObject` — основной путь завершения дерева; completion port
+  считает новые/завершённые/аномальные процессы, но authoritative-состояние
+  берётся из `QueryInformationJobObject`.
+- `shutdown` ограничен дедлайном: завершение Job, ожидание пустого дерева,
+  закрытие pseudoconsole, остановка writer и чтение reader. Если корневой
+  процесс уже вышел и Job пуст, принудительное завершение не выполняется —
+  это сохраняет естественный exit code. Любой невыполненный шаг даёт
+  `degraded=true` и `errors`, а не бесконечное ожидание.
+- `ClosePseudoConsole` выполняется на отдельном потоке с дедлайном; reader и
+  writer имеют собственные потоки, `CancelSynchronousIo` и bounded join.
+  Читатель складывает данные в неограниченный канал, который pump постоянно
+  осушает, поэтому закрытие не может заклинить на полной трубе.
+- `terminal.rs` разделён по `cfg`:
+  - Windows `Session` хранит `Arc<ConPty>`; `signal` вызывает
+    `TerminateJobObject`, `resize` — `ResizePseudoConsole`;
+  - `pump_windows` опрашивает handle процесса, потому что выходной канал
+    ConPTY остаётся открытым после выхода shell; перед выходом даётся
+    короткий grace-период на последние байты, затем отправляется `Exit`;
+  - `start_windows`, `spawn_windows` и Windows-ветки `terminal_open`/
+    `terminal_write`/`terminal_resize` подключены к продукту;
+  - локальный shell выбирается как PowerShell 7 из `ProgramFiles`, затем
+    Windows PowerShell 5.1, затем `cmd.exe`; SSH идёт через системный
+    OpenSSH из `System32`, cwd — `USERPROFILE`, `TERM=xterm-256color`;
+  - macOS-ветка `portable-pty` не менялась; зависимость `portable-pty`
+    перенесена в `cfg(unix)`.
+- Новые нативные тесты `platform/windows/conpty/tests.rs`: вывод и exit code
+  `cmd.exe`, чистое закрытие (`degraded=false`), резервный
+  `SuspendedAssign`, запись/`resize`/выход, завершение дерева из `cmd.exe` и
+  `ping`.
+- Stage 1.2 закоммичен: `4f5f2a9`
+  (`feat(windows): run terminals on ConPTY with a managed Job`).
+  Windows-клон `D:\Development\Fernruf` переведён на этот коммит
+  fast-forward; bundle `D:\Development\fernruf-windows-foundation.bundle`
+  обновлён, старая копия сохранена в
+  `D:\Development\tmp\fernruf-windows-foundation.bundle.20261209.bak`.
 
 ### Нативные тесты
 
-Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
+Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
+финальная проверка после переноса коммита:
 
-- `cargo check --lib` — успешно.
-- `cargo test --lib` — **44 passed, 0 failed** (30.67 s).
+- `cargo check --locked --lib` — успешно.
+- `cargo test --locked --lib` — **55 passed, 0 failed** (31.57 s).
+- `platform::windows::conpty::cmdline::tests` — 7/7: кавычки, пробелы,
+  обратные слэши, пустой аргумент, командная строка.
+- `platform::windows::conpty::tests` — 4/4:
+  - `cmd_output_exit_and_clean_close` — вывод `cmd.exe`, exit code 0,
+    `tree_empty=true`, `active_processes=0`, pseudoconsole/reader/writer
+    закрыты, `degraded=false`;
+  - `suspended_fallback_also_runs_in_a_job` — тот же результат через
+    `SuspendedAssign`;
+  - `write_resize_and_exit` — ввод, два `resize`, `exit` 0,
+    `degraded=false`;
+  - `closing_terminates_the_whole_job` — в Job было не меньше двух процессов,
+    после `TerminateJobObject` `active_processes=0`, `tree_empty=true`,
+    `degraded=false`.
 - `platform::windows::file::tests` — 4/4 на NTFS: создание/переоткрытие/
   атомарная замена, отказ каталогу, hard link и symlink.
 - На exFAT (`D:`) ACL-тесты корректно пропускаются с сообщением
@@ -97,12 +155,18 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
   Unix-only: Windows OpenSSH отклоняет конфиг во `%TEMP%` из-за постороннего
   ACE в унаследованном ACL. **Это не исправление:** нативный `ssh -G`-тест с
   корректным private DACL остаётся незакрытой задачей Stage 1.
-- `history::tests` — 5/5 после сохранения `NotFound` у отсутствующих
-  sidecar-файлов.
-- `auth::tests` — 2/2.
+- `cargo clippy --locked --lib` — успешно; 16 старых предупреждений в
+  `applock`, `auth`, `host_error`, `ssh_config`, `ssh_runner` и
+  `terminal_open`, новых предупреждений в `conpty` нет.
+- macOS-ветка после изменения `terminal.rs`: `cargo check --locked --lib`
+  успешно; `cargo test --locked --lib` — **131 passed, 0 failed, 3 ignored**
+  (40.57 s), в том числе `terminal::tests` 13/13. Это подтверждает, что
+  Unix-путь `portable-pty` не сломан.
 
 Форматирование всего продуктового дерева не запускалось: `cargo fmt --all`
-даёт диффы в старых файлах, не относящихся к Stage 1.
+даёт диффы в старых файлах, не относящихся к Stage 1. Новые файлы `conpty`
+отформатированы; в `terminal.rs` сохранён исходный стиль неизменённых
+участков.
 
 ### Оставшиеся блокеры
 
@@ -110,7 +174,6 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
   конфиге с корректным private DACL (не `%TEMP%` с чужим ACE). Unix-only
   сравнение не закрывает этот пункт; сейчас проверен только резолвер
   `System32\OpenSSH\ssh.exe` через `ssh -V`.
-- `terminal.rs` всё ещё использует `portable-pty`; нужен ConPTY + Job Object.
 - Unix-gated `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot`.
 - `applock.rs` — Windows stub без Credential Manager/Hello.
 - Tauri/WebView2/NSIS не собраны.
@@ -119,8 +182,9 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`:
 
 ### Следующий шаг
 
-- Stage 1.2: заменить `portable-pty` на `PtySystem`, подключить ConPTY и Job
-  Object из `lab/conpty-job`, сохранить bounded close и `degraded`.
+- Stage 1.3: последовательно портировать Unix-gated модули, начиная с
+  `backup` и `host_setup` (файлы, ключи, SSH-конфиг), затем `sftp`, `sync`,
+  `workspace_snapshot`; после каждого — нативные тесты и запись в журнал.
 
 ---
 

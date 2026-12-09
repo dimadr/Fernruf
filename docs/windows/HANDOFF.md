@@ -465,22 +465,27 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
 ## 11. Следующий этап
 
 Актуальный статус Stage 1 ведётся в `WORKLOG.md`, раздел
-«Stage 1 — Current Status». Stage 1.1 (SecureFs, system OpenSSH paths)
-закрыт; отдельная незакрытая задача — native `ssh -G`-тест с корректным
-private DACL, а не исключение из Windows-тестов.
+«Stage 1 — Current Status». Stage 1.1 (SecureFs, system OpenSSH paths) и
+Stage 1.2 (ConPTY + Job Object) закрыты; отдельная незакрытая задача —
+native `ssh -G`-тест с корректным private DACL, а не исключение из
+Windows-тестов.
 
 1. ~~Исправить `window_geometry.rs`/`local::private_file`~~ — выполнено в
    Stage 1.1 (`18f12d0`).
-2. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код
+2. ~~Заменить `portable-pty` в `terminal.rs` на ConPTY; подключить Job
+   Object и bounded close~~ — выполнено в Stage 1.2 (`4f5f2a9`); macOS
+   остался на `portable-pty`.
+3. Stage 1.3: портировать Unix-gated `backup` и `host_setup`, затем `sftp`,
+   `sync`, `workspace_snapshot`; после каждого модуля — нативные тесты и
+   запись в `WORKLOG.md`.
+4. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код
    и снять матрицу ошибок на реальном `ssh.exe`.
-3. Заменить `portable-pty` в `terminal.rs` на `PtySystem`; подключить Job
-   Object и bounded close; macOS оставить за адаптером.
-4. Реализовать `Paths` (Known Folders), `OpenSsh` (resolver/trust/agent) и
+5. Реализовать `Paths` (Known Folders), `OpenSsh` (resolver/trust/agent) и
    `SecureFs` (ACL/reparse/atomic replace) до портирования host setup/TOFU.
-5. Проверить `ssh -G`, аргументы 9.5p2, ProxyJump/ProxyCommand, CRLF и
+6. Проверить `ssh -G`, аргументы 9.5p2, ProxyJump/ProxyCommand, CRLF и
    `known_hosts`.
-6. Собрать Tauri/WebView2/NSIS нативно; проверить иконки, ресурсы и installer.
-7. Только после зелёных gate'ов добавлять CI-job для продукта.
+7. Собрать Tauri/WebView2/NSIS нативно; проверить иконки, ресурсы и installer.
+8. Только после зелёных gate'ов добавлять CI-job для продукта.
 
 ## 12. Правила и безопасность
 
