@@ -1,8 +1,13 @@
+#[cfg(windows)]
+use crate::platform::windows::conpty::{ConPty, ReadOutcome, SpawnRequest};
+#[cfg(unix)]
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::io::{self, Read, Write};
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{self, Read, Write},
     sync::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -19,11 +24,10 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 /// Input the shell has not accepted within this time is dropped with an error.
 const INPUT_STALL: Duration = Duration::from_secs(5);
 
+#[cfg(unix)]
 type Process = Box<dyn Child + Send + Sync>;
 #[cfg(unix)]
 type Reader = File;
-#[cfg(not(unix))]
-type Reader = Box<dyn Read + Send>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,13 +109,18 @@ impl Document {
 
 struct Session {
     document: Option<Document>,
+    #[cfg(unix)]
     // `MasterPty` is `Send` but not `Sync`; the mutex keeps `Session` shareable
     // between the threads Tauri manages state on. Resize is short and rare.
     master: Mutex<Box<dyn MasterPty + Send>>,
     // A duplicate of the PTY master. Unlike portable-pty's writer it sends no EOF
     // when dropped: that write could block the thread closing the session.
+    #[cfg(unix)]
     writer: Arc<tokio::sync::Mutex<Writer>>,
+    #[cfg(unix)]
     child: Arc<Mutex<Option<Process>>>,
+    #[cfg(windows)]
+    pty: Arc<ConPty>,
     flow: Arc<Flow>,
     finished: Arc<AtomicBool>,
 }
@@ -119,18 +128,41 @@ struct Session {
 impl Session {
     /// Stops the process with signals only, so it is safe to call from any thread.
     fn signal(&self) {
-        let slot = self.child.lock();
         self.flow.close();
-        if let Ok(slot) = slot {
-            if let Some(child) = slot.as_ref() {
-                #[cfg(target_os = "macos")]
-                stop_terminal_jobs(child.process_id());
-                crate::process_group::kill_owned(child.process_id());
+        #[cfg(unix)]
+        {
+            let slot = self.child.lock();
+            if let Ok(slot) = slot {
+                if let Some(child) = slot.as_ref() {
+                    #[cfg(target_os = "macos")]
+                    stop_terminal_jobs(child.process_id());
+                    crate::process_group::kill_owned(child.process_id());
+                }
             }
+        }
+        #[cfg(windows)]
+        self.pty.terminate();
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            self.master
+                .lock()
+                .map_err(|e| e.to_string())?
+                .resize(size(cols, rows))
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(windows)]
+        {
+            self.pty
+                .resize(cols.clamp(1, 500), rows.clamp(1, 300))
+                .map_err(|e| e.to_string())
         }
     }
 }
 
+#[cfg(unix)]
 impl Drop for Session {
     fn drop(&mut self) {
         self.signal();
@@ -155,6 +187,15 @@ impl Drop for Session {
                 }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The output pump owns the final bounded close. Signalling here only
+        // terminates the Job, which releases the ConPTY readers.
+        self.signal();
     }
 }
 
@@ -196,12 +237,14 @@ fn stop_terminal_jobs(id: Option<u32>) {
 }
 
 /// Kills the whole process group and waits for its leader. Blocking: only a reaper thread calls it.
+#[cfg(unix)]
 fn stop(child: &mut Process) -> u32 {
     crate::process_group::kill_owned(child.process_id());
     child.wait().map_or(255, |status| status.exit_code())
 }
 
 /// Copies of the master used for reading and for input.
+#[cfg(unix)]
 fn handles(master: &dyn MasterPty) -> Result<(Reader, Writer), String> {
     #[cfg(unix)]
     {
@@ -240,12 +283,14 @@ fn handles(master: &dyn MasterPty) -> Result<(Reader, Writer), String> {
 
 /// Input side of the PTY. On unix the descriptor is non-blocking, so a shell that
 /// stops reading cannot pin the thread that writes to it.
+#[cfg(unix)]
 enum Writer {
     #[cfg(unix)]
     NonBlocking(File),
     #[cfg_attr(unix, allow(dead_code))]
     Blocking(Box<dyn Write + Send>),
 }
+#[cfg(unix)]
 impl Write for Writer {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
@@ -264,6 +309,7 @@ impl Write for Writer {
 }
 
 /// Waits until the PTY has output. `false` when the session was closed or polling failed.
+#[cfg(unix)]
 fn wait_output(reader: &mut Reader, flow: &Flow) -> bool {
     #[cfg(unix)]
     {
@@ -289,6 +335,7 @@ fn wait_output(reader: &mut Reader, flow: &Flow) -> bool {
 }
 
 /// Reads and discards until the slave side is gone.
+#[cfg(unix)]
 fn drain(reader: &mut Reader, limit: Duration) {
     let deadline = Instant::now() + limit;
     let mut buffer = [0u8; FRAME];
@@ -319,6 +366,7 @@ fn drain(reader: &mut Reader, limit: Duration) {
 }
 
 /// Forwards PTY output to the WebView one acknowledged frame at a time and reaps the process.
+#[cfg(unix)]
 fn pump(
     id: u32,
     mut reader: Reader,
@@ -389,7 +437,89 @@ fn pump(
     }
 }
 
+/// Windows output pump. ConPTY keeps its output pipe open after the child exits,
+/// so the process handle is polled too; EOF alone cannot end the session.
+#[cfg(windows)]
+fn pump_windows(
+    id: u32,
+    pty: Arc<ConPty>,
+    flow: Arc<Flow>,
+    finished: Arc<AtomicBool>,
+    channel: Channel<TerminalEvent>,
+    document: Option<Document>,
+) {
+    let send = |sequence: u64, data: Vec<u8>| -> bool {
+        if document.as_ref().is_some_and(Document::revoked) {
+            flow.close();
+        }
+        if flow.closed() {
+            return false;
+        }
+        channel
+            .send(TerminalEvent::Output { id, sequence, data })
+            .is_ok()
+    };
+
+    'outer: while let Some(sequence) = flow.next() {
+        loop {
+            if flow.closed() {
+                break 'outer;
+            }
+            match pty.read(Duration::from_millis(250)) {
+                ReadOutcome::Data(mut data) => {
+                    // Coalesce whatever is already queued into the single
+                    // acknowledged frame allowed by the flow control.
+                    while let ReadOutcome::Data(more) = pty.read(Duration::ZERO) {
+                        data.extend_from_slice(&more);
+                        if data.len() >= FRAME {
+                            break;
+                        }
+                    }
+                    if !send(sequence, data) {
+                        break 'outer;
+                    }
+                    break;
+                }
+                ReadOutcome::Timeout => {
+                    if pty.try_exit_code().is_some() {
+                        // Give the console host a short grace period for the
+                        // last bytes, then forward them as the final frame.
+                        let deadline = Instant::now() + Duration::from_millis(250);
+                        let mut tail = Vec::new();
+                        loop {
+                            match pty.read(Duration::from_millis(20)) {
+                                ReadOutcome::Data(data) => tail.extend_from_slice(&data),
+                                ReadOutcome::Timeout => {}
+                                ReadOutcome::Closed => break,
+                            }
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                        }
+                        if !tail.is_empty() {
+                            let _ = send(sequence, tail);
+                        }
+                        break 'outer;
+                    }
+                }
+                ReadOutcome::Closed => break 'outer,
+            }
+        }
+    }
+
+    let report = pty.shutdown(DRAIN_LIMIT);
+    if report.degraded {
+        eprintln!("terminal {id}: degraded close: {:?}", report.errors);
+    }
+    let code = report.exit_code.unwrap_or(255);
+    finished.store(true, Ordering::Release);
+    if !document.as_ref().is_some_and(Document::revoked) {
+        let _ = channel.send(TerminalEvent::Exit { code });
+    }
+}
+
 /// Writes everything or gives up when the PTY stops accepting input.
+#[cfg(unix)]
 fn write_within(writer: &mut Writer, mut data: &[u8], limit: Duration) -> io::Result<()> {
     #[cfg(not(unix))]
     {
@@ -612,16 +742,23 @@ pub fn terminal_shell(lock: State<'_, crate::applock::AppLock>) -> Result<String
     Ok(shell_name())
 }
 
+#[cfg(unix)]
 fn shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
 }
 
+#[cfg(unix)]
 fn shell_name() -> String {
     std::path::Path::new(&shell())
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("shell")
         .to_string()
+}
+
+#[cfg(windows)]
+fn shell_name() -> String {
+    crate::platform::windows::conpty::default_shell_name()
 }
 
 // Interactive sessions intentionally leave forwarding options from the user's SSH
@@ -654,6 +791,7 @@ pub(crate) fn interactive_args() -> &'static [&'static str] {
     ]
 }
 
+#[cfg(unix)]
 fn command(kind: Kind, host: &str) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(match kind {
         Kind::Local => shell(),
@@ -680,6 +818,7 @@ fn command(kind: Kind, host: &str) -> CommandBuilder {
     cmd
 }
 
+#[cfg(unix)]
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         rows: rows.clamp(1, 300),
@@ -692,6 +831,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
 /// Takes ownership of a started process: opens the copies of the master, starts the
 /// output thread and returns the session. A process that cannot be owned is stopped
 /// here, so this blocks and must run on a worker thread.
+#[cfg(unix)]
 fn start(
     id: u32,
     master: Box<dyn MasterPty + Send>,
@@ -729,6 +869,65 @@ fn start(
     Ok(session)
 }
 
+#[cfg(windows)]
+fn start_windows(
+    id: u32,
+    pty: ConPty,
+    channel: Channel<TerminalEvent>,
+    document: Option<Document>,
+) -> Result<Arc<Session>, String> {
+    let pty = Arc::new(pty);
+    let flow = Arc::new(Flow::default());
+    let finished = Arc::new(AtomicBool::new(false));
+    let session = Arc::new(Session {
+        document: document.clone(),
+        pty: pty.clone(),
+        flow: flow.clone(),
+        finished: finished.clone(),
+    });
+
+    let worker = std::thread::Builder::new()
+        .name("terminal-output".into())
+        .spawn(move || pump_windows(id, pty, flow, finished, channel, document));
+    if worker.is_err() {
+        session.signal();
+        return Err("Cannot start the terminal output thread".to_string());
+    }
+    Ok(session)
+}
+
+/// Builds the Windows spawn request. Local sessions follow the app shell order;
+/// SSH sessions use the system OpenSSH resolved from `%SystemRoot%`.
+#[cfg(windows)]
+fn spawn_windows(kind: Kind, host: &str, cols: u16, rows: u16) -> Result<ConPty, String> {
+    let home = crate::platform::paths::home_dir().ok();
+    let (program, mut arguments) = match kind {
+        Kind::Local => {
+            crate::platform::windows::conpty::default_shell().map_err(|error| error.to_string())?
+        }
+        Kind::Ssh => (
+            crate::platform::openssh::program("ssh"),
+            interactive_args()
+                .iter()
+                .map(|argument| (*argument).to_string())
+                .collect(),
+        ),
+    };
+    if kind == Kind::Ssh {
+        arguments.push(host.to_string());
+    }
+
+    ConPty::spawn(&SpawnRequest {
+        program,
+        arguments,
+        cwd: home,
+        environment: vec![("TERM".to_string(), "xterm-256color".to_string())],
+        cols,
+        rows,
+    })
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn terminal_open(
     app: AppHandle,
@@ -751,24 +950,47 @@ pub async fn terminal_open(
             "Открыто слишком много сессий (максимум {MAX_SESSIONS})"
         ));
     }
-    let dimensions = size(cols, rows);
-    let document = Document { generation, current: state.generation.clone() };
-    let id = tauri::async_runtime::spawn_blocking(move || {
-        let pair = native_pty_system()
-            .openpty(dimensions)
-            .map_err(|e| e.to_string())?;
-        app.state::<TerminalState>()
-            .open_in_generation(generation, move |id| {
-                let child = pair
-                    .slave
-                    .spawn_command(command(kind, &host))
-                    .map_err(|e| e.to_string())?;
-                drop(pair.slave);
-                start(id, pair.master, child, channel, Some(document))
-            })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let document = Document {
+        generation,
+        current: state.generation.clone(),
+    };
+
+    #[cfg(unix)]
+    let id = {
+        let dimensions = size(cols, rows);
+        tauri::async_runtime::spawn_blocking(move || {
+            let pair = native_pty_system()
+                .openpty(dimensions)
+                .map_err(|e| e.to_string())?;
+            app.state::<TerminalState>()
+                .open_in_generation(generation, move |id| {
+                    let child = pair
+                        .slave
+                        .spawn_command(command(kind, &host))
+                        .map_err(|e| e.to_string())?;
+                    drop(pair.slave);
+                    start(id, pair.master, child, channel, Some(document))
+                })
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
+    #[cfg(windows)]
+    let id = {
+        let cols = cols.clamp(1, 500);
+        let rows = rows.clamp(1, 300);
+        tauri::async_runtime::spawn_blocking(move || {
+            let pty = spawn_windows(kind, &host, cols, rows)?;
+            app.state::<TerminalState>()
+                .open_in_generation(generation, move |id| {
+                    start_windows(id, pty, channel, Some(document))
+                })
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
     state.check_generation(generation)?;
     Ok(id)
 }
@@ -785,18 +1007,31 @@ pub async fn terminal_write(
         return Err("Input too large".into());
     }
 
-    let mut writer = state
-        .session(id)?
-        .writer
-        .clone()
-        .try_lock_owned()
-        .map_err(|_| "Terminal input is busy".to_string())?;
+    #[cfg(unix)]
+    {
+        let mut writer = state
+            .session(id)?
+            .writer
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "Terminal input is busy".to_string())?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        write_within(&mut writer, &data, INPUT_STALL).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        tauri::async_runtime::spawn_blocking(move || {
+            write_within(&mut writer, &data, INPUT_STALL).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[cfg(windows)]
+    {
+        let pty = state.session(id)?.pty.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            pty.write(&data, INPUT_STALL).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 #[tauri::command]
@@ -808,13 +1043,7 @@ pub fn terminal_resize(
     rows: u16,
 ) -> Result<(), String> {
     lock.guard(Instant::now())?;
-    state
-        .session(id)?
-        .master
-        .lock()
-        .map_err(|e| e.to_string())?
-        .resize(size(cols, rows))
-        .map_err(|e| e.to_string())
+    state.session(id)?.resize(cols, rows)
 }
 
 #[tauri::command]

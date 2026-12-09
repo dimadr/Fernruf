@@ -1,9 +1,8 @@
 //! Platform adapter boundary.
 //!
-//! This module is the agreed landing zone for the Windows port. It deliberately
-//! contains no product behaviour yet: the macOS implementation stays in the
-//! existing modules and is not moved before the Windows PoC proves the
-//! primitives.
+//! This module is the agreed landing zone for the Windows port. The concrete
+//! Windows adapters live in [`windows`]; the macOS implementation stays in the
+//! existing modules and is not moved before the port needs it.
 //!
 //! Only the two contracts that the Stage 0 PoC actually exercises are written
 //! as traits below. The remaining subsystems are listed in the table so that
@@ -11,8 +10,8 @@
 //!
 //! | Subsystem | Boundary | Current macOS owner | Windows plan |
 //! | --- | --- | --- | --- |
-//! | `PtySystem` | [`PtySystem`], [`PtySession`] | `terminal.rs` via `portable-pty` | ConPTY; proven in `lab/conpty-job` |
-//! | `ProcessTree` | [`ProcessTree`], [`ManagedChild`] | `terminal.rs`, `process_group.rs` | Job Object with `KILL_ON_JOB_CLOSE`; proven in `lab/conpty-job` |
+//! | `PtySystem` | [`PtySystem`], [`PtySession`] | `terminal.rs` via `portable-pty` | `platform/windows/conpty`: ConPTY with a managed Job |
+//! | `ProcessTree` | [`ProcessTree`], [`ManagedChild`] | `terminal.rs`, `process_group.rs` | `platform/windows/conpty`: Job Object, `KILL_ON_JOB_CLOSE` backstop, explicit tree termination |
 //! | `SecureFs` | not extracted | `local.rs`, feature modules | `platform/windows/file.rs`: ACLs, reparse checks, atomic replace |
 //! | `SecretStore` | not extracted | `applock.rs` (`PlatformStore`) | `platform/windows/credentials.rs`: Credential Manager or DPAPI |
 //! | `Biometric` | not extracted | `applock.rs` (LocalAuthentication) | `platform/windows/hello.rs`: Windows Hello |
