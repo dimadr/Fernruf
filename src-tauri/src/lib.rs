@@ -1,6 +1,5 @@
 mod applock;
 mod auth;
-#[cfg(unix)]
 mod backup;
 mod history;
 #[cfg(unix)]
@@ -16,11 +15,16 @@ mod sftp;
 mod ssh_config;
 #[cfg(unix)]
 mod sync;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod sync {
+    pub(crate) mod crypto;
+    pub(crate) mod model;
+}
 use tauri::Manager;
 mod ssh_runner;
 mod terminal;
 mod window_geometry;
-#[cfg(unix)]
 mod workspace_snapshot;
 
 #[tauri::command]
@@ -70,7 +74,6 @@ pub fn run() {
             app.manage(history::History::new(data_dir.clone()));
             #[cfg(unix)]
             app.manage(sync::Service::at(data_dir));
-            #[cfg(unix)]
             app.manage(backup::Backup::default());
             #[cfg(unix)]
             app.manage(host_setup::Confirmations::default());
@@ -155,11 +158,8 @@ pub fn run() {
             sync::sync_now,
             #[cfg(unix)]
             sync::sync_resolve_conflict,
-            #[cfg(unix)]
             backup::backup_export,
-            #[cfg(unix)]
             backup::backup_preview,
-            #[cfg(unix)]
             backup::backup_import,
             terminal::terminal_generation,
             terminal::terminal_ack,

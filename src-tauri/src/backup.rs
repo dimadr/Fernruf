@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -14,6 +14,8 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use tauri::State;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -439,23 +441,25 @@ fn open(passphrase: &str, bytes: &[u8]) -> Result<Archive, String> {
 }
 
 fn home() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| "HOME не задан".into())
+    crate::platform::paths::home_dir().map_err(|_| "Домашний каталог не задан".into())
 }
 
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
+    #[cfg(windows)]
+    {
+        crate::platform::windows::file::open_readonly_nofollow(path)
+    }
     #[cfg(unix)]
     {
+        let mut options = OpenOptions::new();
+        options.read(true);
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(nix::libc::O_NOFOLLOW);
+        options.open(path)
     }
-    options.open(path)
 }
 
+#[cfg_attr(windows, allow(dead_code))] // used by host setup once it is ported
 fn read_limited(path: &Path, limit: usize) -> Result<String, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -482,6 +486,7 @@ pub struct KeyCandidate {
     pub has_public: bool,
 }
 
+#[cfg_attr(windows, allow(dead_code))] // used by host setup once it is ported
 pub(crate) fn candidates(home: &Path) -> Result<Vec<KeyCandidate>, String> {
     let home = home.canonicalize().map_err(|error| error.to_string())?;
     let dir = home.join(".ssh");
@@ -581,10 +586,17 @@ fn output_path(home: &Path, raw: &str) -> Result<PathBuf, String> {
     if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
         return Err("Путь архива не является файлом".into());
     }
-    Ok(parent
-        .canonicalize()
-        .map_err(|error| error.to_string())?
-        .join(name))
+    #[cfg(windows)]
+    {
+        Ok(parent.join(name))
+    }
+    #[cfg(unix)]
+    {
+        Ok(parent
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            .join(name))
+    }
 }
 
 fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
@@ -652,23 +664,11 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
         .unwrap_or("archive");
     temp.set_file_name(format!(".{name}.tmp-{}", Uuid::new_v4()));
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp).map_err(|error| error.to_string())?;
+        let mut file = create_temp(&temp, 0o600)?;
         file.write_all(&bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
-        }
-        fs::rename(&temp, &path).map_err(|error| error.to_string())
+        drop(file);
+        replace_temp(&temp, &path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -879,6 +879,20 @@ fn ensure_parent(home: &Path, relative: &Path, created: &mut Vec<PathBuf>) -> Re
             return Err("Недопустимый путь в архиве".into());
         };
         current.push(name);
+        #[cfg(windows)]
+        {
+            use crate::platform::windows::file::{create_private_dir, is_reparse_point};
+            match is_reparse_point(&current) {
+                Ok(true) => return Err("Символическая ссылка в целевом пути".into()),
+                Ok(false) => create_private_dir(&current).map_err(|error| error.to_string())?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    create_private_dir(&current).map_err(|error| error.to_string())?;
+                    created.push(current.clone());
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        #[cfg(unix)]
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err("Символическая ссылка в целевом пути".into());
@@ -888,13 +902,9 @@ fn ensure_parent(home: &Path, relative: &Path, created: &mut Vec<PathBuf>) -> Re
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .mode(0o700)
                     .create(&current)
                     .map_err(|error| error.to_string())?;
                 created.push(current.clone());
@@ -915,22 +925,42 @@ fn temp_path(target: &Path) -> Result<PathBuf, String> {
     )))
 }
 
+#[cfg(windows)]
+fn create_temp(path: &Path, _mode: u32) -> Result<File, String> {
+    crate::platform::windows::file::private_file_new(path).map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
 fn create_temp(path: &Path, mode: u32) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode).custom_flags(nix::libc::O_NOFOLLOW);
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(mode).custom_flags(nix::libc::O_NOFOLLOW);
     let file = options.open(path).map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .map_err(|error| error.to_string())?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| error.to_string())?;
     Ok(file)
+}
+
+/// Replaces `path` with `temp`. Windows distinguishes an atomic replacement
+/// from a plain rename that refuses an existing destination.
+fn replace_temp(temp: &Path, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // MoveFileExW replaces the directory entry. Still reject a reparse
+        // point first so a staged import can never write through a link.
+        match crate::platform::windows::file::open_readonly_nofollow(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        crate::platform::windows::file::replace_file(temp, path).map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, path).map_err(|error| error.to_string())
+    }
 }
 
 fn sync_parent(path: &Path) {
@@ -938,6 +968,8 @@ fn sync_parent(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = File::open(parent).and_then(|file| file.sync_all());
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
@@ -947,7 +979,7 @@ fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
         file.write_all(data).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
-        fs::rename(&temp, path).map_err(|error| error.to_string())?;
+        replace_temp(&temp, path)?;
         sync_parent(path);
         Ok(())
     })();
@@ -975,11 +1007,11 @@ fn stage_relative(
         Ok(metadata) if !metadata.is_file() => {
             return Err("Целевой путь не является обычным файлом".into());
         }
-        Ok(metadata) => {
+        Ok(_metadata) => {
             #[cfg(unix)]
             let original_mode = {
                 use std::os::unix::fs::PermissionsExt;
-                metadata.permissions().mode() & 0o777
+                _metadata.permissions().mode() & 0o777
             };
             #[cfg(not(unix))]
             let original_mode = 0o600;
@@ -1023,7 +1055,7 @@ fn commit_staged(
         {
             return Err(format!("{}: символическая ссылка", entry.path));
         }
-        fs::rename(&entry.temp, &entry.target)
+        replace_temp(&entry.temp, &entry.target)
             .map_err(|error| format!("{}: {error}", entry.path))?;
         entry.committed = true;
         sync_parent(&entry.target);
@@ -1546,6 +1578,7 @@ pub async fn backup_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     const PASS: &str = "correct horse battery staple 123";
@@ -1972,6 +2005,7 @@ mod tests {
         let bytes = fs::read(source.path().join("backup.fernbackup")).unwrap();
         assert_eq!(&bytes[..10], b"FERNRUFBK1");
         assert!(!bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(source.path().join("backup.fernbackup"))
                 .unwrap()
@@ -1980,6 +2014,12 @@ mod tests {
                 & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        crate::platform::windows::file::private_file(
+            &source.path().join("backup.fernbackup"),
+            false,
+        )
+        .unwrap();
 
         let archive = open(PASS, &bytes).unwrap();
         assert_eq!(archive.profiles[0].alias, "alpha");
@@ -2011,22 +2051,35 @@ mod tests {
         );
         assert_eq!(target.read(".ssh/id_test"), KEY);
         assert_eq!(target.read(".ssh/id_test.pub"), "ssh-ed25519 SYNTHETIC\n");
-        assert_eq!(
-            fs::metadata(target.path().join(".ssh/id_test"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(target.path().join(".ssh/id_test.pub"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o644
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(target.path().join(".ssh/id_test"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(target.path().join(".ssh/id_test.pub"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
+        #[cfg(windows)]
+        {
+            for name in [".ssh/id_test", ".ssh/id_test.pub"] {
+                crate::platform::windows::file::private_file(
+                    &target.path().join(name),
+                    false,
+                )
+                .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -2178,7 +2231,10 @@ mod tests {
         let target = Temp::new();
         let outside = target.path().join("outside");
         fs::write(&outside, "do not touch").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, target.path().join(".ssh/id_test")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, target.path().join(".ssh/id_test")).unwrap();
         let selection = ImportSelection {
             profiles: Vec::new(),
             groups: Vec::new(),
@@ -2193,7 +2249,10 @@ mod tests {
 
         let home = std::env::temp_dir().join(format!("fernruf-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(target.path().join(".ssh"), home.join(".ssh")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target.path().join(".ssh"), home.join(".ssh")).unwrap();
         let error = import(&home, &archive, &selection, false, true).unwrap_err();
         assert!(error.contains("Символическая ссылка"));
         let _ = fs::remove_dir_all(home);

@@ -40,7 +40,8 @@ use windows::{
         Security::{
             ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, ACE_FLAGS,
             AclSizeInformation, AddAccessAllowedAceEx, CheckTokenMembership,
-            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+            CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+            GetAclInformation, GetLengthSid, OBJECT_INHERIT_ACE,
             GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl,
             InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
             PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
@@ -50,8 +51,10 @@ use windows::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
             MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
@@ -70,8 +73,115 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `0600`: a protected DACL for the current token user, no reparse point and
 /// no hard links.
 pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
+    open_private(
+        path,
+        if create {
+            Disposition::OpenOrCreate
+        } else {
+            Disposition::Existing
+        },
+    )
+}
+
+/// Creates a new private file. Unlike `private_file`, an existing name is never
+/// opened, so a staged import cannot be redirected to an attacker's file.
+pub fn private_file_new(path: &Path) -> io::Result<File> {
+    open_private(path, Disposition::CreateNew)
+}
+
+/// Opens a user-selected file for reading without following a reparse point.
+/// It intentionally does not require a private DACL: backups may live in a
+/// normal user directory, while the reparse/directory checks still apply.
+pub fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+    let label = path.display().to_string();
+    let path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+            None,
+        )
+    }
+    .map_err(|error| {
+        let error = win_error("CreateFileW(readonly)", error);
+        io::Error::new(error.kind(), format!("{error} [{label}]"))
+    })?;
+
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return Err(unsafe_file("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Reports whether the path itself is a reparse point (symlink, junction or
+/// another tagged reparse). `std`'s `is_symlink` only recognises symlinks.
+pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+}
+
+/// Creates a directory with a protected current-user DACL or verifies and
+/// repairs an existing one. Reparse points and non-directories are rejected.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let user = CurrentUser::new()?;
-    let acl = AclStorage::private_for(user.sid())?;
+    let acl = AclStorage::private_for(user.sid(), true)?;
+    let descriptor = private_security_descriptor(acl.as_ptr())?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&descriptor as *const SECURITY_DESCRIPTOR).cast_mut().cast(),
+        bInheritHandle: BOOL(0),
+    };
+    let path = wide(path);
+
+    match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
+        Ok(()) => {}
+        Err(error) if is_already_exists(&error) => {}
+        Err(error) => return Err(win_error("CreateDirectoryW", error)),
+    }
+
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            (FILE_GENERIC_READ | WRITE_DAC).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| win_error("CreateFileW(directory)", error))?;
+
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("directory is a reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(unsafe_file("not a directory"));
+    }
+    ensure_private_security(HANDLE(file.as_raw_handle()), &user, &acl, true)
+}
+
+enum Disposition {
+    Existing,
+    OpenOrCreate,
+    CreateNew,
+}
+
+fn open_private(path: &Path, disposition: Disposition) -> io::Result<File> {
+    let user = CurrentUser::new()?;
+    let acl = AclStorage::private_for(user.sid(), false)?;
     let descriptor = private_security_descriptor(acl.as_ptr())?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -80,10 +190,16 @@ pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
     };
 
     let path = wide(path);
-    let access = if create {
+    let writable = !matches!(disposition, Disposition::Existing);
+    let access = if writable {
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC
     } else {
         FILE_GENERIC_READ | WRITE_DAC
+    };
+    let creation = match disposition {
+        Disposition::Existing => OPEN_EXISTING,
+        Disposition::OpenOrCreate => OPEN_ALWAYS,
+        Disposition::CreateNew => CREATE_NEW,
     };
     let handle = unsafe {
         CreateFileW(
@@ -91,12 +207,12 @@ pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
             access.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             Some(&attributes),
-            if create { OPEN_ALWAYS } else { OPEN_EXISTING },
+            creation,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
     }
-    .map_err(|error| win_error("CreateFileW", error))?;
+    .map_err(|error| win_error("CreateFileW(private)", error))?;
 
     // Own the handle immediately so every error path closes it.
     let file = unsafe { File::from_raw_handle(handle.0) };
@@ -113,12 +229,22 @@ pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
         return Err(unsafe_file("hard link count is not one"));
     }
 
+    ensure_private_security(handle, &user, &acl, false)?;
+    Ok(file)
+}
+
+fn ensure_private_security(
+    handle: HANDLE,
+    user: &CurrentUser,
+    acl: &AclStorage,
+    inherit: bool,
+) -> io::Result<()> {
     let (owner, dacl, security) = security_info(handle)?;
     let verdict = (|| {
-        if !token_contains(&user, owner)? {
+        if !token_contains(user, owner)? {
             return Err(unsafe_file("owner is not the current user"));
         }
-        if dacl_is_private(security, dacl, user.sid()) {
+        if dacl_is_private(security, dacl, user.sid(), inherit) {
             return Ok(());
         }
 
@@ -138,7 +264,7 @@ pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
         }
 
         let (_, dacl, security) = security_info(handle)?;
-        let private = dacl_is_private(security, dacl, user.sid());
+        let private = dacl_is_private(security, dacl, user.sid(), inherit);
         unsafe {
             let _ = LocalFree(Some(HLOCAL(security)));
         }
@@ -152,8 +278,12 @@ pub fn private_file(path: &Path, create: bool) -> io::Result<File> {
     unsafe {
         let _ = LocalFree(Some(HLOCAL(security)));
     }
-    verdict?;
-    Ok(file)
+    verdict
+}
+
+fn is_already_exists(error: &windows::core::Error) -> bool {
+    let hr = error.code().0 as u32;
+    hr & 0xFFFF_0000 == 0x8007_0000 && hr & 0xFFFF == 183
 }
 
 /// Replaces `path` through a private temporary file in the same directory.
@@ -190,7 +320,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     let from = wide(from);
     let to = wide(to);
     unsafe {
@@ -234,7 +364,7 @@ fn security_info(handle: HANDLE) -> io::Result<(PSID, *mut ACL, *mut c_void)> {
     Ok((owner, dacl, security.0))
 }
 
-fn dacl_is_private(security: *mut c_void, dacl: *const ACL, user: PSID) -> bool {
+fn dacl_is_private(security: *mut c_void, dacl: *const ACL, user: PSID, inherit: bool) -> bool {
     if security.is_null() || dacl.is_null() {
         return false;
     }
@@ -279,6 +409,13 @@ fn dacl_is_private(security: *mut c_void, dacl: *const ACL, user: PSID) -> bool 
     }
     if unsafe { (*ace).Mask } & FILE_ALL_ACCESS.0 != FILE_ALL_ACCESS.0 {
         return false;
+    }
+
+    if inherit {
+        let required = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0;
+        if unsafe { (*ace).Header.AceFlags } as u32 & required != required {
+            return false;
+        }
     }
 
     let sid = PSID(unsafe { ptr::addr_of!((*ace).SidStart) }.cast_mut().cast());
@@ -336,7 +473,11 @@ struct AclStorage {
 }
 
 impl AclStorage {
-    fn private_for(user: PSID) -> io::Result<Self> {
+    /// A private DACL. Directories need inheritable ACEs: `SetSecurityInfo`
+    /// propagates them to existing children, and without them every child
+    /// created in the directory (including by `ssh-keygen`) would get an empty
+    /// DACL. Files get a plain ACE that grants only the current user.
+    fn private_for(user: PSID, inherit: bool) -> io::Result<Self> {
         let sid_length = unsafe { GetLengthSid(user) } as usize;
         let size = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()
             + sid_length;
@@ -347,7 +488,12 @@ impl AclStorage {
         unsafe {
             InitializeAcl(acl, size as u32, ACL_REVISION)
                 .map_err(|error| win_error("InitializeAcl", error))?;
-            AddAccessAllowedAceEx(acl, ACL_REVISION, ACE_FLAGS(0), FILE_ALL_ACCESS.0, user)
+            let flags = if inherit {
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            } else {
+                ACE_FLAGS(0)
+            };
+            AddAccessAllowedAceEx(acl, ACL_REVISION, flags, FILE_ALL_ACCESS.0, user)
                 .map_err(|error| win_error("AddAccessAllowedAceEx", error))?;
         }
         Ok(Self { words })
@@ -483,6 +629,37 @@ mod tests {
         file.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "two");
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_dir_keeps_existing_child_readable() {
+        let Some(dir) = acl_test_dir("dirchild") else {
+            return;
+        };
+        let ssh = dir.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        let config = ssh.join("config");
+        fs::write(&config, b"old").unwrap();
+        create_private_dir(&ssh).unwrap();
+        eprintln!("after private dir: {:?}", open_readonly_nofollow(&config).map(|_| ()));
+        eprintln!("std read: {:?}", fs::read_to_string(&config));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replaced_file_is_readable_by_std() {
+        let Some(dir) = acl_test_dir("stdread") else {
+            return;
+        };
+        let path = dir.join("config");
+        fs::write(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        eprintln!("std read: {:?}", fs::read_to_string(&path));
+        let mut file = private_file(&path, false).unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        eprintln!("secure read: {contents:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

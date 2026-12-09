@@ -615,12 +615,8 @@ fn screen_locked() -> bool {
 
 fn clear_sensitive_caches(app: &AppHandle) {
     #[cfg(unix)]
-    {
-        app.state::<crate::sync::Service>().clear_cached_secret();
-        app.state::<crate::backup::Backup>().clear();
-    }
-    #[cfg(not(unix))]
-    let _ = app;
+    app.state::<crate::sync::Service>().clear_cached_secret();
+    app.state::<crate::backup::Backup>().clear();
 }
 
 fn lock_and_notify(app: &AppHandle, source: LockSource, now: Instant) {

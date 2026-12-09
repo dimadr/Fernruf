@@ -39,14 +39,14 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-09T11:02:10+03:00, Stage 1.2 завершён и проверен нативно.
+Обновлено: 2026-12-09T11:45:37+03:00, Stage 1.3 (backup) в работе: код готов, нативные backup-тесты зелёные.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Unix-gated модули | следующий | `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
+| 1.3 Unix-gated модули | в работе (`backup` готов) | `backup` портирован, 17/17 нативных тестов; далее `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
@@ -125,6 +125,42 @@ release и GitHub Actions не выполнялись.
   обновлён, старая копия сохранена в
   `D:\Development\tmp\fernruf-windows-foundation.bundle.20261209.bak`.
 
+
+### Stage 1.3 — прогресс (незакоммичено, готово к коммиту)
+
+- `backup.rs` портирован на Windows:
+  - `home()` использует `platform::paths::home_dir()` (`USERPROFILE`);
+  - `open_nofollow` → `platform::windows::file::open_readonly_nofollow`
+    (reparse/каталог отклоняются, приватный DACL не требуется — архив может
+    лежать в обычном каталоге пользователя);
+  - `create_temp` на Windows → `private_file_new` (`CREATE_NEW` + protected
+    DACL), так что staged-файл нельзя подменить существующим;
+  - `replace_temp`: на Windows перед `MoveFileExW(REPLACE_EXISTING |
+    WRITE_THROUGH)` цель перепроверяется `open_readonly_nofollow`
+    (reparse point отклоняется), на Unix остался `fs::rename`;
+  - `ensure_parent` на Windows: `is_reparse_point` (учитывает junction, в
+    отличие от `std` `is_symlink`) + `create_private_dir`;
+  - `output_path` на Windows не канонизирует (без `\\?\`-префикса в UI);
+  - режим-проверки тестов оставлены Unix, на Windows файлы перепроверяются
+    через `private_file`; symlink-тест работает через
+    `std::os::windows::fs::symlink_file/symlink_dir`.
+- **Найден и исправлен реальный дефект безопасности:** приватный DACL
+  каталога без ACE-флагов наследования делал всех детей (включая файлы
+  `ssh-keygen`) недоступными — `SetSecurityInfo` распространяет наследуемые
+  ACE на существующих детей, а без флагов дети получают пустой DACL.
+  Теперь каталоги получают ACE c `OBJECT_INHERIT | CONTAINER_INHERIT`
+  (`AclStorage::private_for(user, inherit)`), файлы — без флагов;
+  `dacl_is_private` для каталогов требует флаги наследования.
+- `lifecycle`/`applock`: ревокация/дренаж/очистка `backup::Backup` больше не
+  Unix-only; в `lib.rs` команды backup зарегистрированы на Windows; временный
+  `#[cfg(windows)] mod sync { crypto; model }` шим до портирования `sync`.
+- Нативные проверки Windows (NTFS `TEMP`): `backup::tests` — **17 passed,
+  0 failed** (после фикса наследования; до него 14/17, 3 падали с access
+  denied). Полный прогон `--lib` не запускался (отклонён), сделан только
+  `backup::`; полный suite — первый пункт следующей сессии.
+- Логи: `.build/s13-backup-tests3.txt`, `.build/s13-check7.txt`,
+  `.build/s13-dirchild.txt` (репродукция дефекта наследования).
+
 ### Нативные тесты
 
 Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
@@ -174,7 +210,8 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
   конфиге с корректным private DACL (не `%TEMP%` с чужим ACE). Unix-only
   сравнение не закрывает этот пункт; сейчас проверен только резолвер
   `System32\OpenSSH\ssh.exe` через `ssh -V`.
-- Unix-gated `backup`, `host_setup`, `sftp`, `sync`, `workspace_snapshot`.
+- ~~Unix-gated `backup`~~ — портирован, тесты зелёные; остался полный прогон `--lib` на Windows.
+- `host_setup`, `sftp`, `sync`, `workspace_snapshot`.
 - `applock.rs` — Windows stub без Credential Manager/Hello.
 - Tauri/WebView2/NSIS не собраны.
 - FR-011/FR-012 не проверены в runtime на Windows.
