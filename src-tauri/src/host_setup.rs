@@ -346,9 +346,12 @@ fn answer_prompts(
                     seen.drain(..excess);
                 }
                 // `read_passphrase` disables echo before printing the prompt.
-                // ConPTY appends cursor and title sequences after the prompt, so
-                // look for the terminator instead of requiring it at the end.
-                if answered < prompts && seen.windows(2).any(|window| window == b": ") {
+                // ConPTY may replace the trailing space with a cursor-forward
+                // sequence, so accept the colon before an escape as well.
+                let prompt = seen.ends_with(b": ")
+                    || seen.ends_with(b":")
+                    || seen.windows(2).any(|window| window == b":\x1b");
+                if answered < prompts && prompt {
                     let line = format!("{secret}\r");
                     if pty.write(line.as_bytes(), Duration::from_secs(5)).is_err() {
                         break None;
