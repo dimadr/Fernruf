@@ -2,7 +2,6 @@ mod applock;
 mod auth;
 mod backup;
 mod history;
-#[cfg(unix)]
 mod host_setup;
 mod host_error;
 mod lifecycle;
@@ -127,21 +126,13 @@ pub fn run() {
             ssh_config::ssh_aliases,
             ssh_config::ssh_host_details,
             ssh_config::terminal_forwardings,
-            #[cfg(unix)]
             host_setup::ssh_keys,
-            #[cfg(unix)]
             host_setup::ssh_key_generate,
-            #[cfg(unix)]
             host_setup::ssh_public_key,
-            #[cfg(unix)]
             host_setup::ssh_host_preview,
-            #[cfg(unix)]
             host_setup::ssh_host_save,
-            #[cfg(unix)]
             host_setup::ssh_host_test,
-            #[cfg(unix)]
             host_setup::ssh_host_accept,
-            #[cfg(unix)]
             host_setup::ssh_host_remove,
             metrics::ssh_metrics,
             history::history_series,
