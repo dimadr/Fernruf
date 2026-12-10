@@ -30,6 +30,7 @@ const KEY_LIMIT: u64 = 16 * 1024;
 mod tofu;
 pub(crate) use tofu::Confirmations;
 #[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use tofu::tests::assert_lock_revocation;
 
 /// A refusal the interface can translate. `detail` names the file or carries the OpenSSH message.
