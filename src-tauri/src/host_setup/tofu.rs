@@ -1,10 +1,14 @@
 use super::{Failure, classify, first_message, ssh_dir, valid_hostname};
-use crate::ssh_runner;
+use crate::{platform::openssh::program, ssh_runner};
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -265,13 +269,25 @@ pub(super) struct OpenSsh {
     config: Option<PathBuf>,
 }
 
+/// The OpenSSH spelling of the null device on this platform.
+fn null_device() -> &'static str {
+    #[cfg(windows)]
+    {
+        "NUL"
+    }
+    #[cfg(not(windows))]
+    {
+        "/dev/null"
+    }
+}
+
 fn run(command: Command) -> Result<Output, String> {
     tauri::async_runtime::block_on(ssh_runner::bounded(command, SSH_TIMEOUT))
 }
 
 impl OpenSsh {
     fn command(&self) -> Command {
-        let mut command = Command::new("/usr/bin/ssh");
+        let mut command = Command::new(program("ssh"));
         command.env("LC_ALL", "C");
         if let Some(config) = &self.config {
             command.arg("-F").arg(config);
@@ -387,7 +403,7 @@ impl OpenSsh {
                     "-o",
                     "StrictHostKeyChecking=accept-new",
                     "-o",
-                    "GlobalKnownHostsFile=/dev/null",
+                    &format!("GlobalKnownHostsFile={}", null_device()),
                     "-o",
                     "KnownHostsCommand=none",
                     "-o",
@@ -447,7 +463,7 @@ impl OpenSsh {
                 .ok_or_else(|| unverified("UserKnownHostsFile"))?;
             let mut paths = Vec::new();
             for (index, original) in configured.split_whitespace().enumerate() {
-                if original == "none" || original == "/dev/null" {
+                if original == "none" || original == null_device() {
                     paths.push(original.to_owned());
                     continue;
                 }
@@ -579,12 +595,12 @@ impl OpenSsh {
         {
             return Err(unverified(route.lookup()));
         }
-        let mut lookup = Command::new("/usr/bin/ssh-keygen");
+        let mut lookup = Command::new(program("ssh-keygen"));
         lookup.args(["-F", &route.lookup(), "-f"]).arg(&path);
         if !run(lookup).map_err(unverified)?.status.success() {
             return Err(unverified(route.lookup()));
         }
-        let mut print = Command::new("/usr/bin/ssh-keygen");
+        let mut print = Command::new(program("ssh-keygen"));
         print.args(["-E", "sha256", "-l", "-f"]).arg(&path);
         let output = run(print).map_err(unverified)?;
         let text = String::from_utf8_lossy(&output.stdout);
@@ -699,17 +715,26 @@ struct Capture(PathBuf);
 impl Capture {
     fn new() -> Result<Self, Failure> {
         let directory = std::env::temp_dir().join(format!("fernruf-tofu-{}", Uuid::new_v4()));
+        #[cfg(unix)]
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+        #[cfg(windows)]
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b":\\/._-".contains(&byte);
         if !directory
             .as_os_str()
             .as_encoded_bytes()
             .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
+            .copied()
+            .all(allowed)
         {
             return Err(unverified("OpenSSH temporary path"));
         }
+        #[cfg(unix)]
         DirBuilder::new()
             .mode(0o700)
             .create(&directory)
+            .map_err(|e| unverified(e.to_string()))?;
+        #[cfg(windows)]
+        crate::platform::windows::file::create_private_dir(&directory)
             .map_err(|e| unverified(e.to_string()))?;
         Ok(Self(directory))
     }
@@ -721,6 +746,7 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(unix)]
 fn open_destination(path: &Path, write: bool, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -735,6 +761,18 @@ fn open_destination(path: &Path, write: bool, create: bool) -> io::Result<File> 
         return Err(io::Error::other("Unsafe known_hosts file"));
     }
     Ok(file)
+}
+
+#[cfg(windows)]
+fn open_destination(path: &Path, _write: bool, create: bool) -> io::Result<File> {
+    use crate::platform::windows::file::{private_file, private_file_new};
+    if create {
+        private_file_new(path)
+    } else {
+        // SecureFs enforces reparse/hard-link rejection, current-user ownership
+        // and the private DACL that stands in for `0600`.
+        private_file(path, false)
+    }
 }
 
 fn read_contents(file: &mut File) -> io::Result<Vec<u8>> {
@@ -760,7 +798,7 @@ fn existing_host(path: &Path, lookup: &str) -> Result<bool, Failure> {
     if read_destination(path)?.is_none() {
         return Ok(false);
     }
-    let mut command = Command::new("/usr/bin/ssh-keygen");
+    let mut command = Command::new(program("ssh-keygen"));
     command
         .args(["-F", lookup, "-f"])
         .arg(path)
@@ -784,8 +822,12 @@ fn append(home: &Path, checked: &Checked) -> Result<PathBuf, Failure> {
     }
     let file =
         open_destination(&path, true, checked.original.is_none()).map_err(known_hosts_error)?;
+    #[cfg(unix)]
     let mut file = Flock::lock(file, FlockArg::LockExclusiveNonblock)
         .map_err(|(_, error)| known_hosts_error(error))?;
+    #[cfg(windows)]
+    let mut file = crate::platform::windows::file::lock_exclusive_nonblock(file)
+        .map_err(known_hosts_error)?;
     let actual = read_contents(&mut file).map_err(known_hosts_error)?;
     if actual != checked.original.as_deref().unwrap_or_default() {
         return Err(stale());
@@ -807,5 +849,5 @@ fn append(home: &Path, checked: &Checked) -> Result<PathBuf, Failure> {
     Ok(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests;

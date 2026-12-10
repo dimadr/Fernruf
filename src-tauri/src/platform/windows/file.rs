@@ -56,10 +56,12 @@ use windows::{
             FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+            FILE_SHARE_WRITE, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
+            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
             MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
         },
         System::{
+            IO::OVERLAPPED,
             SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
@@ -338,6 +340,32 @@ fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     unsafe { GetFileInformationByHandle(handle, &mut info) }
         .map_err(|error| win_error("GetFileInformationByHandle", error))?;
     Ok(info)
+}
+
+/// Stable identity of an open file: the volume serial number and the 64-bit
+/// file index, the Windows counterparts of `st_dev` and `st_ino`.
+pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// Takes an exclusive non-blocking lock on the whole file. The returned handle
+/// keeps the lock until it is dropped or closed.
+pub fn lock_exclusive_nonblock(file: File) -> io::Result<File> {
+    let mut overlapped = OVERLAPPED::default();
+    unsafe {
+        LockFileEx(
+            HANDLE(file.as_raw_handle()),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            None,
+            u32::MAX,
+            u32::MAX,
+            &mut overlapped,
+        )
+    }
+    .map_err(|error| win_error("LockFileEx", error))?;
+    Ok(file)
 }
 
 /// Returns the owner SID, DACL and the security descriptor allocation that

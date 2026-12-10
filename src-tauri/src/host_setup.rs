@@ -2,14 +2,19 @@
 //! connection test. Nothing here replaces existing files: keys are only created under
 //! fresh names, the config is appended to after a backup, and a server key is written to
 //! `known_hosts` only after the user has seen and confirmed its fingerprint.
-use crate::{applock::AppLock, local, process_group::kill_owned, ssh_runner};
+use crate::{
+    applock::AppLock, local, platform::openssh::program, process_group::kill_owned, ssh_runner,
+};
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
+#[cfg(unix)]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -91,12 +96,10 @@ pub struct SavedHost {
 }
 
 fn home() -> Result<PathBuf, Failure> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| Failure::new("home", "HOME"))
+    crate::platform::paths::home_dir().map_err(|_| Failure::new("home", "HOME"))
 }
 
+#[cfg(unix)]
 fn ssh_dir(home: &Path, create: bool) -> Result<PathBuf, Failure> {
     let dir = home.join(".ssh");
     match fs::symlink_metadata(&dir) {
@@ -111,6 +114,27 @@ fn ssh_dir(home: &Path, create: bool) -> Result<PathBuf, Failure> {
             Ok(dir)
         }
         Err(_) => Err(Failure::new("ssh_dir_missing", dir.display().to_string())),
+    }
+}
+
+#[cfg(windows)]
+fn ssh_dir(home: &Path, create: bool) -> Result<PathBuf, Failure> {
+    use crate::platform::windows::file::{create_private_dir, is_reparse_point};
+    let dir = home.join(".ssh");
+    match is_reparse_point(&dir) {
+        Ok(true) => Err(Failure::new("ssh_dir", dir.display().to_string())),
+        Ok(false) => {
+            create_private_dir(&dir).map_err(|error| Failure::new("ssh_dir", error.to_string()))?;
+            Ok(dir)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+            create_private_dir(&dir).map_err(|error| Failure::new("ssh_dir", error.to_string()))?;
+            Ok(dir)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Failure::new("ssh_dir_missing", dir.display().to_string()))
+        }
+        Err(error) => Err(Failure::new("ssh_dir", error.to_string())),
     }
 }
 
@@ -146,6 +170,10 @@ fn valid_comment(comment: &str) -> bool {
 }
 
 fn read_small(path: &Path) -> Result<String, Failure> {
+    #[cfg(windows)]
+    let file = crate::platform::windows::file::open_readonly_nofollow(path)
+        .map_err(|error| Failure::new("read", error.to_string()))?;
+    #[cfg(unix)]
     let file = fs::File::open(path).map_err(|error| Failure::new("read", error.to_string()))?;
     if file
         .metadata()
@@ -166,6 +194,16 @@ fn listed_keys(home: &Path) -> Result<Vec<crate::backup::KeyCandidate>, Failure>
     crate::backup::candidates(home).map_err(|detail| Failure::new("keys", detail))
 }
 
+#[cfg(windows)]
+fn local_user() -> String {
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn local_user() -> String {
+    std::env::var("USER").unwrap_or_default()
+}
+
 fn keys(home: &Path) -> Result<Keys, Failure> {
     let keys = listed_keys(home)?
         .into_iter()
@@ -177,16 +215,23 @@ fn keys(home: &Path) -> Result<Keys, Failure> {
     Ok(Keys {
         keys,
         agent: agent_available(),
-        user: std::env::var("USER").unwrap_or_default(),
+        user: local_user(),
     })
 }
 
 /// `ssh-add -l` answers 0 (keys loaded) or 1 (no keys) when an agent is reachable.
+#[cfg(windows)]
+fn agent_available() -> bool {
+    // The Windows ssh-agent service stays stopped and disabled in this stage.
+    false
+}
+
+#[cfg(unix)]
 fn agent_available() -> bool {
     let Some(socket) = std::env::var_os("SSH_AUTH_SOCK") else {
         return false;
     };
-    let mut command = tokio::process::Command::new("/usr/bin/ssh-add");
+    let mut command = tokio::process::Command::new(program("ssh-add"));
     command.arg("-l").env("SSH_AUTH_SOCK", socket);
     tauri::async_runtime::block_on(ssh_runner::bounded(command, Duration::from_secs(5)))
         .is_ok_and(|output| output.status.code().is_some_and(|code| code <= 1))
@@ -194,7 +239,13 @@ fn agent_available() -> bool {
 
 /// Runs a program on a PTY and answers its passphrase prompts. The secret only ever
 /// travels through the PTY: not through arguments, environment, files or logs.
-fn answer_prompts(program: &str, args: &[&str], secret: &str, prompts: usize) -> Result<bool, Failure> {
+#[cfg(unix)]
+fn answer_prompts(
+    program: &Path,
+    args: &[&str],
+    secret: &str,
+    prompts: usize,
+) -> Result<bool, Failure> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -258,6 +309,66 @@ fn answer_prompts(program: &str, args: &[&str], secret: &str, prompts: usize) ->
         .map(|status| status.exit_code() == 0)
 }
 
+/// Windows counterpart: ConPTY (managed Job) and the same prompt protocol.
+#[cfg(windows)]
+fn answer_prompts(
+    program: &Path,
+    args: &[&str],
+    secret: &str,
+    prompts: usize,
+) -> Result<bool, Failure> {
+    use crate::platform::windows::conpty::{ConPty, ReadOutcome, SpawnRequest};
+
+    let pty = ConPty::spawn(&SpawnRequest {
+        program: program.to_path_buf(),
+        arguments: args.iter().map(|arg| (*arg).to_string()).collect(),
+        cwd: None,
+        environment: Vec::new(),
+        cols: 80,
+        rows: 24,
+    })
+    .map_err(|error| Failure::new("pty", error.to_string()))?;
+
+    let deadline = Instant::now() + PROMPT_LIMIT;
+    let mut seen: Vec<u8> = Vec::new();
+    let mut answered = 0;
+    let exit = loop {
+        if Instant::now() >= deadline {
+            pty.terminate();
+            break None;
+        }
+        match pty.read(Duration::from_millis(100)) {
+            ReadOutcome::Data(bytes) => {
+                seen.extend_from_slice(&bytes);
+                if seen.len() > 16 * 1024 {
+                    let excess = seen.len() - 16 * 1024;
+                    seen.drain(..excess);
+                }
+                // `read_passphrase` disables echo before printing the prompt.
+                if answered < prompts && seen.ends_with(b": ") {
+                    let line = format!("{secret}\r");
+                    if pty.write(line.as_bytes(), Duration::from_secs(5)).is_err() {
+                        break None;
+                    }
+                    answered += 1;
+                    seen.clear();
+                }
+            }
+            ReadOutcome::Timeout => {
+                if let Some(code) = pty.try_exit_code() {
+                    break Some(code);
+                }
+            }
+            ReadOutcome::Closed => break pty.try_exit_code(),
+        }
+        if let Some(code) = pty.try_exit_code() {
+            break Some(code);
+        }
+    };
+    let _ = pty.shutdown(Duration::from_secs(2));
+    Ok(exit == Some(0))
+}
+
 fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     let dir = ssh_dir(home, false)?;
     if !valid_key_name(&request.name) {
@@ -280,8 +391,9 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
         request.comment.trim().to_string()
     };
     let path_text = path.display().to_string();
+    let keygen = program("ssh-keygen");
     let created = answer_prompts(
-        "/usr/bin/ssh-keygen",
+        &keygen,
         &["-q", "-t", "ed25519", "-f", &path_text, "-C", &comment],
         &request.passphrase,
         2,
@@ -297,7 +409,13 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
     let agent = request.add_to_agent
         && std::env::var_os("SSH_AUTH_SOCK").is_some()
-        && answer_prompts("/usr/bin/ssh-add", &[&path_text], &request.passphrase, 1).unwrap_or(false);
+        && answer_prompts(
+            &program("ssh-add"),
+            &[&path_text],
+            &request.passphrase,
+            1,
+        )
+        .unwrap_or(false);
     Ok(GeneratedKey {
         path: format!(".ssh/{}", request.name),
         public_key,
@@ -414,6 +532,7 @@ struct ConfigSnapshot {
     mode: u32,
 }
 
+#[cfg(unix)]
 fn read_config(path: &Path) -> Result<ConfigSnapshot, Failure> {
     let read_error = |error: io::Error| Failure::new("config_read", error.to_string());
     let mut file = match fs::OpenOptions::new()
@@ -443,6 +562,30 @@ fn read_config(path: &Path) -> Result<ConfigSnapshot, Failure> {
     })
 }
 
+#[cfg(windows)]
+fn read_config(path: &Path) -> Result<ConfigSnapshot, Failure> {
+    use crate::platform::windows::file::{file_identity, is_reparse_point, open_readonly_nofollow};
+    let read_error = |error: io::Error| Failure::new("config_read", error.to_string());
+    match is_reparse_point(path) {
+        Ok(true) => return Err(Failure::new("config_symlink", path.display().to_string())),
+        Ok(false) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ConfigSnapshot::default());
+        }
+        Err(error) => return Err(read_error(error)),
+    }
+    let mut file = open_readonly_nofollow(path).map_err(read_error)?;
+    let identity = file_identity(&file).map_err(read_error)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_error)?;
+    Ok(ConfigSnapshot {
+        bytes,
+        identity: Some(identity),
+        // The Windows equivalent of 0600 is the private DACL enforced by SecureFs.
+        mode: 0o600,
+    })
+}
+
 fn write_config_file(
     dir: &Path,
     prefix: &str,
@@ -451,16 +594,26 @@ fn write_config_file(
     code: &str,
 ) -> Result<PathBuf, Failure> {
     let path = dir.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(&path)
         .map_err(|error| Failure::new(code, error.to_string()))?;
+    #[cfg(windows)]
+    let mut file = crate::platform::windows::file::private_file_new(&path)
+        .map_err(|error| Failure::new(code, error.to_string()))?;
+    #[cfg(unix)]
     let result = file
         .write_all(bytes)
         .and_then(|_| file.set_permissions(fs::Permissions::from_mode(mode)))
         .and_then(|_| file.sync_all());
+    #[cfg(windows)]
+    let result = {
+        let _ = mode;
+        file.write_all(bytes).and_then(|_| file.sync_all())
+    };
     if let Err(error) = result {
         let _ = fs::remove_file(&path);
         return Err(Failure::new(code, error.to_string()));
@@ -482,7 +635,16 @@ fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> R
     if read_config(config)? != *original {
         return Err(Failure::new("config_changed", config.display().to_string()));
     }
-    fs::rename(staging, config).map_err(|error| Failure::new("config_write", error.to_string()))
+    #[cfg(windows)]
+    {
+        crate::platform::windows::file::replace_file(staging, config)
+            .map_err(|error| Failure::new("config_write", error.to_string()))
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(staging, config)
+            .map_err(|error| Failure::new("config_write", error.to_string()))
+    }
 }
 
 // Returns an independent copy of the previous config. The stable guard
@@ -495,8 +657,12 @@ fn replace_config(
 ) -> Result<Option<PathBuf>, Failure> {
     let guard = local::private_file(&dir.join(".fernruf-config.guard"), true)
         .map_err(|error| Failure::new("config_write", error.to_string()))?;
+    #[cfg(unix)]
     let _guard = Flock::lock(guard, FlockArg::LockExclusiveNonblock)
         .map_err(|(_, error)| Failure::new("config_write", error.to_string()))?;
+    #[cfg(windows)]
+    let _guard = crate::platform::windows::file::lock_exclusive_nonblock(guard)
+        .map_err(|error| Failure::new("config_write", error.to_string()))?;
     let staging = write_config_file(
         dir,
         ".fernruf-config-",
@@ -760,7 +926,7 @@ pub async fn ssh_host_accept(
     .map_err(|error| Failure::new("internal", error.to_string()))?
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::mpsc;
