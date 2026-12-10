@@ -1282,6 +1282,7 @@ mod windows_tests {
         let output = std::process::Command::new(program("ssh-keygen"))
             .args(["-y", "-P", &request.passphrase, "-f"])
             .arg(&key)
+            .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
         assert!(
@@ -1298,6 +1299,7 @@ mod windows_tests {
         let wrong = std::process::Command::new(program("ssh-keygen"))
             .args(["-y", "-P", "wrong passphrase", "-f"])
             .arg(&key)
+            .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
         assert!(!wrong.status.success());
