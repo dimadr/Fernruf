@@ -39,14 +39,14 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-10T15:42:00+03:00, Stage 1.3: backup и host_setup закоммичены; Windows `cargo test --lib` — 80/80.
+Обновлено: 2026-12-10T19:58:28+03:00, Stage 1.3: `host_setup` включён на Windows; ConPTY-приглашение passphrase исправлено; Windows-тесты 2/3, финальный прогон ожидает стенд.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` и trust capture портированы, Windows `cargo check --lib` зелёный; далее `sftp`, `sync`, `workspace_snapshot` |
+| 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён на Windows, команды зарегистрированы, идёт нативная проверка ConPTY-генерации ключа; далее `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
@@ -185,14 +185,35 @@ release и GitHub Actions не выполнялись.
   - `known_hosts` открывается через `private_file`/`private_file_new`
     (reparse/hardlink/owner/DACL проверяются SecureFs) и блокируется
     `LockFileEx`.
+- `host_setup` включён на Windows: `mod host_setup` без `cfg(unix)`,
+  команды `ssh_keys`, `ssh_key_generate`, `ssh_public_key`,
+  `ssh_host_preview/save/test/accept/remove` зарегистрированы на обеих
+  платформах (коммит `1734958`). До этого порт существовал, но не
+  компилировался в Windows-сборке — проверка это выявила.
 - `platform/windows/file.rs`: добавлены `file_identity` и
   `lock_exclusive_nonblock`.
-- Тесты `host_setup` и `tofu` пока Unix-only: они используют POSIX-инструменты
-  (`/usr/bin/nc`, `/bin/cat`, shell-скрипты, `id -un`) и проверки mode/uid.
-  Нативные Windows-тесты для этих модулей — отдельная задача.
+- Тесты `host_setup` и `tofu` остаются Unix-only: они используют
+  POSIX-инструменты (`/usr/bin/nc`, `/bin/cat`, shell-скрипты, `id -un`) и
+  проверки mode/uid.
+- Добавлен Windows-набор `#[cfg(all(test, windows))] mod windows_tests`:
+  - `save_remove_and_backup_work_on_windows` — сохранение/повтор/удаление
+    конфига, backup, проверка файла через `private_file` (проходит);
+  - `ssh_dir_rejects_a_junction` — `.ssh`-junction отклоняется (проходит);
+  - `keygen_receives_the_passphrase_over_conpty` — реальный `ssh-keygen`
+    через продуктный ConPTY: ключ создаётся с паролем, `ssh-keygen -y -P`
+    подтверждает ключевой материал, неверный пароль отклоняется.
+- **Найден реальный дефект ConPTY-пути:** Windows `ssh-keygen` печатает
+  приглашение как `...passphrase):\x1b[1C...`, без пробела после двоеточия
+  (ConPTY заменяет его cursor-forward). Старое условие `ends_with(": ")`
+  никогда не срабатывало, и генерация ключа висела до 30-секундного
+  таймаута. Теперь распознаётся `": "`, `":"` в конце чанка и `":\x1b"`
+  (коммиты `dc6e866`, `c5603da`). `ssh-keygen -y` на Windows также печатает
+  комментарий, поэтому тест сравнивает первые два поля ключа (`4dd5c61`).
 - На Windows пройдены `cargo check --locked --lib` и полный
   `cargo test --locked --lib`: **80 passed, 0 failed** (62.64 s), лог
-  `D:\Development\Fernruf\.build\s13-lib-tests2.txt`.
+  `D:\Development\Fernruf\.build\s13-lib-tests2.txt` — до включения
+  Windows-набора. С ним ожидается 83 теста; финальный прогон ещё не
+  зафиксирован.
   Важно: тесты нужно запускать с NTFS-темпом
   (`TEMP=TMP=C:\Users\dimadr\AppData\Local\Temp`); на exFAT
   (`D:\Development\tmp`) SecureFs корректно отказывает с
