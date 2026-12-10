@@ -1244,6 +1244,31 @@ mod windows_tests {
         }
     }
 
+    fn output_within(
+        mut command: std::process::Command,
+        limit: Duration,
+    ) -> Option<std::process::Output> {
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return child.wait_with_output().ok(),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
     #[test]
     fn save_remove_and_backup_work_on_windows() {
         let f = Fixture::new();
@@ -1279,12 +1304,12 @@ mod windows_tests {
         assert!(!made.agent);
 
         let key = f.0.join(".ssh/id_ed25519_win");
-        let output = std::process::Command::new(program("ssh-keygen"))
+        let mut correct = std::process::Command::new(program("ssh-keygen"));
+        correct
             .args(["-y", "-P", &request.passphrase, "-f"])
-            .arg(&key)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+            .arg(&key);
+        let output =
+            output_within(correct, Duration::from_secs(10)).expect("ssh-keygen -y finished");
         assert!(
             output.status.success(),
             "{}",
@@ -1296,13 +1321,17 @@ mod windows_tests {
         let derived_prefix = derived.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
         assert_eq!(derived_prefix, prefix);
 
-        let wrong = std::process::Command::new(program("ssh-keygen"))
+        // A wrong passphrase must not yield the key. Windows ssh-keygen may
+        // prompt instead of failing, so bound the run and kill it if it does.
+        let mut wrong = std::process::Command::new(program("ssh-keygen"));
+        wrong
             .args(["-y", "-P", "wrong passphrase", "-f"])
-            .arg(&key)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!wrong.status.success());
+            .arg(&key);
+        let wrong = output_within(wrong, Duration::from_secs(10));
+        assert!(
+            wrong.is_none() || !wrong.unwrap().status.success(),
+            "a wrong passphrase must not unlock the key"
+        );
     }
 
     #[test]
