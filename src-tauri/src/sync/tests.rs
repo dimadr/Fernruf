@@ -46,12 +46,14 @@ fn check(test: impl std::future::Future<Output = ()>) {
         .block_on(test);
 }
 
+fn fixture_endpoint() -> Endpoint {
+    Endpoint { port: 22, user: "tester".into(), route: "fixture".into() }
+}
+
 fn config(remote: &Path) -> SyncConfig {
     SyncConfig {
         enabled: true,
         host: "127.0.0.1".into(),
-        port: 22,
-        username: "tester".into(),
         remote_path: remote.to_str().unwrap().into(),
     }
 }
@@ -69,7 +71,7 @@ fn input(profiles: &[(&str, Option<&str>)], settings: Value) -> LocalStateInput 
             .iter()
             .map(|(alias, group)| ProfileInput {
                 alias: (*alias).into(),
-                group: group.map(|name| model::stable_id("group", name)),
+                group: group.map(|name| Some(model::stable_id("group", name))),
             })
             .collect(),
         groups: Some(vec![]),
@@ -92,6 +94,7 @@ async fn sync(
     execute(
         store,
         remote,
+        &fixture_endpoint(),
         data,
         state,
         Passphrases::new(Arc::new(Zeroizing::new(passphrase.into())), None).unwrap(),
@@ -123,6 +126,7 @@ fn minimum_applies_to_creation_and_rotation_but_not_legacy_containers() {
         let cannot_rotate = execute(
             &store,
             &mut remote,
+            &fixture_endpoint(),
             store.load().await.unwrap(),
             input(),
             Passphrases::new(
@@ -175,6 +179,7 @@ fn minimum_applies_to_creation_and_rotation_but_not_legacy_containers() {
         let cannot_publish = execute(
             &legacy,
             &mut failing,
+            &fixture_endpoint(),
             legacy.load().await.unwrap(),
             input(),
             Passphrases::new(old.clone(), Some(Zeroizing::new(allowed.clone()))).unwrap(),
@@ -191,6 +196,7 @@ fn minimum_applies_to_creation_and_rotation_but_not_legacy_containers() {
             let change = execute(
                 &legacy,
                 &mut remote,
+                &fixture_endpoint(),
                 legacy.load().await.unwrap(),
                 input(),
                 Passphrases::new(old, Some(Zeroizing::new(allowed.clone()))).unwrap(),
@@ -672,7 +678,7 @@ fn durable_intent_survives_lock_request_failures_and_recovery_is_repeatable() {
             let store = store(&temp, "device", &path).await;
             let cfg = store.load().await.unwrap().config;
             let target =
-                serde_json::to_string(&(&cfg.host, cfg.port, &cfg.username, &cfg.remote_path))
+                serde_json::to_string(&(&cfg.host, 22, "tester", &cfg.remote_path))
                     .unwrap();
             let intent = format!("sync.lock.{}", model::stable_id("target", &target));
             let input = || input(&[("test-host", None)], json!({}));
@@ -743,6 +749,7 @@ fn cancelled_sync_releases_or_leaves_recoverable_intent() {
                 execute(
                     store,
                     &mut remote,
+                    &fixture_endpoint(),
                     store.load().await.unwrap(),
                     input(&[], json!({})),
                     Passphrases::new(Arc::new(Zeroizing::new("fixture test phrase".into())), None).unwrap(),
@@ -763,7 +770,7 @@ fn cancelled_sync_releases_or_leaves_recoverable_intent() {
             assert!(current(&stop).is_err());
             service.drain().await;
             let target =
-                serde_json::to_string(&(&cfg.host, cfg.port, &cfg.username, &cfg.remote_path))
+                serde_json::to_string(&(&cfg.host, 22, "tester", &cfg.remote_path))
                     .unwrap();
             let intent = format!("sync.lock.{}", model::stable_id("target", &target));
             let pending = store.lock_intent(intent.clone()).await.unwrap();
@@ -947,7 +954,7 @@ fn old_window_cannot_submit_after_commit_and_local_lock_survives_reopen() {
         assert!(check_view(&current, &cfg, &initial).is_err());
         assert!(check_view(&current, &cfg, &result.status.state_token).is_ok());
         let mut other = cfg.clone();
-        other.port = 2222;
+        other.host = "other".into();
         assert!(check_view(&current, &other, &result.status.state_token).is_err());
         b.save_settings(other).await.unwrap();
         let changed = b.load().await.unwrap();
@@ -965,7 +972,7 @@ fn recovery_after_owner_crash_only_reclaims_its_own_marker() {
         let s = store(&temp, "device", &path).await;
         let cfg = s.load().await.unwrap().config;
         let target =
-            serde_json::to_string(&(&cfg.host, cfg.port, &cfg.username, &cfg.remote_path)).unwrap();
+            serde_json::to_string(&(&cfg.host, 22, "tester", &cfg.remote_path)).unwrap();
         let intent = format!("sync.lock.{}", model::stable_id("target", &target));
         let id = Uuid::new_v4().to_string();
         s.set_lock_intent(intent.clone(), Some(id.clone()))
@@ -1080,19 +1087,40 @@ fn authenticated_rollback_preserves_newer_local_value_until_resolution() {
 }
 
 #[test]
+fn legacy_sync_database_cannot_supply_port_or_user_to_new_connections() {
+    check(async {
+        let temp = Temp::new();
+        let file = temp.file("old.sqlite3");
+        let store = Store::open_path(file.clone()).unwrap();
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute_batch("INSERT OR REPLACE INTO meta(key,value) VALUES
+            ('sync.host','lab'), ('sync.port','2209'), ('sync.username','old-user'),
+            ('sync.remote_path','/backup')").unwrap();
+        let config = store.load().await.unwrap().config;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["host"], "lab");
+        assert!(saved.get("port").is_none() && saved.get("username").is_none());
+        let command = crate::sftp::subsystem_command(&config.host, false).unwrap();
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "-l"));
+    });
+}
+
+#[test]
 fn forgotten_secrets_cannot_return_and_cache_is_scoped_to_destination() {
     let cfg = config(Path::new("/container"));
-    let mut different = cfg.clone();
+    let endpoint = fixture_endpoint();
+    let mut different = fixture_endpoint();
     different.port = 2222;
     let mut cache = Secrets::default();
     let epoch = cache.generation;
     let secret = Arc::new(Zeroizing::new("synthetic".to_owned()));
-    cache.remember(epoch, &cfg, secret.clone());
-    assert!(cache.get(&different).is_none());
-    assert!(cache.get(&cfg).is_some());
+    cache.remember(epoch, &cfg, &endpoint, secret.clone());
+    assert!(cache.get(&cfg, &different).is_none());
+    assert!(cache.get(&cfg, &endpoint).is_some());
     cache.clear();
-    cache.remember(epoch, &cfg, secret);
-    assert!(cache.get(&cfg).is_none());
+    cache.remember(epoch, &cfg, &endpoint, secret);
+    assert!(cache.get(&cfg, &endpoint).is_none());
 }
 
 #[test]
@@ -1135,11 +1163,10 @@ fn sync_files_are_private_and_explicit_default_port_is_honoured() {
             0o600
         );
     }
-    for (user, expected) in [(Some("tester"), true), (None, false)] {
-        let command = crate::sftp::subsystem_command("fixture", 22, user).unwrap();
-        let args: Vec<_> = command.as_std().get_args().collect();
-        assert_eq!(args.windows(2).any(|p| p == ["-p", "22"]), expected);
-    }
+    let command = crate::sftp::subsystem_command("fixture", false).unwrap();
+    let args: Vec<_> = command.as_std().get_args().collect();
+    assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "-l"));
+    assert!(args.contains(&std::ffi::OsStr::new("IdentitiesOnly=yes")));
 }
 
 #[test]
@@ -1159,7 +1186,7 @@ fn nested_groups_and_favourites_round_trip_between_clients() {
             GroupInput { id: Some(child.clone()), name: "API".into(), parent: Some(parent.clone()) },
         ]);
         // The client refers to the nested group by its id, not its name.
-        state.profiles[0].group = Some(child.clone());
+        state.profiles[0].group = Some(Some(child.clone()));
         state.favourites = vec!["db-1".into(), "web-1".into()];
         sync(&a, &mut local(), state, pass, 200).await.unwrap();
 

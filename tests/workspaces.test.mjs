@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { activateTab, closeTab, renameTab, setTabState, TAB_MAX } from '../src/lib/terminal-tabs.ts';
 import {
-  activateWorkspace, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
+  activateWorkspace, configuredWorkspaceTabs, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
   mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
   updateWorkspaceTabs, workspaceHasSessions, workspaceTabCount, writeWorkspaces
 } from '../src/lib/workspaces.ts';
@@ -120,4 +120,15 @@ test('invalid saved structures fall back or skip corrupt records and duplicate I
   assert.equal(restored.activeId, 1);
   assert.deepEqual(restored.items.map(item => item.tabs.order), [[2], []]);
   assert.deepEqual(mountedWorkspaceTabs(restored), []);
+});
+
+test('restoring a workspace shows only configured SSH aliases and keeps local terminals', () => {
+  let state = defaultWorkspaces();
+  for (const [host, kind] of [['old','ssh'], ['current','ssh'], ['zsh','local']]) {
+    state = openWorkspaceTab(state, 1, host, kind);
+  }
+  assert.equal(configuredWorkspaceTabs(state, ['current']), state);
+  const restored = readWorkspaces(writeWorkspaces(state));
+  const {tabs} = configuredWorkspaceTabs(restored, ['current']).items[0];
+  assert.deepEqual(tabs.order.map(id => tabs.byId[id].host), ['current', 'zsh']);
 });

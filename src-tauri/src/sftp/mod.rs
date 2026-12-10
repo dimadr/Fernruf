@@ -2,6 +2,7 @@ mod filesystem;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod upload;
 
 use filesystem::{Directory, Entry, Kind, Remote};
 use futures_util::future::{Either, select};
@@ -81,7 +82,7 @@ impl Request {
                 check_name(&to)?;
                 if name != to {
                     let source_kind = source.stat(&name).await?.ok_or("Источник исчез")?.kind;
-                    let replace = job.replace(&source, &to).await?;
+                    let replace = job.replace(&source, &to).await?.is_some();
                     if replace && source_kind != Kind::File {
                         return Err("Заменить файл можно только обычным файлом".into());
                     }
@@ -124,34 +125,12 @@ fn validate_selection(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn ssh(host: &str) -> Result<Command> {
+pub(crate) fn subsystem_command(host: &str, evaluate: bool) -> Result<Command> {
     if !crate::ssh_runner::valid_alias(host) {
-        return Err("Некорректный SSH-алиас".into());
-    }
-    subsystem_command(host, 22, None)
-}
-
-// Sync connects to a user-supplied host rather than an alias. Options are passed as separate
-// arguments and `--` terminates option parsing, so no field is ever interpreted as a flag.
-pub(crate) fn subsystem_command(host: &str, port: u16, user: Option<&str>) -> Result<Command> {
-    let valid_host = !host.is_empty()
-        && host.len() <= 255
-        && !host.starts_with('-')
-        && host.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'%')
-        });
-    let valid_user = user.is_none_or(|user| {
-        !user.is_empty()
-            && user.len() <= 64
-            && !user.starts_with('-')
-            && user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    });
-    if !valid_host || !valid_user || port == 0 {
-        return Err("Некорректные параметры SFTP-сервера".into());
+        return Err("Invalid SSH alias".into());
     }
     let mut c = Command::new("/usr/bin/ssh");
+    if evaluate { c.arg("-G"); }
     c.args([
         "-T",
         "-o",
@@ -171,6 +150,8 @@ pub(crate) fn subsystem_command(host: &str, port: u16, user: Option<&str>) -> Re
         "-o",
         "ClearAllForwardings=yes",
         "-o",
+        "IdentitiesOnly=yes",
+        "-o",
         "ControlMaster=no",
         "-o",
         "ControlPath=none",
@@ -183,12 +164,6 @@ pub(crate) fn subsystem_command(host: &str, port: u16, user: Option<&str>) -> Re
         "-o",
         "ServerAliveCountMax=2",
     ]);
-    if user.is_some() || port != 22 {
-        c.arg("-p").arg(port.to_string());
-    }
-    if let Some(user) = user {
-        c.arg("-l").arg(user);
-    }
     c.args(["-s", "--", host, "sftp"]);
     Ok(c)
 }
@@ -217,6 +192,7 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
         wire = Some(Arc::new(RawSftpSession::new(pipes)));
         child = Some(p);
     }
+    let upload = req.side == Side::Local && matches!(req.action, Action::Copy { .. });
     let work = async {
         let server = if let Some(w) = &wire {
             let v = tokio::time::timeout(Duration::from_secs(20), w.init()).await??;
@@ -235,10 +211,12 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
         };
         req.execute(server.as_ref(), job).await
     };
-    let result = match select(Box::pin(stop.changed()), Box::pin(work)).await {
+    // Upload cancellation is cooperative: never drop a future between capturing
+    // an existing destination and restoring or publishing its directory entry.
+    let result = if upload { work.await } else { match select(Box::pin(stop.changed()), Box::pin(work)).await {
         Either::Left(_) => Err("Операция отменена".into()),
         Either::Right((result, _)) => result,
-    };
+    } };
     if let Some((dir, name)) = job.partial.take() {
         let _ = tokio::time::timeout(Duration::from_secs(1), dir.remove(&name, false)).await;
     }
@@ -383,12 +361,14 @@ pub async fn sftp_run(
     let runtime = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _access = crate::backup::transaction::access()?;
         runtime
             .block_on(async move {
                 let command = if request.side == Side::Remote
                     || matches!(request.action, Action::Copy { .. })
                 {
-                    Some(ssh(&host)?)
+                    crate::ssh_config::require_configured(&host)?;
+                    Some(subsystem_command(&host, false)?)
                 } else {
                     None
                 };

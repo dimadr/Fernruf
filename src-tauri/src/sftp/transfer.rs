@@ -1,6 +1,6 @@
 use super::{
     Result, check_name,
-    filesystem::{Directory, Kind, Remote, child_path},
+    filesystem::{Directory, Entry, Kind, Remote, child_path},
 };
 use russh_sftp::{
     client::error::Error,
@@ -53,9 +53,9 @@ impl Job {
         }
         Ok(())
     }
-    pub async fn replace(&mut self, target: &Directory, name: &str) -> Result<bool> {
+    pub async fn replace(&mut self, target: &Directory, name: &str) -> Result<Option<Entry>> {
         let Some(existing) = target.stat(name).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if existing.kind != Kind::File {
             return Err(format!("Назначение не является обычным файлом: {name}").into());
@@ -65,10 +65,13 @@ impl Job {
             path: child_path(target.path(), name),
             ticket: self.ticket,
         })?;
-        while let Some((ticket, yes)) = self.answers.recv().await {
+        while let Some((ticket, yes)) = tokio::select! {
+            answer = self.answers.recv() => answer,
+            _ = self.stop.changed() => return Err("Операция отменена".into()),
+        } {
             if ticket == self.ticket {
                 return if yes {
-                    Ok(true)
+                    Ok(Some(existing))
                 } else {
                     Err("Перезапись отменена".into())
                 };
@@ -110,7 +113,15 @@ impl Job {
         Ok(())
     }
     async fn copy_file(&mut self, src: &Directory, dst: &Directory, name: &str) -> Result<()> {
-        let replace = self.replace(dst, name).await?;
+        let local_original = match dst {
+            Directory::Local { .. } if dst.stat(name).await?.is_some() => {
+                let old = dst.local_file(name, false)?.metadata()?;
+                Some(old)
+            }
+            _ => None,
+        };
+        let confirmed = self.replace(dst, name).await?;
+        let replace = confirmed.is_some();
         let mut input = Stream::open(src, name, false).await?;
         let size = input.size().await?;
         let mut random = [0u8; 16];
@@ -118,6 +129,7 @@ impl Job {
         let temp = format!(".omny-{:032x}.part", u128::from_ne_bytes(random));
         let mut output = Stream::open(dst, &temp, true).await?;
         self.partial = Some((dst.clone(), temp.clone()));
+        output.ensure_private().await?;
         let mut done = 0;
         let start = Instant::now();
         let mut buf = vec![0; CHUNK];
@@ -146,9 +158,26 @@ impl Job {
             return Err("Неполная передача: размер источника изменился".into());
         }
         input.close(false).await?;
+        let incoming = match &output {
+            Stream::Local(file) => Some(file.metadata()?),
+            _ => None,
+        };
         output.close(true).await?;
         self.check()?;
-        dst.rename(&temp, name, replace).await?;
+        if let (Directory::Remote { path, server }, Some(existing)) = (dst, confirmed.as_ref()) {
+            super::upload::publish(server, path, name, &temp, existing).await?;
+            dst.remove(&temp, false).await?;
+        } else if replace {
+            #[cfg(target_os = "macos")]
+            if let (Directory::Local { fd, .. }, Some(old), Some(new)) = (dst, local_original, incoming) {
+                self.partial = None;
+                replace_local(fd, &temp, name, old, new)?;
+            } else { return Err("Безопасная замена недоступна".into()); }
+            #[cfg(not(target_os = "macos"))]
+            return Err("Безопасная замена недоступна".into());
+        } else {
+            dst.rename(&temp, name, false).await?;
+        }
         self.partial = None;
         Ok(())
     }
@@ -231,6 +260,30 @@ impl Stream {
         }
         Ok(())
     }
+    async fn ensure_private(&self) -> Result<()> {
+        let mode = match self {
+            Self::Local(file) => {
+                use std::os::unix::fs::MetadataExt;
+                let attrs = file.metadata()?;
+                if attrs.uid() != unsafe { nix::libc::geteuid() } {
+                    return Err("Неожиданный владелец временного файла".into());
+                }
+                #[cfg(target_os = "macos")]
+                require_private_acl(file)?;
+                attrs.mode()
+            }
+            Self::Remote(server, handle) => {
+                let attrs = server.wire.fstat(handle).await?.attrs;
+                if !attrs.is_regular() || attrs.uid.is_none() || attrs.gid.is_none() {
+                    return Err("Сервер не подтвердил тип, владельца или группу временного файла".into());
+                }
+                attrs.permissions.ok_or("Сервер не подтвердил права временного файла")?
+            }
+        };
+        if mode & 0o7777 != 0o600 { return Err("Временный файл требует права 0600".into()); }
+        Ok(())
+    }
+
     async fn close(self, flush: bool) -> Result<()> {
         match self {
             Self::Local(f) if flush => f.sync_all()?,
@@ -241,4 +294,84 @@ impl Stream {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn require_private_acl(file: &std::fs::File) -> std::io::Result<()> {
+    use std::{ffi::c_void, io, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: i32, kind: u32) -> *mut c_void;
+        fn acl_size(acl: *mut c_void) -> isize;
+        fn acl_init(count: i32) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> i32;
+    }
+    const ACL_TYPE_EXTENDED: u32 = 0x100;
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let cause = io::Error::last_os_error();
+        // This is an open descriptor. ENOENT denotes the absent ACL property.
+        return if cause.raw_os_error() == Some(nix::libc::ENOENT) { Ok(()) } else { Err(cause) };
+    }
+    // Darwin's external ACL has a fixed header plus one fixed-size entry per
+    // ACE. Compare with an empty ACL; never strip inherited deny or allow ACEs.
+    let actual = unsafe { acl_size(acl) };
+    unsafe { acl_free(acl); }
+    let empty = unsafe { acl_init(0) };
+    if empty.is_null() { return Err(io::Error::last_os_error()); }
+    let header = unsafe { acl_size(empty) };
+    unsafe { acl_free(empty); }
+    if header < 0 || actual != header {
+        return Err(io::Error::other("Нельзя подтвердить приватность временного файла с ACL"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
+    confirmed: std::fs::Metadata, incoming: std::fs::Metadata) -> Result<()> {
+    use crate::backup::transaction::Dir;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = Dir(parent.try_clone()?);
+    let slot = format!(".fernruf-sftp-{}", uuid::Uuid::new_v4());
+    root.mkdir(&slot)?;
+    let private = root.dir(&slot)?;
+    private.private()?;
+    require_private_acl(&private.0)?;
+    root.publish(temp, &private, "incoming", false)?;
+    let operation = (|| -> Result<()> {
+        root.publish(name, &private, "original", false)?;
+        private.quiesce("original", "original-link")?;
+        private.quiesce("incoming", "incoming-link")?;
+        let original = private.file("original")?;
+        let replacement = private.file("incoming")?;
+        require_private_acl(&original)?;
+        require_private_acl(&replacement)?;
+        let old = original.metadata()?;
+        let new = replacement.metadata()?;
+        if (old.dev(), old.ino(), old.size(),old.mtime(),old.mtime_nsec()) !=
+           (confirmed.dev(), confirmed.ino(),confirmed.size(),confirmed.mtime(),confirmed.mtime_nsec())
+            || (new.dev(),new.ino()) != (incoming.dev(),incoming.ino())
+            || (old.uid(),old.gid()) != (new.uid(),new.gid()) {
+            return Err("Изменились файл, владелец или группа".into());
+        }
+        replacement.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
+        replacement.sync_all()?;
+        private.publish("incoming",&root,name,false)?;
+        Ok(())
+    })();
+    if let Err(e) = operation {
+        if private.file("original").is_ok() {
+            if let Err(recovery) = private.publish("original",&root,name,false) {
+                return Err(format!("{e}. Исходный файл сохранён в {slot}/original: {recovery}").into());
+            }
+        }
+        private.discard("incoming",false)?;
+        private.discard("original-link",false)?;
+        private.discard("incoming-link",false)?;
+        root.discard(&slot,true)?;
+        return Err(e);
+    }
+    private.discard("original",false)?;
+    root.discard(&slot,true)?;
+    Ok(())
 }

@@ -120,3 +120,35 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     Ok(conn)
 }
+
+#[cfg(unix)]
+pub fn rename_exclusive(dir: i32, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::{ffi::CString, io, os::unix::ffi::OsStrExt};
+    let (a, b) = (CString::new(from.as_bytes())?, CString::new(to.as_bytes())?);
+    // Both C strings live through the syscall. Absolute paths ignore dir.
+    #[cfg(target_vendor = "apple")]
+    let status = unsafe {
+        nix::libc::renameatx_np(dir, a.as_ptr(), dir, b.as_ptr(), nix::libc::RENAME_EXCL)
+    };
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_renameat2,
+            dir,
+            a.as_ptr(),
+            dir,
+            b.as_ptr(),
+            nix::libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    return Err(io::Error::other(
+        "Atomic rename without replacement is unsupported",
+    ));
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}

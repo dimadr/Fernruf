@@ -305,6 +305,10 @@ impl OpenSsh {
         if !ssh_runner::valid_alias(alias) {
             return Err(Failure::new("alias", alias));
         }
+        match &self.config {
+            Some(path) => crate::ssh_config::require_configured_in(path.parent().unwrap_or(Path::new(".")), path, alias),
+            None => crate::ssh_config::require_configured(alias),
+        }.map_err(|detail| Failure::new("config_read", detail))?;
         let effective = self.effective(alias, crate::terminal::interactive_args())?;
         let hostname = Route::field(&effective, "hostname")
             .filter(|name| valid_hostname(name))
@@ -354,8 +358,12 @@ impl OpenSsh {
         trust_files: Option<&str>,
         authenticate: bool,
         evaluate: bool,
+        trace: Option<&Path>,
     ) -> Command {
         let mut command = self.command();
+        if let Some(trace) = trace {
+            command.arg("-E").arg(trace);
+        }
         if evaluate {
             command.arg("-G");
         }
@@ -376,6 +384,8 @@ impl OpenSsh {
             "PermitLocalCommand=no",
             "-o",
             "ControlPath=none",
+            "-o",
+            "IdentitiesOnly=yes",
             "-o",
             "ControlMaster=no",
             "-o",
@@ -441,7 +451,7 @@ impl OpenSsh {
         command
     }
 
-    fn strict_probe(&self, route: &Route, authenticate: bool) -> Result<Output, Failure> {
+    fn strict_probe(&self, route: &Route, authenticate: bool, trace: Option<&Path>) -> Result<Output, Failure> {
         let mut trust = None;
         if Route::field(&route.effective, "checkhostip") == Some("yes") {
             let temporary = Capture::new()?;
@@ -472,15 +482,15 @@ impl OpenSsh {
         }
         let paths = trust.as_ref().map(|(_, paths)| paths.as_str());
         let probe =
-            Self::read_effective(self.probe(&route.alias, None, paths, authenticate, true))?;
+            Self::read_effective(self.probe(&route.alias, None, paths, authenticate, true, None))?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, None, paths, authenticate, false))
+        run(self.probe(&route.alias, None, paths, authenticate, false, trace))
             .map_err(|detail| ssh_failure(detail.clone(), &detail))
     }
 
     pub(super) fn test_connection(&self, alias: &str) -> Result<TestReport, Failure> {
         let route = self.route(alias)?;
-        let report = match self.strict_probe(&route, true) {
+        let report = match self.strict_probe(&route, true, None) {
             Ok(output) if output.status.success() => TestReport::status("ok", None),
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -500,50 +510,56 @@ impl OpenSsh {
     }
 
     fn verify_route(&self, home: &Path, route: Route) -> Result<Verified, Failure> {
-        let strict = self.strict_probe(&route, false)?;
-        let stderr = String::from_utf8_lossy(&strict.stderr);
-        // Only what OpenSSH reports decides the cause; its debug log does not.
-        let reported = stderr
-            .lines()
+        // A private trace belongs to the final client. ProxyJump and ProxyCommand
+        // stderr may describe a different connection and cannot prove trust here.
+        let temporary = Capture::new()?;
+        let path = temporary.0.join("target.log");
+        let strict = self.strict_probe(&route, false, Some(&path))?;
+        let mut trace = Vec::new();
+        File::open(&path).map_err(|error| unverified(error.to_string()))?
+            .take(64 * 1024 + 1).read_to_end(&mut trace)
+            .map_err(|error| unverified(error.to_string()))?;
+        if trace.len() > 64 * 1024 {
+            return Err(unverified("OpenSSH trace exceeds 64 KiB"));
+        }
+        let trace = String::from_utf8_lossy(&trace);
+        let proxy = String::from_utf8_lossy(&strict.stderr);
+        let reported = trace.lines().chain(proxy.lines())
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with("debug"))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>().join("\n");
         if connection_failure(&reported) == Some("changed") {
-            return Ok(Verified::Report(TestReport::status(
-                "changed",
-                diagnostic(&stderr),
-            )));
+            return Ok(Verified::Report(TestReport::status("changed", diagnostic(&reported))));
         }
         let name = route.lookup();
         let mut exchange = None;
         let mut unknown = None;
-        for line in stderr.lines() {
+        for line in trace.lines() {
             if let Some(key) = line.strip_prefix("debug1: Server host key: ") {
                 exchange = Some(key);
             }
-            if line
-                .strip_prefix("debug1: Host '")
-                .and_then(|line| line.split_once("' is known and matches the "))
-                .is_some_and(|(host, _)| host == name)
-            {
+            // OpenSSH only starts user authentication after it has accepted
+            // the host key and verified the exchange, including the fallback
+            // to a portless known_hosts entry (FR-013).
+            if line == "debug1: SSH2_MSG_SERVICE_ACCEPT received" {
                 return Ok(Verified::Report(TestReport::status("ok", None)));
             }
             if line.starts_with("No ")
-                && line
-                    .split_once(" host key is known for ")
-                    .is_some_and(|(_, rest)| {
-                        rest.strip_suffix(" and you have requested strict checking.")
-                            == Some(name.as_str())
-                    })
+                && line.split_once(" host key is known for ").is_some_and(|(_, rest)| {
+                    rest.strip_suffix(" and you have requested strict checking.")
+                        == name.get(..name.len().min(200))
+                })
             {
                 unknown = exchange;
                 break;
             }
         }
         let Some(exchange) = unknown else {
-            // A server that could not be reached is not a key that could not be verified.
-            return Err(ssh_failure(diagnostic(&reported).unwrap_or_default(), &reported));
+            let detail = diagnostic(&reported).unwrap_or_default();
+            if connection_failure(&reported) == Some("auth") {
+                return Err(unverified(detail));
+            }
+            return Err(ssh_failure(detail, &reported));
         };
         let destination = home.join(".ssh/known_hosts");
         if !route.accepts_destination(&destination) {
@@ -570,9 +586,9 @@ impl OpenSsh {
         let path = temporary.0.join("known_hosts");
         // OpenSSH can record the negotiated final key here. This is a private,
         // disposable trust store, with authentication and forwarding disabled.
-        let probe = Self::read_effective(self.probe(&route.alias, Some(&path), None, false, true))?;
+        let probe = Self::read_effective(self.probe(&route.alias, Some(&path), None, false, true, None))?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, Some(&path), None, false, false))
+        run(self.probe(&route.alias, Some(&path), None, false, false, None))
             .map_err(|detail| ssh_failure(detail.clone(), &detail))?;
         let recorded = super::read_small(&path).map_err(|_| unverified(route.lookup()))?;
         let line = recorded.trim();

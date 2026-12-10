@@ -104,6 +104,7 @@ impl Document {
 }
 
 struct Session {
+    restore_lease: std::sync::OnceLock<crate::backup::transaction::Access>,
     document: Option<Document>,
     // `MasterPty` is `Send` but not `Sync`; the mutex keeps `Session` shareable
     // between the threads Tauri manages state on. Resize is short and rare.
@@ -648,7 +649,11 @@ pub(crate) fn interactive_args() -> &'static [&'static str] {
         "-o",
         "ControlPath=none",
         "-o",
+        "IdentitiesOnly=yes",
+        "-o",
         "ControlMaster=no",
+        "-o",
+        "ForkAfterAuthentication=no",
         "-o",
         "EscapeChar=none",
     ]
@@ -709,6 +714,7 @@ fn start(
     let finished = Arc::new(AtomicBool::new(false));
     let flow = Arc::new(Flow::default());
     let session = Arc::new(Session {
+        restore_lease: std::sync::OnceLock::new(),
         document: document.clone(),
         flow: flow.clone(),
         master: Mutex::new(master),
@@ -741,9 +747,6 @@ pub async fn terminal_open(
 ) -> Result<u32, String> {
     let kind = kind.unwrap_or_default();
     lock.with_unlocked(|| state.check_generation(generation))?;
-    if kind == Kind::Ssh && !crate::ssh_runner::valid_alias(&host) {
-        return Err("Invalid SSH alias".into());
-    }
     if state.full() {
         return Err(format!(
             "Открыто слишком много сессий (максимум {MAX_SESSIONS})"
@@ -752,6 +755,11 @@ pub async fn terminal_open(
     let dimensions = size(cols, rows);
     let document = Document { generation, current: state.generation.clone() };
     let id = tauri::async_runtime::spawn_blocking(move || {
+        let lease = if kind == Kind::Ssh {
+            let lease = crate::backup::transaction::access()?;
+            crate::ssh_config::require_configured(&host)?;
+            Some(lease)
+        } else { None };
         let pair = native_pty_system()
             .openpty(dimensions)
             .map_err(|e| e.to_string())?;
@@ -762,7 +770,9 @@ pub async fn terminal_open(
                     .spawn_command(command(kind, &host))
                     .map_err(|e| e.to_string())?;
                 drop(pair.slave);
-                start(id, pair.master, child, channel, Some(document))
+                let session = start(id, pair.master, child, channel, Some(document))?;
+                if let Some(lease) = lease { let _ = session.restore_lease.set(lease); }
+                Ok(session)
             })
     })
     .await
@@ -955,6 +965,7 @@ pub(crate) mod tests {
         assert!(!args.iter().any(|arg| arg.starts_with("RemoteForward=")));
         assert!(args.contains(&"-tt"));
         assert!(args.contains(&"BatchMode=no"));
+        assert!(args.contains(&"ForkAfterAuthentication=no"));
     }
 
     #[test]

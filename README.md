@@ -8,17 +8,17 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.3-477a68)
+![Version](https://img.shields.io/badge/version-0.8.4-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.3** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.4** is the current development milestone. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
 - **Local first.** Manage servers directly from your computer, without deploying a management gateway.
-- **Your existing SSH setup.** Reuse OpenSSH aliases, configuration, keys and agent. No separate proprietary credential vault is required.
+- **Your existing SSH setup.** Fernruf builds the server list from literal aliases in `~/.ssh/config` and its supported Include files on startup. Favorites and groups follow those aliases. A new SSH or SFTP connection uses the current OpenSSH configuration, configured identities and host trust files.
 - **No mandatory account or vendor cloud.** Optional synchronization uses your own SFTP storage.
 - **No application telemetry.** No developer-operated analytics or synchronization service is part of the application design.
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
@@ -78,7 +78,7 @@ Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Po
 
 An encrypted `.fernbackup` holds profiles, settings and workspace layouts. Applying an imported layout requires confirmation and leaves restored tabs waiting for manual launch. Earlier archives can still restore SSH configuration and keys, with preview, overwrite confirmation, staged writes, a restore journal and rollback. Import and export use native file dialogs and remember the last directory.
 
-Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
+Synchronization is disabled by default. Choose a configured SSH alias for the SFTP destination. OpenSSH supplies the address, port and user on each connection. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
 
 App Lock is optional and stored only on this Mac. The Keychain holds a random salt and an Argon2id verifier, never the PIN itself; Touch ID is evaluated through macOS LocalAuthentication. The Rust backend owns the lock state and rejects sensitive commands while locked, including terminal input, new SFTP operations, key unlocking, synchronization and backup. Locking clears cached synchronization and backup secrets, clears terminal buffers, and stops Fernruf’s terminal processes and their SSH port forwards. Workspaces and layouts remain available for manual terminal launch after unlocking. SFTP transfers already in progress continue. If Keychain cannot be read, App Lock stays locked and offers a retry. The PIN verifier is excluded from synchronization and from `.fernbackup` archives. A forgotten PIN cannot be recovered from the application; remove the `com.dimadr.sshmanager.applock` item in Keychain Access to disable the lock.
 

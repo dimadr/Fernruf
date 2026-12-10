@@ -2,7 +2,7 @@
   // Left panel: favourites, the nested group tree with collapsing, and drag-and-drop
   // for servers and groups. Every change goes through callbacks; the logic itself lives
   // in organisation.ts and is covered by tests.
-  import { createGroup, deleteGroup, groupPath, isFavourite, moveGroup, moveServer,
+  import { GROUP_MAX, createGroup, deleteGroup, groupPath, isFavourite, moveGroup, moveServer,
     renameGroup, tree, type Group, type Organisation, type TreeNode } from './organisation';
   import { backend, t } from './i18n/index.svelte';
   import { Button } from '$lib/components/ui/button';
@@ -63,7 +63,7 @@
   function submitCreate() {
     if (creating === undefined) return;
     const next = createGroup(org, createName, creating);
-    commit(next, t('sidebar.error.create'));
+    commit(next, t(org.groups.length >= GROUP_MAX ? 'settings.syncRecordLimit' : 'sidebar.error.create'));
     if (next) creating = undefined;
   }
 

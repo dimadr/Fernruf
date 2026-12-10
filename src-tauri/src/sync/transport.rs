@@ -18,12 +18,6 @@ const CHUNK: usize = 32 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const LOCK_RETRY: Duration = Duration::from_millis(250);
 
-pub struct RemoteConfig<'a> {
-    pub host: &'a str,
-    pub port: u16,
-    pub user: &'a str,
-}
-
 #[derive(Default)]
 pub struct RemoteInfo {
     pub container_size: Option<u64>,
@@ -151,12 +145,9 @@ pub struct SftpRemote {
 }
 
 impl SftpRemote {
-    pub async fn connect(config: &RemoteConfig<'_>) -> Result<Self, String> {
-        if config.port == 0 {
-            return Err("Некорректный порт SFTP".into());
-        }
-        let command = subsystem_command(config.host, config.port, Some(config.user))
-            .map_err(|error| error.to_string())?;
+    pub async fn connect(alias: &str) -> Result<Self, String> {
+        crate::ssh_config::require_configured(alias)?;
+        let command = subsystem_command(alias, false).map_err(|error| error.to_string())?;
         Self::spawn(command).await
     }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.4 · 2026-12-10
+
+### Security
+
+- SFTP uploads can replace an existing remote file after confirmation. The upload retains the destination inode, owner, group and ACL. Cancellation during staging leaves the original intact. The client keeps encrypted rollback data during publication.
+
 ## 0.8.3 · 2026-12-07
 
 ### Added

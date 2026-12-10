@@ -46,16 +46,8 @@ pub struct SyncConfig {
     pub enabled: bool,
     #[serde(default)]
     pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub username: String,
     #[serde(default)]
     pub remote_path: String,
-}
-
-fn default_port() -> u16 {
-    22
 }
 
 impl Default for SyncConfig {
@@ -63,8 +55,6 @@ impl Default for SyncConfig {
         Self {
             enabled: false,
             host: String::new(),
-            port: 22,
-            username: String::new(),
             remote_path: String::new(),
         }
     }
@@ -73,25 +63,18 @@ impl Default for SyncConfig {
 impl SyncConfig {
     pub fn same_target(&self, other: &Self) -> bool {
         self.host == other.host
-            && self.port == other.port
-            && self.username == other.username
             && self.remote_path == other.remote_path
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.host.trim().is_empty() {
             return Err("Укажите SFTP Host".into());
         }
-        if self.username.trim().is_empty() {
-            return Err("Укажите Username".into());
-        }
-        if self.port == 0 {
-            return Err("Укажите корректный порт".into());
+        if !crate::ssh_runner::valid_alias(&self.host) {
+            return Err("Invalid SSH alias".into());
         }
         if !valid_remote_path(&self.remote_path) {
             return Err("Удалённый путь должен быть абсолютным путём к файлу".into());
         }
-        crate::sftp::subsystem_command(&self.host, self.port, Some(&self.username))
-            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -156,8 +139,6 @@ fn read_config(conn: &Connection) -> Result<SyncConfig, String> {
     Ok(SyncConfig {
         enabled: bool_meta(meta(conn, "sync.enabled")?),
         host: meta(conn, "sync.host")?.unwrap_or_default(),
-        port: number_meta(meta(conn, "sync.port")?).unwrap_or(22),
-        username: meta(conn, "sync.username")?.unwrap_or_default(),
         remote_path: meta(conn, "sync.remote_path")?.unwrap_or_default(),
     })
 }
@@ -165,8 +146,6 @@ fn read_config(conn: &Connection) -> Result<SyncConfig, String> {
 fn write_config(conn: &Connection, config: &SyncConfig) -> rusqlite::Result<()> {
     set_meta(conn, "sync.enabled", if config.enabled { "1" } else { "0" })?;
     set_meta(conn, "sync.host", &config.host)?;
-    set_meta(conn, "sync.port", &config.port.to_string())?;
-    set_meta(conn, "sync.username", &config.username)?;
     set_meta(conn, "sync.remote_path", &config.remote_path)?;
     Ok(())
 }
@@ -194,6 +173,9 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
 }
 
 fn load(conn: &Connection) -> Result<LocalData, String> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if count > super::model::MAX_RECORDS as i64 { return Err("sync_record_limit".into()); }
     let config = read_config(conn)?;
     let mut records = BTreeMap::new();
     {
@@ -357,6 +339,9 @@ impl Store {
         revision: Option<u64>,
         now: i64,
     ) -> Result<(), String> {
+        if data.records.len() > super::model::MAX_RECORDS {
+            return Err("sync_record_limit".into());
+        }
         self.with(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for local in data.records.values() {

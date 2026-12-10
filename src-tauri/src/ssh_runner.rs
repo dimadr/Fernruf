@@ -90,7 +90,11 @@ fn command(host: &str, remote: &str) -> Command {
         "-o",
         "ControlPath=none",
         "-o",
+        "IdentitiesOnly=yes",
+        "-o",
         "ControlMaster=no",
+        "-o",
+        "ForkAfterAuthentication=no",
         host,
         remote,
     ]);
@@ -98,9 +102,8 @@ fn command(host: &str, remote: &str) -> Command {
 }
 
 pub async fn run_in(document: &Document, host: &str, remote: &str) -> Result<Output, String> {
-    if !valid_alias(host) {
-        return Err("Invalid SSH alias".into());
-    }
+    let _access = crate::backup::transaction::access()?;
+    crate::ssh_config::require_configured(host)?;
     bounded_in(document, command(host, remote), TIME_LIMIT).await
 }
 
@@ -141,8 +144,12 @@ fn start(
             "Too many concurrent SSH commands",
         )
     })?;
+    #[cfg(not(test))]
+    let access = crate::backup::transaction::access().map_err(io::Error::other)?;
     // Dropping the IPC caller leaves the supervisor running through cleanup.
     Ok(tokio::spawn(async move {
+        #[cfg(not(test))]
+        let _access = access;
         let _permit = permit;
         if Instant::now() >= deadline {
             return Err(io::Error::new(

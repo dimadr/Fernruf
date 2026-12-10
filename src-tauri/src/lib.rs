@@ -58,6 +58,27 @@ async fn probe(
     Ok(data.trim().to_string())
 }
 
+fn check_pending_restore(app: &tauri::AppHandle) {
+    #[cfg(unix)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        // A locked startup only discovers the journal. Both unlock paths retry
+        // recovery before returning. SSH operations also check the on-disk head.
+        let result = backup::transaction::pending().and_then(|pending| {
+            if pending {
+                let lock = app.state::<applock::AppLock>();
+                if lock.guard(std::time::Instant::now()).is_ok() {
+                    backup::transaction::access()?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(message) = result {
+            app.dialog().message(message).title("Fernruf — Restore").show(|_| {});
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
@@ -74,6 +95,7 @@ pub fn run() {
             #[cfg(unix)]
             app.manage(host_setup::Confirmations::default());
             app.manage(applock::AppLock::new());
+            check_pending_restore(app.handle());
             applock::spawn_watcher(app.handle().clone());
             if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), app.path().app_data_dir()) {
                 window_geometry::restore(&window, &dir);

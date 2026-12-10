@@ -12,7 +12,7 @@ export type HostState = {
   // Причина ошибки подключения по словам OpenSSH; текст остаётся в `message`.
   reason?: SshErrorKind;
 };
-export type Preferences = { interval: Interval; enabled: string[]; manual: string[]; locked: string[]; paused?: string[] };
+export type Preferences = { interval: Interval; enabled: string[]; locked: string[]; paused?: string[] };
 export const settingsKey = 'dashboard.monitor.v1';
 
 export const sampleKey = (host: string) => `dashboard.sample.v1.${host}`;
@@ -40,7 +40,7 @@ export function readPreferences(raw: string | null): Preferences {
   const paused = aliases(data?.paused);
   return {
     interval: intervals.includes(data?.interval) ? data.interval : 30,
-    enabled: aliases(data?.enabled), manual: aliases(data?.manual), locked: aliases(data?.locked),
+    enabled: aliases(data?.enabled), locked: aliases(data?.locked),
     ...(paused.length ? { paused } : {})
   };
 }

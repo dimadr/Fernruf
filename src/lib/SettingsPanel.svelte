@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Choice } from './sync-view';
+  import { checkRecordCount } from './organisation';
+  import { needsSyncRecovery, type Choice } from './sync-view';
   import type { WorkspaceSnapshot } from './workspaces';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -19,7 +20,7 @@
   };
   type SyncStatus = {
     state_token: string | null;
-    enabled: boolean; configured: boolean; host: string; port: number; username: string;
+    enabled: boolean; configured: boolean; host: string;
     remote_path: string; device_id: string; passphrase_cached: boolean;
     new_passphrase_minimum: number;
     last_success: number | null; last_revision: number | null; last_error: string | null;
@@ -28,7 +29,7 @@
   type SyncOutcome = { published: boolean; status: SyncStatus };
   type LocalInput = {
     authoritative: boolean;
-    profiles: { alias: string; group?: string }[];
+    profiles: { alias: string; group: string | null }[];
     groups: { id: string; name: string; parent?: string }[];
     favourites: string[];
     discovered: string[];
@@ -38,11 +39,12 @@
   type Dashboard = {
     ready: boolean;
     stateToken: string | null;
+    hasOrganisationReceipt: boolean;
     workspaces?: WorkspaceSnapshot;
     syncWorkspaces?: WorkspaceSnapshot;
     pendingWorkspaces?: { snapshot: WorkspaceSnapshot; source: 'backup' | 'sync' };
     canReplaceWorkspaces: boolean;
-    profiles: { alias: string; group?: string }[];
+    profiles: { alias: string; group: string | null }[];
     groups: { id: string; name: string; parent?: string }[];
     favourites: string[];
     discovered: string[];
@@ -56,7 +58,7 @@
   };
   type BackupPreview = {
     token: string; created_at: number; app_version: string;
-    profiles: string[]; groups: string[]; settings: string[];
+    profiles: string[]; groups: Group[]; settings: string[];
     config: PreviewFile[]; keys: PreviewKey[]; workspaces?: (string | null)[] | null;
   };
   type BackupExportResult = {
@@ -73,7 +75,7 @@
     journal: { path: string; action: string }[];
   };
   type ImportSelection = {
-    profiles: string[]; groups: string[]; settings: string[];
+    profiles: string[]; group_ids: string[]; settings: string[];
     config: string[]; keys: string[]; workspaces: boolean;
   };
 
@@ -81,7 +83,7 @@
     dashboard: Dashboard;
     apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice,
       submitted?: WorkspaceSnapshot) => boolean;
-    applyImport: (result: BackupImportResult) => void;
+    applyImport: (result: BackupImportResult, completed: Set<string>) => void;
     onWorkspaceDecision: (replace: boolean) => void;
     busy?: boolean;
     // Цвет левой панели — локальная настройка; хранит страница, чтобы применить его сразу.
@@ -91,8 +93,6 @@
 
   let enabled = $state(false);
   let host = $state('');
-  let port = $state(22);
-  let username = $state('');
   let remotePath = $state('');
   let passphrase = $state('');
   let changingPassphrase = $state(false);
@@ -109,7 +109,7 @@
   let viewConflict = $state(false);
 
   function config() {
-    return { enabled, host, port: Number(port) || 0, username, remote_path: remotePath.trim() };
+    return { enabled, host, remote_path: remotePath.trim() };
   }
 
   function local(): LocalInput {
@@ -127,19 +127,17 @@
   function fill(next: SyncStatus) {
     enabled = next.enabled;
     host = next.host;
-    port = next.port;
-    username = next.username;
     remotePath = next.remote_path;
   }
 
   function saved(value: SyncStatus) {
-    const {enabled,host,port,username,remote_path}=value;
-    return {enabled,host,port,username,remote_path};
+    const {enabled,host,remote_path}=value;
+    return {enabled,host,remote_path};
   }
 
   let dirty = $derived(!status || JSON.stringify(config()) !== JSON.stringify(saved(status)));
   function restore(value: SyncStatus, choice?: Choice) {
-    if (dashboard.ready && value.state_token && value.state_token !== dashboard.stateToken) {
+    if (dashboard.ready && needsSyncRecovery(value.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt)) {
       viewConflict = !apply(value.state, value.state_token, true, choice);
     }
   }
@@ -192,7 +190,7 @@
     busy = true; error = ''; message = '';
     try {
       if (!status || dirty || !dashboard.ready || dashboard.pendingWorkspaces || backupBusy) return;
-      if (status.state_token !== dashboard.stateToken && status.state_token) {
+      if (needsSyncRecovery(status.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt)) {
         restore(status);
         if (!viewConflict) message = t('settings.restored');
         return;
@@ -212,7 +210,13 @@
   }
 
   async function publish(previous: SyncStatus, replacement: string | null = null) {
-    const args = {local: local(), passphrase: passphrase || null, newPassphrase: replacement,
+    if (!dashboard.ready || viewConflict || needsSyncRecovery(previous.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt)) {
+      throw Error(t('page.twoWindows'));
+    }
+    const snapshot = local();
+    checkRecordCount(snapshot.profiles.length + snapshot.groups.length + snapshot.favourites.length +
+      Object.keys(snapshot.settings).length + Number(!!snapshot.workspaces));
+    const args = {local: snapshot, passphrase: passphrase || null, newPassphrase: replacement,
       config: saved(previous), stateToken: previous.state_token};
     passphrase = '';
     if (replacement !== null) clearPassphraseChange();
@@ -228,6 +232,7 @@
   }
 
   function syncError(text: string) {
+    if (text === 'sync_record_limit' || text === 'Error: sync_record_limit') return t('settings.syncRecordLimit');
     if (text === 'sync_new_passphrase_too_short' && passphraseMinimum !== undefined) {
       return t('settings.newPassphraseMinimum', { count: passphraseMinimum });
     }
@@ -236,7 +241,7 @@
   }
 
   async function resolve(conflict: Conflict, useRemote: boolean) {
-    if (dashboard.pendingWorkspaces || backupBusy) return;
+    if (!status || !dashboard.ready || viewConflict || needsSyncRecovery(status.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt) || dashboard.pendingWorkspaces || backupBusy) return;
     busy = true; error = ''; message = '';
     try {
       const next = await invoke<SyncStatus>('sync_resolve_conflict', {
@@ -277,7 +282,7 @@
   function defaultBackupPath() {
     const now = new Date();
     const pad = (value: number) => String(value).padStart(2, '0');
-    return `~/fernruf-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.fernbackup`;
+    return `~/fernruf-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.fernbackup`;
   }
 
   const LAST_BACKUP_DIRECTORY = 'fernruf.backup.lastDirectory';
@@ -339,6 +344,8 @@
         importPath = selected;
         rememberDirectory(selected);
         preview = undefined;
+        pendingImport = undefined;
+        completedImportSections.clear();
         importMessage = '';
       }
     } catch (e) {
@@ -363,7 +370,9 @@
   let importPath = $state('');
   let importPassphrase = $state('');
   let preview = $state<BackupPreview>();
-  let previewSelection = $state<ImportSelection>({ profiles: [], groups: [], settings: [], config: [], keys: [], workspaces: false });
+  let pendingImport = $state.raw<BackupImportResult>();
+  const completedImportSections = new Set<string>();
+  let previewSelection = $state<ImportSelection>({ profiles: [], group_ids: [], settings: [], config: [], keys: [], workspaces: false });
   let overwriteConfig = $state(false);
   let overwriteKeys = $state(false);
   let importMessage = $state('');
@@ -376,7 +385,7 @@
     ? preview.keys.filter(key => previewSelection.keys.includes(key.path) && (key.exists || key.public_exists))
     : []);
   let selectionCount = $derived(
-    previewSelection.profiles.length + previewSelection.groups.length + previewSelection.settings.length
+    previewSelection.profiles.length + previewSelection.group_ids.length + previewSelection.settings.length
     + previewSelection.config.length + previewSelection.keys.length + Number(previewSelection.workspaces)
   );
 
@@ -413,6 +422,8 @@
     importError = '';
     importMessage = '';
     preview = undefined;
+    pendingImport = undefined;
+    completedImportSections.clear();
     try {
       const next = await invoke<BackupPreview>('backup_preview', {
         path: importPath.trim(), passphrase: importPassphrase
@@ -421,11 +432,11 @@
       preview = next;
       previewSelection = {
         profiles: [...next.profiles],
-        groups: [],
+        group_ids: next.groups.map(group => group.id),
         workspaces: false,
         settings: [...next.settings],
-        config: next.config.filter(file => !file.blocked).map(file => file.path),
-        keys: next.keys.filter(key => !key.blocked).map(key => key.path)
+        config: [],
+        keys: []
       };
       overwriteConfig = false;
       overwriteKeys = false;
@@ -438,20 +449,23 @@
   }
 
   async function runImport() {
-    if (!preview || busy || (previewSelection.workspaces && dashboard.pendingWorkspaces)) return;
+    if (!preview || busy || backupBusy || (!pendingImport && previewSelection.workspaces && dashboard.pendingWorkspaces)) return;
     backupBusy = true;
     importError = '';
     importMessage = '';
     try {
-      const result = await invoke<BackupImportResult>('backup_import', {
+      const result = pendingImport ?? await invoke<BackupImportResult>('backup_import', {
         token: preview.token,
         selection: previewSelection,
         overwriteConfig,
         overwriteKeys
       });
-      applyImport(result);
+      pendingImport = result;
+      applyImport(result, completedImportSections);
       importMessage = t('settings.imported', { profiles: result.profiles.length, groups: result.groups.length, files: result.written.length, keys: result.keys_written.length, journal: result.journal.length });
       preview = undefined;
+      pendingImport = undefined;
+      completedImportSections.clear();
       importPassphrase = '';
     } catch (e) {
       importError = String(e);
@@ -501,14 +515,11 @@
           {t('settings.syncEnable')}
         </span>
       </label>
-      <label>{t('settings.sftpHost')}
-        <input disabled={busy} bind:value={host} placeholder="sftp.example.com" autocomplete="off" spellcheck="false" />
-      </label>
-      <label>{t('settings.port')}
-        <input disabled={busy} type="number" min="1" max="65535" bind:value={port} />
-      </label>
-      <label>{t('settings.username')}
-        <input disabled={busy} bind:value={username} autocomplete="off" spellcheck="false" />
+      <label>{t('nav.aliasPlaceholder')}
+        <select disabled={busy} bind:value={host}>
+          <option value=""></option>
+          {#each dashboard.discovered as alias}<option value={alias}>{alias}</option>{/each}
+        </select>
       </label>
       <label class="wide">{t('settings.remotePath')}
         <input disabled={busy} bind:value={remotePath} placeholder="/home/user/.fernruf/sync.bin"
@@ -552,7 +563,7 @@
     {/if}
 
     <div class="actions">
-      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !host || !username || !remotePath} onclick={test}>{t('settings.test')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !dashboard.discovered.includes(host) || !remotePath} onclick={test}>{t('settings.test')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || !loaded} onclick={save}>{t('app.save')}</Button>
       {#if changingPassphrase && status?.enabled && !dirty}
         <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={busy || backupBusy || !!dashboard.pendingWorkspaces || viewConflict || !dashboard.ready || !canChangePassphrase} onclick={() => syncNow(true)}>
@@ -695,7 +706,7 @@
         <p class="note">{t('settings.importPick')}</p>
         {#if preview.workspaces?.length}
           <label class="check">
-            <input disabled={backupBusy || !!dashboard.pendingWorkspaces} type="checkbox" bind:checked={previewSelection.workspaces} />
+            <input disabled={!!pendingImport || backupBusy || !!dashboard.pendingWorkspaces} type="checkbox" bind:checked={previewSelection.workspaces} />
             {t('settings.queueWorkspaces')}
           </label>
           <p class="note">{preview.workspaces.map(name => name ?? t('workspaces.default')).join(', ')}</p>
@@ -706,7 +717,7 @@
             {#if preview.profiles.length}
               {#each preview.profiles as name (name)}
                 <label class="pick">
-                  <input disabled={backupBusy} type="checkbox"
+                  <input disabled={!!pendingImport || backupBusy} type="checkbox"
                     checked={previewSelection.profiles.includes(name)}
                     onchange={() => previewSelection.profiles = toggle(previewSelection.profiles, name)} />
                   <span class="mono">{name}</span>
@@ -715,12 +726,26 @@
             {:else}<p class="empty">{t('app.none')}</p>{/if}
           </section>
 
+          {#if preview.groups.length}
+            <section>
+              <h4>{t('sidebar.groupsLabel')}</h4>
+              {#each preview.groups as group (group.id)}
+                <label class="pick">
+                  <input disabled={!!pendingImport || backupBusy} type="checkbox"
+                    checked={previewSelection.group_ids.includes(group.id)}
+                    onchange={() => previewSelection.group_ids = toggle(previewSelection.group_ids, group.id)} />
+                  <span>{preview.groups.find(parent => parent.id === group.parent)?.name ?? ''}{group.parent ? ' / ' : ''}{group.name}</span>
+                </label>
+              {/each}
+            </section>
+          {/if}
+
           <section>
             <h4>{t('settings.settingsCount', { count: preview.settings.length })}</h4>
             {#if preview.settings.length}
               {#each preview.settings as name (name)}
                 <label class="pick">
-                  <input disabled={backupBusy} type="checkbox"
+                  <input disabled={!!pendingImport || backupBusy} type="checkbox"
                     checked={previewSelection.settings.includes(name)}
                     onchange={() => previewSelection.settings = toggle(previewSelection.settings, name)} />
                   <span class="mono">{name}</span>
@@ -735,7 +760,7 @@
             {#if preview.config.length}
               {#each preview.config as file (file.path)}
                 <label class="pick" class:blocked={!!file.blocked}>
-                  <input disabled={backupBusy || !!file.blocked} type="checkbox"
+                  <input disabled={!!pendingImport || backupBusy || !!file.blocked} type="checkbox"
                     checked={previewSelection.config.includes(file.path)}
                     onchange={() => previewSelection.config = toggle(previewSelection.config, file.path)} />
                   <span class="mono">{file.path}</span>
@@ -752,7 +777,7 @@
             {#if preview.keys.length}
               {#each preview.keys as key (key.path)}
                 <label class="pick" class:blocked={!!key.blocked}>
-                  <input disabled={backupBusy || !!key.blocked} type="checkbox"
+                  <input disabled={!!pendingImport || backupBusy || !!key.blocked} type="checkbox"
                     checked={previewSelection.keys.includes(key.path)}
                     onchange={() => previewSelection.keys = toggle(previewSelection.keys, key.path)} />
                   <span class="mono">{key.path}</span>
@@ -768,20 +793,20 @@
           <p class="warning" role="alert">{t('settings.matchingFiles', { files: [...configConflicts.map(file => file.path), ...keyConflicts.map(key => key.path)].join(', ') })}</p>
           {#if configConflicts.length}
             <label class="check">
-              <input disabled={backupBusy} type="checkbox" bind:checked={overwriteConfig} />
+              <input disabled={!!pendingImport || backupBusy} type="checkbox" bind:checked={overwriteConfig} />
               {t('settings.overwriteConfig')}
             </label>
           {/if}
           {#if keyConflicts.length}
             <label class="check">
-              <input disabled={backupBusy} type="checkbox" bind:checked={overwriteKeys} />
+              <input disabled={!!pendingImport || backupBusy} type="checkbox" bind:checked={overwriteKeys} />
               {t('settings.overwriteKeys')}
             </label>
           {/if}
         {/if}
 
         <div class="actions">
-          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || (previewSelection.workspaces && !!dashboard.pendingWorkspaces) || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)} onclick={runImport}>
+          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || (!pendingImport && ((previewSelection.workspaces && !!dashboard.pendingWorkspaces) || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)))} onclick={runImport}>
             {backupBusy ? t('app.working') : t('settings.importSelected')}
           </Button>
         </div>

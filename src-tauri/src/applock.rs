@@ -709,7 +709,11 @@ pub async fn applock_setup(
 
 #[tauri::command]
 pub async fn applock_unlock(app: AppHandle, pin: String) -> Result<LockStatus, String> {
-    blocking(move || app.state::<AppLock>().unlock(&pin, Instant::now())).await
+    blocking(move || {
+        let status = app.state::<AppLock>().unlock(&pin, Instant::now())?;
+        crate::check_pending_restore(&app);
+        Ok(status)
+    }).await
 }
 
 #[tauri::command]
@@ -717,7 +721,9 @@ pub async fn applock_biometric_unlock(app: AppHandle) -> Result<LockStatus, Stri
     blocking(move || {
         let lock = app.state::<AppLock>();
         let epoch = lock.authenticate_biometric("разблокировать Fernruf")?;
-        lock.biometric_unlocked(epoch, Instant::now())
+        let status = lock.biometric_unlocked(epoch, Instant::now())?;
+        crate::check_pending_restore(&app);
+        Ok(status)
     })
     .await
 }

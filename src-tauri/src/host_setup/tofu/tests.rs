@@ -265,9 +265,39 @@ fn uses_openssh_for_the_final_key_on_all_five_routes() {
     }
 }
 
-#[test]
-#[ignore = "requires a loopback SSH daemon; set FERNRUF_TEST_SSHD when system sshd cannot run"]
-fn route_changes_and_known_key_changes_refuse_without_writing() {
+    // FR-013: for a port other than 22 OpenSSH accepts a key that is saved without the port
+    // ("found matching key w/out port"). Verification follows it. A different key saved
+    // without the port asks for the same confirmation as an unknown one.
+    #[test]
+    #[ignore = "requires a loopback SSH daemon; set FERNRUF_TEST_SSHD when system sshd cannot run"]
+    fn a_key_saved_without_the_port_verifies_like_openssh() {
+        let lab = Lab::new();
+        let without_port = |public: &Path| {
+            let text = fs::read_to_string(public).unwrap();
+            let key = text.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+            format!("127.0.0.1 {key}\n")
+        };
+        fs::write(lab.store(), without_port(&lab.alternate.public)).unwrap();
+        let before = fs::read(lab.store()).unwrap();
+        assert!(matches!(
+            lab.ssh.verify(&lab.home.0, "direct").unwrap(),
+            Verified::Unknown(_)
+        ));
+        assert_eq!(fs::read(lab.store()).unwrap(), before);
+        fs::write(lab.store(), without_port(&lab.target.public)).unwrap();
+        assert!(matches!(
+            lab.ssh.verify(&lab.home.0, "direct").unwrap(),
+            Verified::Report(TestReport { status: "ok", .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(lab.store()).unwrap(),
+            without_port(&lab.target.public)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a loopback SSH daemon; set FERNRUF_TEST_SSHD when system sshd cannot run"]
+    fn route_changes_and_known_key_changes_refuse_without_writing() {
     let lab = Lab::new();
     let baseline = fs::read(lab.store()).unwrap();
     let store = Confirmations::default();

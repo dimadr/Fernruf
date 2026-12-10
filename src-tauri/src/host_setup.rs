@@ -175,7 +175,9 @@ fn read_small(path: &Path) -> Result<String, Failure> {
 }
 
 fn listed_keys(home: &Path) -> Result<Vec<crate::backup::KeyCandidate>, Failure> {
-    crate::backup::candidates(home).map_err(|detail| Failure::new("keys", detail))
+    let mut keys = crate::backup::candidates(home).map_err(|detail| Failure::new("keys", detail))?;
+    keys.retain(|key| key.path.strip_prefix(".ssh/").is_some_and(valid_existing_key));
+    Ok(keys)
 }
 
 fn keys(home: &Path) -> Result<Keys, Failure> {
@@ -283,7 +285,8 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     }
     let path = dir.join(&request.name);
     let public = PathBuf::from(format!("{}.pub", path.display()));
-    if path.try_exists().unwrap_or(true) || public.try_exists().unwrap_or(true) {
+    let occupied = |path| !fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if occupied(&path) || occupied(&public) {
         return Err(Failure::new("key_exists", request.name.clone()));
     }
     let comment = if request.comment.trim().is_empty() {
@@ -291,20 +294,38 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     } else {
         request.comment.trim().to_string()
     };
+    let staging = dir.join(format!(".fernruf-key-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&staging)
+        .map_err(|error| Failure::new("keygen", error.to_string()))?;
+    let result = (|| {
+        let private = staging.join("key");
+        let staged_public = staging.join("key.pub");
+        let created = answer_prompts(
+            "/usr/bin/ssh-keygen",
+            &["-q", "-t", "ed25519", "-f", &private.to_string_lossy(), "-C", &comment],
+            &request.passphrase,
+            2,
+        )?;
+        if !created {
+            return Err(Failure::new("keygen", String::new()));
+        }
+        let public_key = read_public_key(&staged_public)?;
+        let publish_error = |error: io::Error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Failure::new("key_exists", request.name.clone())
+            } else {
+                Failure::new("keygen", error.to_string())
+            }
+        };
+        fs::hard_link(&private, &path).map_err(publish_error)?;
+        // A conflicting public file belongs to its creator. Keep the newly
+        // generated private key, even if publishing the public counterpart fails.
+        fs::hard_link(&staged_public, &public).map_err(publish_error)?;
+        Ok(public_key)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    let public_key = result?;
     let path_text = path.display().to_string();
-    let created = answer_prompts(
-        "/usr/bin/ssh-keygen",
-        &["-q", "-t", "ed25519", "-f", &path_text, "-C", &comment],
-        &request.passphrase,
-        2,
-    )?;
-    if !created {
-        // Nothing is left behind under a name the user may retry with.
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(&public);
-        return Err(Failure::new("keygen", String::new()));
-    }
-    let public_key = read_small(&public)?.trim_end().to_string();
 
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
     let agent = request.add_to_agent
@@ -317,14 +338,63 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     })
 }
 
+fn valid_existing_key(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !matches!(name, "." | "..")
+        && !name.ends_with(".pub")
+        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '%' | '$' | '`'))
+}
+
+fn read_public_key(path: &Path) -> Result<String, Failure> {
+    use nix::fcntl::{openat, OFlag};
+    use std::{os::fd::{AsRawFd, FromRawFd}, process::{Command, Stdio}};
+    let failure = || Failure::new("read", path.display().to_string());
+    let parent = fs::OpenOptions::new().read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path.parent().ok_or_else(failure)?).map_err(|_| failure())?;
+    let fd = openat(Some(parent.as_raw_fd()), Path::new(path.file_name().ok_or_else(failure)?),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        nix::sys::stat::Mode::empty()).map_err(|_| failure())?;
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|_| failure())?;
+    if !meta.is_file() || meta.len() > KEY_LIMIT { return Err(failure()); }
+    // Reject a private-key header before reading the rest of the file.
+    let mut kind = Vec::new();
+    loop {
+        let mut b = [0];
+        file.read_exact(&mut b).map_err(|_| failure())?;
+        if matches!(b[0], b' ' | b'\t') {break;}
+        if kind.len() >= 128 || !b[0].is_ascii_graphic() {return Err(failure());}
+        kind.push(b[0]);
+    }
+    let kind = std::str::from_utf8(&kind).map_err(|_| failure())?;
+    if !["ssh-", "ecdsa-sha2-", "sk-"].iter().any(|p| kind.starts_with(p)) {return Err(failure());}
+    let mut rest = String::new();
+    let remaining = KEY_LIMIT - kind.len() as u64 - 1;
+    file.take(remaining + 1).read_to_string(&mut rest).map_err(|_| failure())?;
+    let line = rest.trim_end_matches(['\r','\n']);
+    if rest.len() as u64 > remaining || line.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(failure());
+    }
+    let blob = line.split_ascii_whitespace().next().ok_or_else(failure)?;
+    if !blob.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) {return Err(failure());}
+    let public = format!("{kind} {blob}");
+    // Parse exactly one public record through OpenSSH. Never pass a filename or
+    // an untrusted comment to ssh-keygen, which also understands private files.
+    let mut child = Command::new("/usr/bin/ssh-keygen").args(["-l", "-f", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|_| failure())?;
+    let written = writeln!(child.stdin.take().ok_or_else(failure)?, "{public}");
+    let status = child.wait().map_err(|_| failure())?;
+    if written.is_err() || !status.success() {return Err(failure());}
+    Ok(public)
+}
+
 fn public_key(home: &Path, path: &str) -> Result<String, Failure> {
     let name = path.strip_prefix(".ssh/").unwrap_or_default();
-    if !valid_key_name(name) {
+    if !valid_existing_key(name) {
         return Err(Failure::new("key_name", path.to_string()));
     }
-    Ok(read_small(&ssh_dir(home, false)?.join(format!("{name}.pub")))?
-        .trim_end()
-        .to_string())
+    read_public_key(&ssh_dir(home, false)?.join(format!("{name}.pub")))
 }
 
 fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
@@ -349,9 +419,7 @@ fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
     if let Some(user) = &entry.user {
         lines.push(format!("    User {user}"));
     }
-    if entry.port != 22 {
-        lines.push(format!("    Port {}", entry.port));
-    }
+    lines.push(format!("    Port {}", entry.port));
     if let Some(identity) = &entry.identity {
         if !listed_keys(home)?
             .iter()
@@ -359,7 +427,15 @@ fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
         {
             return Err(Failure::new("identity", identity.clone()));
         }
-        lines.push(format!("    IdentityFile ~/{identity}"));
+        let name = identity.strip_prefix(".ssh/").unwrap_or_default();
+        if !valid_existing_key(name) {
+            return Err(Failure::new("identity", identity));
+        }
+        let value = format!("~/{identity}");
+        let value = if value.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\'' | '#')) {
+            format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+        } else { value };
+        lines.push(format!("    IdentityFile {value}"));
         lines.push("    IdentitiesOnly yes".to_string());
     }
     if entry.auth == Auth::Password {
@@ -460,25 +536,57 @@ pub(crate) fn asks_password(stderr: &str) -> bool {
         })
 }
 
-fn host_line(line: &str) -> Vec<String> {
-    line.trim_start()
-        .strip_prefix("Host")
-        .filter(|rest| rest.starts_with([' ', '\t']))
-        .map(|rest| rest.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default()
+fn check_saved_entry(staging: &Path, entry: &HostEntry) -> Result<(), Failure> {
+    let mut command = tokio::process::Command::new("/usr/bin/ssh");
+    command.args(["-G", "-F"]).arg(staging)
+        .args(crate::terminal::interactive_args()).args(["--", &entry.alias]);
+    let failure = |detail: String| Failure::new("config_write", detail);
+    let output = tauri::async_runtime::block_on(ssh_runner::bounded(command, Duration::from_secs(15)))
+        .map_err(&failure)?;
+    if !output.status.success() {
+        return Err(failure(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let field = |key| text.lines().filter_map(|line| line.split_once(' '))
+        .find_map(|(name, value)| (name == key).then_some(value));
+    let expected_port = entry.port.to_string();
+    let route_matches = field("hostname").is_some_and(|host| host.eq_ignore_ascii_case(&entry.hostname))
+        && field("port") == Some(expected_port.as_str())
+        && entry.user.as_deref().is_none_or(|user| field("user") == Some(user));
+    let key_auth = matches!(field("pubkeyauthentication"), Some("yes" | "true" | "unbound" | "host-bound"))
+        && field("preferredauthentications").is_none_or(|methods| methods.split(',').any(|m| m.trim() == "publickey"));
+    let auth_matches = match (entry.auth, &entry.identity) {
+        (Auth::Password, _) => field("preferredauthentications") == Some("password,keyboard-interactive")
+            && matches!(field("pubkeyauthentication"), Some("no" | "false"))
+            && [field("passwordauthentication"), field("kbdinteractiveauthentication")]
+                .iter().any(|option| matches!(option, Some("yes" | "true"))),
+        (Auth::Keys, Some(identity)) => matches!(field("identitiesonly"), Some("yes" | "true"))
+            && key_auth
+            && field("identityfile") == Some(format!("~/{identity}").as_str()),
+        (Auth::Keys, None) => key_auth && field("identityagent") != Some("none")
+            && text.lines().any(|line| line.strip_prefix("identityfile ").is_some_and(|path| !path.is_empty() && path != "none")),
+    };
+    if !auth_matches && entry.auth == Auth::Keys {
+        return Err(failure(format!("OpenSSH: выбранный режим ключей недоступен (PubkeyAuthentication={}, PreferredAuthentications={}, IdentityAgent={}, IdentityFile={})",
+            field("pubkeyauthentication").unwrap_or("—"), field("preferredauthentications").unwrap_or("default"),
+            field("identityagent").unwrap_or("default"), field("identityfile").unwrap_or("—"))));
+    }
+    if !route_matches || !auth_matches {
+        return Err(failure(format!("OpenSSH: {}:{} ({}), {}:{}",
+            field("hostname").unwrap_or_default(), field("port").unwrap_or_default(),
+            field("preferredauthentications").unwrap_or_default(), entry.hostname, entry.port)));
+    }
+    Ok(())
 }
 
-/// Every word of every `Host` line the user's configuration defines.
-fn aliases(home: &Path) -> Result<Vec<String>, Failure> {
-    let files =
-        crate::ssh_config::config_files(home).map_err(|detail| Failure::new("config_read", detail))?;
-    let mut result = Vec::new();
-    for file in files {
-        for line in read_small(&file)?.lines() {
-            result.extend(host_line(line));
-        }
+fn host_line(line: &str) -> Result<Vec<String>, Failure> {
+    let Some((key, value)) = crate::ssh_config::directive(line) else {
+        return Ok(Vec::new());
+    };
+    if !key.eq_ignore_ascii_case("host") {
+        return Ok(Vec::new());
     }
-    Ok(result)
+    shell_words::split(value).map_err(|e| Failure::new("config_read", e.to_string()))
 }
 
 fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
@@ -486,16 +594,12 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     let dir = ssh_dir(home, false)?;
     let config = dir.join("config");
     let original = read_config(&config)?;
-    let mut defined = aliases(home)?;
-    defined.extend(
-        String::from_utf8_lossy(&original.bytes)
-            .lines()
-            .flat_map(host_line),
-    );
-    if defined
-        .iter()
-        .any(|word| word.eq_ignore_ascii_case(&entry.alias))
-    {
+    let mut defined = crate::ssh_config::defined_aliases(home)
+        .map_err(|detail| Failure::new("config_read", detail))?;
+    for line in String::from_utf8_lossy(&original.bytes).lines() {
+        defined.extend(host_line(line)?);
+    }
+    if defined.iter().any(|word| word.eq_ignore_ascii_case(&entry.alias)) {
         return Err(Failure::new("alias_exists", entry.alias.clone()));
     }
 
@@ -509,7 +613,9 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     text.extend_from_slice(block.as_bytes());
     text.push(b'\n');
 
-    let backup = replace_config(&dir, &config, &original, &text)?;
+    let backup = replace_config_checked(&dir, &config, &original, &text, |staging| {
+        check_saved_entry(staging, entry)
+    })?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
@@ -604,6 +710,16 @@ fn replace_config(
     original: &ConfigSnapshot,
     text: &[u8],
 ) -> Result<Option<PathBuf>, Failure> {
+    replace_config_checked(dir, config, original, text, |_| Ok(()))
+}
+
+fn replace_config_checked(
+    dir: &Path,
+    config: &Path,
+    original: &ConfigSnapshot,
+    text: &[u8],
+    check: impl FnOnce(&Path) -> Result<(), Failure>,
+) -> Result<Option<PathBuf>, Failure> {
     let guard = local::private_file(&dir.join(".fernruf-config.guard"), true)
         .map_err(|error| Failure::new("config_write", error.to_string()))?;
     let _guard = Flock::lock(guard, FlockArg::LockExclusiveNonblock)
@@ -617,6 +733,7 @@ fn replace_config(
     )?;
     let mut backup = None;
     let result = (|| {
+        check(&staging)?;
         if !original.bytes.is_empty() {
             backup = Some(write_config_file(
                 dir,
@@ -647,17 +764,15 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     let dir = ssh_dir(home, false)?;
     let config = dir.join("config");
     let original = read_config(&config)?;
-    let text = String::from_utf8_lossy(&original.bytes).into_owned();
-    let lines: Vec<&str> = text.lines().collect();
-    // A block runs from its `Host` line up to the next `Host` or `Match` line.
-    let starts_block = |line: &str| {
-        let trimmed = line.trim_start();
-        !host_line(line).is_empty() || trimmed.starts_with("Match ") || trimmed.starts_with("Match\t")
-    };
+    let text = std::str::from_utf8(&original.bytes)
+        .map_err(|e| Failure::new("config_read", e.to_string()))?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut current: Option<(usize, bool)> = None;
     for (index, line) in lines.iter().enumerate() {
-        if !starts_block(line) {
+        if !crate::ssh_config::directive(line)
+            .is_some_and(|(key, _)| key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("match"))
+        {
             continue;
         }
         if let Some((start, mine)) = current.take() {
@@ -665,7 +780,7 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
                 ranges.push((start, index));
             }
         }
-        let words = host_line(line);
+        let words = host_line(line.trim_end())?;
         let mine = words.iter().any(|word| word.eq_ignore_ascii_case(alias));
         if mine && words.len() != 1 {
             return Err(Failure::new("alias_shared", alias.to_string()));
@@ -688,24 +803,9 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     while block_end > start && lines[block_end - 1].trim().is_empty() {
         block_end -= 1;
     }
-    let block = lines[start..block_end].join("\n");
-    let mut kept: Vec<&str> = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let blank = line.trim().is_empty();
-        let previous_blank = kept.is_empty() || kept.last().is_some_and(|last| last.trim().is_empty());
-        if (start..end).contains(&index) || (blank && previous_blank) {
-            continue;
-        }
-        kept.push(line);
-    }
-    while kept.last().is_some_and(|last| last.trim().is_empty()) {
-        kept.pop();
-    }
-    let mut text = kept.join("\n");
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    let backup = replace_config(&dir, &config, &original, text.as_bytes())?;
+    let block = lines[start..block_end].concat().trim_end_matches(['\r', '\n']).to_owned();
+    let kept = [lines[..start].concat(), lines[end..].concat()].concat();
+    let backup = replace_config(&dir, &config, &original, kept.as_bytes())?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
@@ -722,12 +822,21 @@ fn first_message(stderr: &str) -> Option<String> {
         .map(|line| line.chars().take(240).collect())
 }
 
+fn restore_access() -> Result<crate::backup::transaction::Access, Failure> {
+    crate::backup::transaction::access().map_err(|detail| Failure::new("config_read", detail))
+}
+
+fn with_home<T>(f: impl FnOnce(PathBuf) -> Result<T, Failure>) -> Result<T, Failure> {
+    let _access = restore_access()?;
+    f(home()?)
+}
+
 /// Private keys OpenSSH would use, the local agent and the local user name.
 #[tauri::command]
 pub async fn ssh_keys(lock: State<'_, AppLock>) -> Result<Keys, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(|| home().and_then(|home| keys(&home)))
+    tauri::async_runtime::spawn_blocking(|| with_home(|home| keys(&home)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -736,7 +845,7 @@ pub async fn ssh_keys(lock: State<'_, AppLock>) -> Result<Keys, Failure> {
 pub async fn ssh_key_generate(lock: State<'_, AppLock>, request: NewKey) -> Result<GeneratedKey, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| generate(&home, &request)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| generate(&home, &request)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -745,7 +854,7 @@ pub async fn ssh_key_generate(lock: State<'_, AppLock>, request: NewKey) -> Resu
 pub async fn ssh_public_key(lock: State<'_, AppLock>, path: String) -> Result<String, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| public_key(&home, &path)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| public_key(&home, &path)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -754,7 +863,7 @@ pub async fn ssh_public_key(lock: State<'_, AppLock>, path: String) -> Result<St
 pub async fn ssh_host_preview(lock: State<'_, AppLock>, entry: HostEntry) -> Result<String, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| block(&entry, &home)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| block(&entry, &home)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -763,7 +872,7 @@ pub async fn ssh_host_preview(lock: State<'_, AppLock>, entry: HostEntry) -> Res
 pub async fn ssh_host_save(lock: State<'_, AppLock>, entry: HostEntry) -> Result<SavedHost, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| save(&home, &entry)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| save(&home, &entry)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -772,7 +881,7 @@ pub async fn ssh_host_save(lock: State<'_, AppLock>, entry: HostEntry) -> Result
 pub async fn ssh_host_remove(lock: State<'_, AppLock>, alias: String) -> Result<SavedHost, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| remove(&home, &alias)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| remove(&home, &alias)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -795,6 +904,7 @@ pub async fn ssh_host_test(
     tauri::async_runtime::spawn_blocking(move || {
         let lock = app.state::<AppLock>();
         let epoch = unlocked(&lock, Ok)?;
+        let _access = restore_access()?;
         let ssh = tofu::OpenSsh::default();
         let checked = ssh.verify(&home()?, &alias)?;
         let report = unlocked(&lock, |current| {
@@ -828,6 +938,7 @@ pub async fn ssh_host_accept(
         let lock = app.state::<AppLock>();
         let confirmations = app.state::<Confirmations>();
         let pending = unlocked(&lock, |epoch| confirmations.take(confirmation, epoch, Instant::now()))?;
+        let _access = restore_access()?;
         let original_home = home()?;
         let checked = tofu::OpenSsh::default().recheck(&original_home, &pending)?;
         unlocked(&lock, |epoch| confirmations.commit(&original_home, pending, checked, epoch, Instant::now()))
@@ -890,6 +1001,48 @@ mod tests {
         );
         let backup = PathBuf::from(removed.backup.expect("a backup of the previous config"));
         assert!(fs::read_to_string(&backup).unwrap().contains("Host gone"));
+    }
+
+    #[test]
+    fn remove_preserves_other_section_syntax_and_bytes() {
+        let f = Fixture::new();
+        let config = f.0.join(".ssh/config");
+        let neighbours = "host=second\r\n HostName second.invalid\r\nmatch originalhost third\r\n User third";
+        fs::write(&config, format!("Host first\r\n User first\r\n{neighbours}")).unwrap();
+        remove(&f.0, "first").unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), neighbours);
+    }
+
+    #[test]
+    fn new_profiles_follow_effective_config_and_bounded_includes() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let data = "# comment for the fixture\n".repeat(900);
+        let include = dir.join("fixture.conf");
+        fs::write(&include, format!("{data}Host existing\n    Port 2200\n")).unwrap();
+        let config = dir.join("config");
+        let original = format!("Include \"{}\"\nHost prod-*\n    HostName current.invalid\n", include.display());
+        fs::write(&config, &original).unwrap();
+        assert_eq!(save(&f.0, &entry("existing")).unwrap_err().code, "alias_exists");
+        assert_eq!(save(&f.0, &entry("prod-new")).unwrap_err().code, "config_write");
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        save(&f.0, &entry("new")).unwrap();
+    }
+
+    #[test]
+    fn existing_key_with_spaces_is_quoted_and_public_reads_reject_other_files() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let path = ".ssh/team key";
+        fs::write(f.0.join(path), "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n").unwrap();
+        let pub_path = dir.join("team key.pub");
+        fs::write(&pub_path, "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n").unwrap();
+        assert!(public_key(&f.0, path).is_err());
+        fs::remove_file(&pub_path).unwrap();
+        std::os::unix::fs::symlink(f.0.join(path), &pub_path).unwrap();
+        assert!(public_key(&f.0, path).is_err());
+        let request = HostEntry { identity: Some(path.into()), ..entry("new") };
+        assert!(save(&f.0, &request).unwrap().block.contains("IdentityFile \"~/.ssh/team key\""));
     }
 
     #[test]
@@ -1032,7 +1185,7 @@ mod tests {
         let config = f.0.join(".ssh/config");
         let saved = save(&f.0, &HostEntry { user: None, port: 22, ..entry("plain") }).unwrap();
         assert!(saved.backup.is_none());
-        assert_eq!(fs::read_to_string(&config).unwrap(), "# Fernruf\nHost plain\n    HostName example.invalid\n");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# Fernruf\nHost plain\n    HostName example.invalid\n    Port 22\n");
         assert_eq!(mode(&config), 0o600);
 
         let other = Fixture::new();
@@ -1095,7 +1248,7 @@ mod tests {
         let text = block(&password, &f.0).unwrap();
         assert_eq!(
             text,
-            "# Fernruf\nHost pw\n    HostName example.invalid\n    User deploy\n    PreferredAuthentications password,keyboard-interactive\n    PubkeyAuthentication no"
+            "# Fernruf\nHost pw\n    HostName example.invalid\n    User deploy\n    Port 22\n    PreferredAuthentications password,keyboard-interactive\n    PubkeyAuthentication no"
         );
         // The only line with the word is the list of methods OpenSSH may use.
         let lines: Vec<&str> = text.lines().filter(|line| line.to_ascii_lowercase().contains("password")).collect();

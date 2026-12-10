@@ -12,9 +12,7 @@ use russh_sftp::{
 };
 use serde::Serialize;
 use std::{
-    ffi::CString,
     fs::File,
-    io,
     os::fd::{AsRawFd, FromRawFd},
     path::Path,
     sync::Arc,
@@ -39,8 +37,8 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub size: Option<u64>,
-    mode: Option<u32>,
-    modified: Option<i64>,
+    pub mode: Option<u32>,
+    pub(super) modified: Option<i64>,
 }
 impl Entry {
     fn new(name: String, size: Option<u64>, mode: Option<u32>, modified: Option<i64>) -> Self {
@@ -323,7 +321,7 @@ impl Directory {
                 if replace {
                     fcntl::renameat(Some(dir), from, Some(dir), to)?;
                 } else {
-                    rename_exclusive(dir, from, to)?;
+                    crate::local::rename_exclusive(dir, from.as_ref(), to.as_ref())?;
                 }
             }
             Self::Remote { path, server } => {
@@ -352,33 +350,3 @@ impl Directory {
     }
 }
 use std::os::unix::fs::OpenOptionsExt;
-
-fn rename_exclusive(dir: i32, from: &str, to: &str) -> io::Result<()> {
-    let (a, b) = (CString::new(from)?, CString::new(to)?);
-    // Both names are validated single components relative to the same owned directory.
-    #[cfg(target_vendor = "apple")]
-    let status = unsafe {
-        nix::libc::renameatx_np(dir, a.as_ptr(), dir, b.as_ptr(), nix::libc::RENAME_EXCL)
-    };
-    #[cfg(target_os = "linux")]
-    let status = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_renameat2,
-            dir,
-            a.as_ptr(),
-            dir,
-            b.as_ptr(),
-            nix::libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-    return Err(io::Error::other(
-        "Атомарное переименование без замены недоступно",
-    ));
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}

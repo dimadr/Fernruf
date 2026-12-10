@@ -147,9 +147,10 @@ fn round_trip_tree_and_literal_names_with_system_openssh() {
 }
 #[test]
 fn overwrite_and_cancel_preserve_originals_both_directions() {
+    use std::os::unix::fs::PermissionsExt;
     check(async {
         let temp = Temp::new();
-        for side in [Side::Local, Side::Remote] {
+        for side in [Side::Remote, Side::Local] {
             let a = temp.dir(if side == Side::Local {
                 "upload"
             } else {
@@ -164,6 +165,7 @@ fn overwrite_and_cancel_preserve_originals_both_directions() {
             fs::write(Path::new(&a).join("item"), &data)?;
             let dest = Path::new(&b).join("item");
             fs::write(&dest, b"original")?;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o4754))?;
             for (consent, cancel) in [(false, false), (true, true), (true, false)] {
                 let mut h = Harness::new(consent, cancel);
                 let result = h.run(copy(side, &a, &b, "item")).await;
@@ -171,6 +173,7 @@ fn overwrite_and_cancel_preserve_originals_both_directions() {
                 if consent && !cancel {
                     result?;
                     assert_eq!(fs::read(&dest)?, data);
+                    assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o7777, 0o754);
                 } else {
                     assert!(result.is_err());
                     assert_eq!(fs::read(&dest)?, b"original");
@@ -234,7 +237,7 @@ fn rejects_cross_directory_names_links_and_unconfirmed_racing_destinations() {
         for name in ["", "..", ".", "a/b", "/etc", "a\0b"] {
             assert!(check_name(name).is_err());
         }
-        assert!(ssh("-oSomething").is_err());
+        assert!(subsystem_command("-oSomething", false).is_err());
         let temp = Temp::new();
         for side in [Side::Local, Side::Remote] {
             let src = temp.dir(if side == Side::Local {
@@ -404,7 +407,7 @@ fn closing_panel_cancels_and_reaps_delayed_sftp_negotiation() {
 
 #[test]
 fn transport_requests_only_the_subsystem_with_agent_and_host_key_checks() {
-    let cmd = ssh("sample-host").unwrap();
+    let cmd = subsystem_command("sample-host", false).unwrap();
     let command = cmd.as_std();
     assert_eq!(command.get_program(), "/usr/bin/ssh");
     let args: Vec<_> = command

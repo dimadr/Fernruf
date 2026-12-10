@@ -4,7 +4,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import HistoryPanel from '../lib/HistoryPanel.svelte';
-  import { readView, replay, type Choice, type View } from '../lib/sync-view';
+  import { needsSyncRecovery, readView, replay, replayOrganisation, type Choice, type View } from '../lib/sync-view';
   import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalStage from '../lib/TerminalStage.svelte';
@@ -29,12 +29,12 @@ import { messages } from '../lib/i18n/messages';
   import { activateWindow, canAddWindow, getPane, listPanes, MAX_WINDOWS, resizeSplit, selectPane, selectedPane,
     togglePaneMaximized, type PaneLayout } from '../lib/terminal-panes';
   import { activateWorkspace, closeWorkspacePane, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
-    mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab, stopWorkspaceTerminals,
+    configuredWorkspaceTabs, mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab, stopWorkspaceTerminals,
     updateWorkspacePanes, updateWorkspaceTabs, workspaceSnapshot, workspacesKey, workspaceTabCount,
     type Workspaces, type WorkspaceSnapshot } from '../lib/workspaces';
   import { decideWorkspaces, pendingWorkspaces, readWorkspaceTransfers, receiveBackupWorkspaces, receiveSyncedWorkspaces,
     syncWorkspaceInput, writeWorkspaceStorage, type WorkspaceTransfers } from '../lib/workspace-transfer';
-  import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
+  import { checkRecordCount, checkOrganisationSize, emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     removeServer,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
@@ -47,9 +47,6 @@ import { messages } from '../lib/i18n/messages';
   let servers = $state<string[]>([]);
   let selected = $state('');
   let query = $state('');
-  let alias = $state('');
-  const manualAlias = $derived(alias.trim());
-  const canAddServer = $derived(/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(manualAlias));
   let light = $state(false);
   let collapsed = $state(false);
   let terminalVisible = $state(false);
@@ -91,18 +88,22 @@ import { messages } from '../lib/i18n/messages';
   let stateToken = $state<string | null>(null);
   let localSettingsReady = $state(false);
   let recoverOnImport = true;
-  let syncBase: View | undefined;
+  let syncBase = $state.raw<View>();
   let historyRevision = $state(0);
   let keyHost = $state('');
   let keys = $state<string[]>([]);
   let key = $state('');
   let importing = $state(false);
   let discovered = $state(false);
-  let discoveredHosts = $state<string[]>([]);
+  let discoveryGeneration = 0;
+  let detailsGeneration = 0;
+  let configRevision: string | undefined;
   let importError = $state('');
   let prefs = $state(readPreferences(null));
   let storageError = $state('');
   let lockState = $state<LockStatus | null>(null);
+  let lockStatusError = $state('');
+  let retryLockStatus = $state<() => void>(() => {});
   let unlockPin = $state('');
   let unlockError = $state('');
   let unlocking = $state(false);
@@ -119,7 +120,8 @@ import { messages } from '../lib/i18n/messages';
   let paused = $derived(new Set(prefs.paused));
   let monitor: DashboardMonitor | undefined;
   const states = new SvelteMap<string, HostState>();
-  const workspace = $derived(getWorkspace(workspaces, workspaces.activeId) ?? workspaces.items[0]);
+  const visibleWorkspaces = $derived(configuredWorkspaceTabs(workspaces, servers));
+  const workspace = $derived(getWorkspace(visibleWorkspaces, workspaces.activeId) ?? visibleWorkspaces.items[0]);
   const tabs = $derived(workspace.tabs);
   let tabList = $derived(tabs.order.map(id => tabs.byId[id]));
   let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
@@ -127,7 +129,7 @@ import { messages } from '../lib/i18n/messages';
   const hasTerminalArea = $derived(tabs.order.length > 0 || panes.length > 1);
   const canAddTerminal = $derived(canAddWindow(workspace.panes));
   // Every open session of every workspace, for the "Terminals" section of the sidebar.
-  const terminalGroups = $derived<TerminalGroup[]>(workspaces.items.map(item => ({
+  const terminalGroups = $derived<TerminalGroup[]>(visibleWorkspaces.items.map(item => ({
     id: item.id, name: item.name, current: item.id === workspace.id,
     tabs: item.tabs.order.map(id => item.tabs.byId[id])
   })).filter(group => group.tabs.length > 0));
@@ -142,12 +144,15 @@ import { messages } from '../lib/i18n/messages';
   let dashboard = $derived({
     ready: discovered && !importing && localSettingsReady,
     stateToken,
+    hasOrganisationReceipt: syncBase?.receiptVersion === 2,
     workspaces: workspacesLoaded ? savedWorkspaces : undefined,
     syncWorkspaces: workspacesLoaded ? syncWorkspaceInput(savedWorkspaces, workspaceTransfers) : undefined,
     pendingWorkspaces: pending,
     canReplaceWorkspaces,
-    discovered: discoveredHosts.filter(h => !prefs.manual.includes(h)),
-    profiles: servers.map(alias => ({ alias, ...(org.members[alias] ? { group: org.members[alias] } : {}) })),
+    discovered: servers,
+    profiles: [...new Set([...servers, ...Object.keys(org.members), ...org.favourites])].map(alias => ({
+      alias, group: Object.hasOwn(org.members, alias) ? org.members[alias] : null
+    })),
     groups: org.groups.map(g => ({ id: g.id, name: g.name, ...(g.parentId ? { parent: g.parentId } : {}) })),
     favourites: [...org.favourites],
     settings: {
@@ -185,20 +190,27 @@ import { messages } from '../lib/i18n/messages';
     return states.get(host) ?? { state: locked.has(host) ? 'locked' : 'unknown' };
   }
 
-  async function importServers() {
-    if (importing) return;
-    discovered = false;
-    importing = true;
-    importError = '';
+  async function importServers(onlyChanges = false) {
+    if (onlyChanges && importing) return;
+    const generation = ++discoveryGeneration;
+    if (!onlyChanges) importing = true;
     try {
-      const hosts = await invoke<string[]>('ssh_aliases');
-      if (!monitor) return;
+      const { aliases: hosts, revision } = await invoke<{ aliases: string[]; revision: string }>('ssh_aliases');
+      if (!monitor || generation !== discoveryGeneration) return;
+      if (onlyChanges && discovered && revision === configRevision) return;
+      importing = true;
+      importError = '';
+      if (configRevision !== undefined && configRevision !== revision) states.clear();
+      configRevision = revision;
+      servers = hosts;
       discovered = true;
-      discoveredHosts = [...new Set(hosts)];
-      servers = [...new Set([...hosts, ...prefs.manual])];
+      hostDetails = {};
+      if (sftpHost && !hosts.includes(sftpHost)) sftpHost = '';
       // Effective host details feed search (address, user); failures leave search by alias only.
+      const request = ++detailsGeneration;
       void invoke<HostDetails[]>('ssh_host_details', { aliases: [...servers] })
         .then(list => {
+          if (!monitor || request !== detailsGeneration) return;
           hostDetails = Object.fromEntries(list.map(d => [d.alias, d]));
           // Записи только с паролем не опрашиваются: состояние и расписание обновляются сразу.
           for (const d of list) if (d.password) states.set(d.alias, passwordState(d.alias));
@@ -209,11 +221,12 @@ import { messages } from '../lib/i18n/messages';
         recoverOnImport = false;
         try {
           const saved = await invoke<{state_token: string | null; state: SyncedState}>('sync_status');
-          if (monitor && saved.state_token && saved.state_token !== stateToken) {
+          if (monitor && generation === discoveryGeneration && needsSyncRecovery(saved.state_token, stateToken, syncBase?.receiptVersion === 2)) {
             if (!applySynced(saved.state, saved.state_token, true)) storageError = t('page.twoWindows');
           }
         } catch { /* Settings retries local recovery before it can submit another snapshot. */ }
       }
+      if (generation !== discoveryGeneration) return;
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
         if (!selected) historyVisible = false;
@@ -224,9 +237,17 @@ import { messages } from '../lib/i18n/messages';
         selectAfterImport = '';
       }
     } catch (e) {
+      if (generation !== discoveryGeneration) return;
+      discovered = false;
+      configRevision = undefined;
+      detailsGeneration++;
+      servers = [];
+      hostDetails = {};
+      selected = '';
+      sftpHost = '';
       importError = String(e);
     } finally {
-      importing = false;
+      if (generation === discoveryGeneration) importing = false;
       configureMonitor();
     }
   }
@@ -236,7 +257,7 @@ import { messages } from '../lib/i18n/messages';
       const raw = localStorage.getItem(workspacesKey);
       workspaces = readWorkspaces(raw);
       workspaceTransfers = readWorkspaceTransfers(raw);
-      terminalVisible = hasTerminalArea;
+      terminalVisible = workspaces.items.some(item => item.tabs.order.length > 0) || hasTerminalArea;
       workspacesLoaded = true;
     } catch { workspaceStorageError = true; }
     try {
@@ -246,7 +267,9 @@ import { messages } from '../lib/i18n/messages';
       stateToken = receipt?.syncToken ?? null;
       syncBase = readView(receipt?.syncBase);
       light = localStorage.getItem('theme') === 'light';
-      org = readOrganisation(localStorage.getItem(organisationKey));
+      const storedOrganisation = localStorage.getItem(organisationKey);
+      org = readOrganisation(storedOrganisation);
+      if (!storedOrganisation && syncBase) syncBase = { ...syncBase, receiptVersion: undefined };
       layout = readLayout(localStorage.getItem(layoutKey));
       appearanceColor = normalizeHex(localStorage.getItem(appearanceColorKey));
       localSettingsReady = true;
@@ -254,24 +277,39 @@ import { messages } from '../lib/i18n/messages';
         const sample = readSample(localStorage.getItem(sampleKey(host)));
         if (sample) states.set(host, { ...info(host), ...sample });
       }
-    } catch { storageError = t('page.storageUnavailable'); }
-    servers = [...prefs.manual];
+    } catch (e) { storageError = e instanceof Error && e.message === 'sync_record_limit'
+      ? t('settings.syncRecordLimit') : t('page.storageUnavailable'); }
     monitor = new DashboardMonitor(collect, failed);
-    void refreshLock().then(() => {
-      // Sensitive commands are rejected while locked, so wait for the state first.
-      if (!lockState?.locked) void importServers();
-    });
     let unlistenLock: (() => void) | undefined;
     let disposed = false;
-    void listen<LockStatus>('applock-locked', ({ payload }) => {
-      if (lockState && staleLockStatus(lockState, payload)) return;
-      unlockPin = '';
-      unlockError = '';
-      applyLock(payload);
-    }).then(unlisten => {
-      if (disposed) unlisten();
-      else unlistenLock = unlisten;
-    });
+    let checking = false;
+    retryLockStatus = () => {
+      if (checking) return;
+      checking = true;
+      lockStatusError = '';
+      void (async () => {
+        try {
+          if (!unlistenLock) {
+            const unlisten = await listen<LockStatus>('applock-locked', ({ payload }) => {
+              unlockPin = '';
+              unlockError = '';
+              applyLock(payload);
+            });
+            if (disposed) { unlisten(); return; }
+            unlistenLock = unlisten;
+          }
+          const status = await invoke<LockStatus>('applock_status');
+          if (disposed) return;
+          applyLock(status);
+          if (lockState && !lockState.locked && !discovered) void importServers();
+        } catch (e) {
+          if (!disposed) lockStatusError = String(e);
+        } finally {
+          checking = false;
+        }
+      })();
+    };
+    retryLockStatus();
     function activity() {
       markActivity();
     }
@@ -286,6 +324,9 @@ import { messages } from '../lib/i18n/messages';
       void refreshLock();
     }
     const clockTimer = setInterval(() => { clock = Date.now(); }, 1000);
+    const configTimer = setInterval(() => {
+      if (monitor && canUseTerminals && document.visibilityState === 'visible') void importServers(true);
+    }, 10_000);
     const lockTimer = setInterval(() => {
       if (lockState?.locked) void refreshLock();
     }, 5000);
@@ -305,6 +346,7 @@ import { messages } from '../lib/i18n/messages';
       window.removeEventListener('wheel', activity);
       window.removeEventListener('fernruf-applock-changed', lockSettingsChanged);
       clearInterval(clockTimer);
+      clearInterval(configTimer);
       clearInterval(lockTimer);
       stop();
     };
@@ -334,14 +376,20 @@ import { messages } from '../lib/i18n/messages';
       : { host, kind: null, detail: '', text: commandFailure(error) };
   }
 
-  function saveOrganisation(next: Organisation | null) {
-    if (!next) return;
-    org = next;
-    try { localStorage.setItem(organisationKey, JSON.stringify(next)); }
-    catch { storageError = t('page.saveOrganisation'); }
+  function saveOrganisation(next: Organisation | null): boolean {
+    if (!next || !localSettingsReady) return false;
+    try {
+      checkOrganisationSize(next);
+      localStorage.setItem(organisationKey, JSON.stringify(next));
+      org = next;
+      return true;
+    } catch (e) {
+      storageError = e instanceof Error && e.message === 'sync_record_limit' ? t('settings.syncRecordLimit') : t('page.saveOrganisation');
+      return false;
+    }
   }
 
-  function applySyncedOrganisation(state: SyncedState) {
+  function syncedOrganisation(state: SyncedState): Organisation {
     // Groups and favourites arrive from synchronisation as a complete set.
     const groups = (state.groups ?? []).flatMap(g => typeof g.id === 'string' && g.name ? [{ id: g.id, name: g.name, parentId: g.parent ?? null }] : []);
     const ids = new Set(groups.map(g => g.id));
@@ -349,16 +397,18 @@ import { messages } from '../lib/i18n/messages';
     for (const profile of state.profiles ?? []) {
       if (profile.group && ids.has(profile.group)) members[profile.alias] = profile.group;
     }
-    saveOrganisation({ groups, members, favourites: [...new Set(state.favourites ?? [])] });
+    return { groups, members, favourites: [...new Set(state.favourites ?? [])] };
   }
 
   function toggleFav(host: string) {
     saveOrganisation(toggleFavourite(org, host));
   }
 
-  function save(token = stateToken, base = syncBase) {
+  function save(token = stateToken, base = syncBase, nextPrefs = prefs) {
+    if (!localSettingsReady) return false;
     try {
-      localStorage.setItem(settingsKey, JSON.stringify({ ...prefs, syncToken: token, syncBase: base }));
+      localStorage.setItem(settingsKey, JSON.stringify({ ...nextPrefs, syncToken: token, syncBase: base }));
+      prefs = nextPrefs;
       stateToken = token;
       syncBase = base;
       storageError = '';
@@ -419,37 +469,37 @@ import { messages } from '../lib/i18n/messages';
 
   function applySynced(state: SyncedState, token: string | null, recovering = false, choice?: Choice,
     submitted?: WorkspaceSnapshot) {
-    const aliases = [...new Set(state.profiles.map(p => p.alias)
-      .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)))];
-    const localAliases = new Set(discoveredHosts);
-    const known = new Set(aliases);
-    const current: View = { manual: [...prefs.manual], enabled: [...prefs.enabled],
+    const known = new Set(servers);
+    const current: View = { enabled: [...prefs.enabled],
       interval: prefs.interval, theme: light ? 'light' : 'dark' };
     const { theme, monitor_interval, monitor_enabled } = state.settings;
+    checkRecordCount((state.profiles?.length ?? 0) + (state.groups?.length ?? 0) + (state.favourites?.length ?? 0)
+      + Object.keys(state.settings).length + Number(!!state.workspaces));
+    const incoming = syncedOrganisation(state);
     const saved: View = {
-      manual: aliases.filter(name => !localAliases.has(name)),
+      organisation: incoming, receiptVersion: 2,
       enabled: Array.isArray(monitor_enabled) ? monitor_enabled.filter((n): n is string => typeof n === 'string' && known.has(n)) : current.enabled,
       interval: intervals.includes(monitor_interval as Interval) ? Number(monitor_interval) : current.interval,
       theme: theme === 'light' || theme === 'dark' ? theme : current.theme
     };
     const view = recovering ? replay(syncBase, current, saved, choice) : saved;
-    if (!view) return false;
+    const localOrg = recovering ? readOrganisation(localStorage.getItem(organisationKey)) : org;
+    const organisation = recovering ? replayOrganisation(syncBase?.receiptVersion === 2 ? syncBase.organisation : undefined, localOrg, incoming, choice) : incoming;
+    if (!view || !organisation) return false;
+    checkOrganisationSize(organisation);
     stageSyncedWorkspaces(state.workspaces, submitted);
     const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
     localStorage.setItem('theme', view.theme);
     light = view.theme === 'light';
-    prefs.manual = view.manual;
-    prefs.interval = view.interval as Interval;
-    servers = [...new Set([...discoveredHosts, ...prefs.manual])];
     const available = new Set(servers);
-    prefs.enabled = view.enabled.filter(n => available.has(n));
-    prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled);
+    const nextEnabled = view.enabled.filter(n => available.has(n));
+    const nextPrefs = { ...prefs, interval: view.interval as Interval, enabled: nextEnabled,
+      paused: restoreMonitoring(nextEnabled, previouslyEnabled) };
     if (!servers.includes(selected)) {
       selected = servers[0] ?? '';
       if (!selected) historyVisible = false;
     }
-    if (!save(token, saved)) throw Error(storageError);
-    if (!recovering) applySyncedOrganisation(state);
+    if (!saveOrganisation(organisation) || !save(token, saved, nextPrefs)) throw Error(storageError);
     configureMonitor();
     return true;
   }
@@ -457,57 +507,65 @@ import { messages } from '../lib/i18n/messages';
   function applyImport(result: { profiles: { alias: string; group?: string }[];
     groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
     settings: Record<string, unknown>; workspaces?: WorkspaceSnapshot | null;
-    written: string[]; keys_written: string[] }) {
-    const transfers = receiveBackupWorkspaces(savedWorkspaces, workspaceTransfers, result.workspaces);
-    if (transfers !== workspaceTransfers && !saveWorkspaceStorage(workspaces, transfers)) {
-      throw Error(t('workspaces.storageError'));
-    }
-    const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
-    const imported = result.profiles.map(profile => profile.alias)
-      .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name));
-    // Groups and favourites from the archive are merged into the current organisation:
-    // archive ids are stable, so re-importing the same backup is idempotent.
-    if (result.groups?.length || result.favourites?.length) {
-      const groups = [...org.groups];
-      const known = new Set(groups.map(g => g.id));
-      const importedGroups = (result.groups ?? []).flatMap(g => {
-        const id = g.id ?? '';
-        if (!id || known.has(id) || !g.name.trim()) return [];
-        known.add(id);
-        return [{ id, name: g.name.trim(), parentId: g.parent && known.has(g.parent) ? g.parent : null }];
-      });
-      const ids = new Set(importedGroups.map(g => g.id));
-      const members = { ...org.members };
-      for (const profile of result.profiles) {
-        if (profile.group && ids.has(profile.group)) members[profile.alias] = profile.group;
+    written: string[]; keys_written: string[] }, completed: Set<string>) {
+    const sections: { id: string; label: string; persist: () => void }[] = [];
+    if (result.workspaces) sections.push({ id: 'workspaces', label: t('settings.importWorkspaces'), persist() {
+      const transfers = receiveBackupWorkspaces(savedWorkspaces, workspaceTransfers, result.workspaces);
+      if (transfers !== workspaceTransfers && !saveWorkspaceStorage(workspaces, transfers)) {
+        throw Error(t('workspaces.storageError'));
       }
-      saveOrganisation({
-        groups: [...groups, ...importedGroups],
-        members,
-        favourites: [...new Set([...org.favourites, ...(result.favourites ?? [])])]
-      });
+    } });
+    if (result.groups?.length || result.favourites?.length || result.profiles.some(p => p.group)) {
+      sections.push({ id: 'organisation', label: t('settings.importOrganisation'), persist() {
+        const known = new Set(org.groups.map(g => g.id));
+        const added = (result.groups ?? []).filter(g => g.id && g.name.trim() && !known.has(g.id));
+        for (const group of added) known.add(group.id!);
+        const groups = [...org.groups, ...added.map(g => ({
+          id: g.id!, name: g.name.trim(), parentId: g.parent && known.has(g.parent) ? g.parent : null
+        }))];
+        const members = { ...org.members };
+        for (const profile of result.profiles) {
+          if (profile.group && known.has(profile.group)) members[profile.alias] = profile.group;
+        }
+        const merged = readOrganisation(JSON.stringify({
+          groups, members, favourites: [...new Set([...org.favourites, ...(result.favourites ?? [])])]
+        }));
+        if (merged.groups.length !== groups.length) throw Error(t('page.saveOrganisation'));
+        if (!saveOrganisation(merged)) throw Error(storageError);
+      } });
     }
-    const manual = new Set(prefs.manual);
-    for (const name of imported) {
-      if (!discoveredHosts.includes(name)) manual.add(name);
-    }
-    prefs.manual = [...manual];
-    servers = [...new Set([...discoveredHosts, ...prefs.manual])];
     const { theme, monitor_interval, monitor_enabled } = result.settings;
-    if (theme === 'light' || theme === 'dark') {
-      light = theme === 'light';
+    if (theme === 'light' || theme === 'dark') sections.push({ id: 'theme', label: t('settings.importTheme'), persist() {
       localStorage.setItem('theme', theme);
+      light = theme === 'light';
+    } });
+    const files = [...result.written, ...result.keys_written];
+    sections.push({ id: 'monitor', label: t('settings.importMonitor'), persist() {
+      const active = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
+      const next = { ...prefs };
+      if (intervals.includes(monitor_interval as Interval)) next.interval = monitor_interval as Interval;
+      if (Array.isArray(monitor_enabled)) {
+        const available = new Set(servers);
+        next.enabled = monitor_enabled.filter((name): name is string => typeof name === 'string' && available.has(name));
+      }
+      next.paused = restoreMonitoring(next.enabled, active, files.length > 0);
+      if (!save(stateToken, syncBase, next)) throw Error(storageError);
+      configureMonitor();
+    } });
+    for (const section of sections) {
+      if (completed.has(section.id)) continue;
+      try {
+        section.persist();
+        completed.add(section.id);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        const saved = [...files, ...sections.filter(s => completed.has(s.id)).map(s => s.label)];
+        throw Error(t('settings.importPartial', {saved: saved.join(', ') || '—',
+          pending: sections.filter(s => !completed.has(s.id)).map(s => s.label).join(', '),
+          reason: reason === 'sync_record_limit' ? t('settings.syncRecordLimit') : reason}));
+      }
     }
-    if (intervals.includes(monitor_interval as Interval)) prefs.interval = monitor_interval as Interval;
-    if (Array.isArray(monitor_enabled)) {
-      const available = new Set(servers);
-      prefs.enabled = monitor_enabled.filter((name): name is string => typeof name === 'string' && available.has(name));
-    }
-    prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled,
-      result.written.length > 0 || result.keys_written.length > 0);
-    if (!servers.includes(selected)) selected = servers[0] ?? '';
-    save();
-    configureMonitor();
+    if (files.length) void importServers();
   }
 
   function openSettings() {
@@ -564,7 +622,7 @@ import { messages } from '../lib/i18n/messages';
     try {
       applyLock(await invoke<LockStatus>('applock_unlock', { pin: unlockPin }));
       unlockPin = '';
-      if (!discovered) void importServers();
+      void importServers();
     } catch (e) {
       unlockError = String(e);
       await refreshLock();
@@ -579,7 +637,7 @@ import { messages } from '../lib/i18n/messages';
     try {
       applyLock(await invoke<LockStatus>('applock_biometric_unlock'));
       unlockPin = '';
-      if (!discovered) void importServers();
+      void importServers();
     } catch (e) {
       unlockError = String(e);
       await refreshLock();
@@ -605,17 +663,6 @@ import { messages } from '../lib/i18n/messages';
     if (now - lastTouch < 5000) return;
     lastTouch = now;
     void invoke('applock_touch').catch(() => {});
-  }
-
-  function addServer() {
-    if (!canAddServer) return;
-    const name = manualAlias;
-    if (!prefs.manual.includes(name)) { prefs.manual.push(name); save(); }
-    if (!servers.includes(name)) servers = [...servers, name];
-    selected = name;
-    settingsVisible = false;
-    alias = '';
-    configureMonitor();
   }
 
   function chooseKey(host: string) {
@@ -740,12 +787,21 @@ import { messages } from '../lib/i18n/messages';
   function applyWorkspaceDecision(replace: boolean) {
     if (!canUseTerminals || (replace && !canReplaceWorkspaces)) return;
     const next = decideWorkspaces(workspaces, workspaceTransfers, replace);
-    if (!next || !saveWorkspaceStorage(next.workspaces, next.transfers) || !replace) return;
+    if (!next) return;
+    if (!saveWorkspaceStorage(next.workspaces, next.transfers) || !replace) return;
     lockEpoch++;
     movingTabId = null;
     closingTab = null;
     closingPane = null;
     terminalVisible = hasTerminalArea;
+  }
+
+  // Reading another Mac's saved layout must not publish the disappearance of its tabs.
+  // An explicit layout edit starts with the windows visible in the affected workspace.
+  function layoutForEdit(...ids: number[]): Workspaces {
+    if (visibleWorkspaces === workspaces) return workspaces;
+    return { ...workspaces, items: workspaces.items.map(item => ids.includes(item.id)
+      ? getWorkspace(visibleWorkspaces, item.id)! : item) };
   }
 
   function showWorkspaceTerminal() {
@@ -774,8 +830,9 @@ import { messages } from '../lib/i18n/messages';
     const found = findWorkspaceTab(workspaces, tabId);
     if (!found || !canUseTerminals) return;
     if (found.workspace.id === workspaceId) { showTerminalTab(tabId); return; }
-    const next = moveWorkspaceTab(workspaces, tabId, workspaceId);
-    if (next === workspaces) {
+    const layout = layoutForEdit(found.workspace.id, workspaceId);
+    const next = moveWorkspaceTab(layout, tabId, workspaceId);
+    if (next === layout) {
       // The destination is full or keeps an older layout: the session stays where it is.
       windowLimit = t('windows.moveRefused', { max: MAX_WINDOWS });
       return;
@@ -827,13 +884,13 @@ import { messages } from '../lib/i18n/messages';
   }
 
   function moveTabToWorkspace(id: number, destination: number) {
-    workspaces = moveWorkspaceTab(workspaces, id, destination);
+    dropTerminalOn(id, destination);
     movingTabId = null;
     if (!hasTerminalArea) terminalVisible = false;
   }
 
   function changePanes(update: (layout: PaneLayout) => PaneLayout) {
-    if (canUseTerminals) workspaces = updateWorkspacePanes(workspaces, workspace.id, update);
+    if (canUseTerminals) workspaces = updateWorkspacePanes(layoutForEdit(workspace.id), workspace.id, update);
   }
 
   // A top-row terminal becomes the active one: the two windows swap their tabs.
@@ -851,7 +908,7 @@ import { messages } from '../lib/i18n/messages';
     if (activeTab && needsConfirmation(activeTab)) {
       closingPane = { workspaceId: workspace.id, paneId: pane.id, tabId: activeTab.id };
     } else {
-      workspaces = closeWorkspacePane(workspaces, workspace.id, pane.id);
+      workspaces = closeWorkspacePane(layoutForEdit(workspace.id), workspace.id, pane.id);
     }
     if (!hasTerminalArea) terminalVisible = false;
   }
@@ -872,10 +929,12 @@ import { messages } from '../lib/i18n/messages';
   function startTerminal(launch: TabLaunch, host: string, kind: TabKind) {
     const target = launchWorkspace(launch);
     if (!target) return;
+    const layout = launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX
+      ? visibleWorkspaces : layoutForEdit(target.id);
     const next = launch.tabId === undefined
-      ? openWorkspaceTab(workspaces, target.id, host, kind)
-      : startRestoredTab(workspaces, launch.tabId, host);
-    if (next === workspaces) {
+      ? openWorkspaceTab(layout, target.id, host, kind)
+      : startRestoredTab(layout, launch.tabId, host);
+    if (next === layout) {
       // A new terminal has nowhere to go: the workspace is full or keeps an older layout.
       // An existing session is never closed or replaced to make room.
       windowLimit = t('windows.limit', { max: MAX_WINDOWS });
@@ -893,12 +952,12 @@ import { messages } from '../lib/i18n/messages';
       if (launch.tabId !== undefined) storageError = t('workspaces.hostUnavailable', { host });
       return;
     }
-    if (launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX) {
+    if (launch.tabId === undefined && workspaceTabCount(visibleWorkspaces) >= TAB_MAX) {
       storageError = t('page.tabLimit', { max: TAB_MAX });
       return;
     }
     // At most four terminals per workspace; nothing is closed to make room for a new one.
-    if (launch.tabId === undefined && !canAddWindow(getWorkspace(workspaces, launch.workspaceId)!.panes)) {
+    if (launch.tabId === undefined && !canAddWindow(getWorkspace(visibleWorkspaces, launch.workspaceId)!.panes)) {
       windowLimit = t('windows.limit', { max: MAX_WINDOWS });
       return;
     }
@@ -987,9 +1046,9 @@ import { messages } from '../lib/i18n/messages';
     const target = closingPane;
     if (!target) { closeTabNow(id); return; }
     closingPane = null;
-    const owner = getWorkspace(workspaces, target.workspaceId);
+    const owner = getWorkspace(visibleWorkspaces, target.workspaceId);
     if (!canUseTerminals || !owner || getPane(owner.panes, target.paneId)?.tabId !== target.tabId) return;
-    workspaces = closeWorkspacePane(workspaces, owner.id, target.paneId, true);
+    workspaces = closeWorkspacePane(layoutForEdit(owner.id), owner.id, target.paneId, true);
     if (!hasTerminalArea) terminalVisible = false;
   }
 
@@ -1089,7 +1148,6 @@ import { messages } from '../lib/i18n/messages';
       return;
     }
     deletingHost = '';
-    prefs.manual = prefs.manual.filter(name => name !== host);
     prefs.enabled = prefs.enabled.filter(name => name !== host);
     prefs.paused = (prefs.paused ?? []).filter(name => name !== host);
     save();
@@ -1102,6 +1160,10 @@ import { messages } from '../lib/i18n/messages';
     }
     await importServers();
     configureMonitor();
+  }
+
+  function refreshOnFocus() {
+    if (monitor && canUseTerminals) void importServers();
   }
 
   function afterHostSaved(alias: string) {
@@ -1123,10 +1185,11 @@ import { messages } from '../lib/i18n/messages';
   }
 </script>
 
-<svelte:window ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
+<svelte:window onfocus={refreshOnFocus} ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
     onkeydown={e => { if (e.key === 'Escape') serverMenu = null; }} onblur={() => { serverMenu = null; }} />
 
-<div class="app" class:collapsed inert={!!lockState?.locked}>
+{#if lockState}
+<div class="app" class:collapsed inert={lockState.locked}>
   <aside>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
@@ -1148,8 +1211,7 @@ import { messages } from '../lib/i18n/messages';
         onShowTerminal={showTerminalTab} onDropTerminal={dropTerminalOn}
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} onContextMenu={openServerMenu} />
 
-      <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
-      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={importing} onclick={() => void importServers()}>{t('sftp.refresh')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</Button>
       {#if importError}
         <small>{backend(importError)}</small>
@@ -1201,7 +1263,7 @@ import { messages } from '../lib/i18n/messages';
       </Button>
     </div>
 
-    <WorkspaceBar items={workspaces.items} active={workspace} available={canUseTerminals}
+    <WorkspaceBar items={visibleWorkspaces.items} active={workspace} available={canUseTerminals}
       storageError={workspaceStorageError} moveSource={movingTab?.workspace.id}
       onSelect={switchWorkspace} onCreate={addWorkspace} onDelete={removeWorkspace}
       onRename={(id, name) => { workspaces = renameWorkspace(workspaces, id, name); }}
@@ -1253,7 +1315,7 @@ import { messages } from '../lib/i18n/messages';
                   </span>
                 </div>
 
-                <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? t('card.opensshHost')}</small>
+                <small class="hostname" title={hostDetails[host]?.hostname}>{hostDetails[host]?.hostname || t('card.opensshHost')}</small>
 
                 <div class="actions">
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.terminal)}>{t('card.terminal')}</Button>
@@ -1438,7 +1500,20 @@ import { messages } from '../lib/i18n/messages';
   {/if}
 </div>
 
-{#if lockState?.locked}
+{/if}
+
+{#if !lockState}
+  <div class="lock-screen" role="status">
+    <div class="lock-card">
+      {#if lockStatusError}
+        <p class="lock-error">{t('lock.statusUnavailable')}</p>
+        <Button type="button" onclick={retryLockStatus}>{t('lock.retryStatus')}</Button>
+      {:else}
+        <p>{t('lock.checking')}</p>
+      {/if}
+    </div>
+  </div>
+{:else if lockState.locked}
   <div class="lock-screen" role="dialog" aria-modal="true" aria-label={t('lock.label')}>
     <div class="lock-card">
       <div class="lock-mark" aria-hidden="true">🔒</div>

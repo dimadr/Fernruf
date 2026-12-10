@@ -32,6 +32,21 @@ export function findWorkspaceTab(state: Workspaces, id: number): { workspace: Wo
   if (workspace) return { workspace, tab: workspace.tabs.byId[id] };
 }
 
+// Drop unavailable saved SSH tabs while preserving running sessions and local shells.
+export function configuredWorkspaceTabs(state: Workspaces, aliases: readonly string[]): Workspaces {
+  const available = new Set(aliases);
+  let visible = state;
+  for (const workspace of state.items) {
+    for (const id of workspace.tabs.order) {
+      const tab = workspace.tabs.byId[id];
+      if (tab.kind === 'ssh' && (tab.state === 'idle' || tab.state === 'exited') && !available.has(tab.host)) {
+        visible = updateWorkspaceTabs(visible, workspace.id, tabs => closeTab(tabs, id));
+      }
+    }
+  }
+  return visible;
+}
+
 export function mountedWorkspaceTabs(state: Workspaces): Tab[] {
   return state.items.flatMap(({ tabs }) => tabs.order.map(id => tabs.byId[id]))
     .filter(tab => tab.state !== 'idle')

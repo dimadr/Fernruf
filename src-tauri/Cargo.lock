@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-manager"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "argon2",
  "block2",
@@ -3379,6 +3379,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "sha2",
  "shell-words",
  "tauri",
  "tauri-build",
