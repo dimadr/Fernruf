@@ -39,14 +39,14 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-09T11:45:37+03:00, Stage 1.3 (backup) в работе: код готов, нативные backup-тесты зелёные.
+Обновлено: 2026-12-10T15:32:54+03:00, Stage 1.3: backup и host_setup закоммичены; Windows `cargo check --lib` зелёный, полный suite — следующий шаг.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Unix-gated модули | в работе (`backup` готов) | `backup` портирован, 17/17 нативных тестов; далее `host_setup`, `sftp`, `sync`, `workspace_snapshot` |
+| 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` и trust capture портированы, Windows `cargo check --lib` зелёный; далее `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
@@ -126,7 +126,7 @@ release и GitHub Actions не выполнялись.
   `D:\Development\tmp\fernruf-windows-foundation.bundle.20261209.bak`.
 
 
-### Stage 1.3 — прогресс (незакоммичено, готово к коммиту)
+### Stage 1.3 — прогресс (backup и host_setup закоммичены)
 
 - `backup.rs` портирован на Windows:
   - `home()` использует `platform::paths::home_dir()` (`USERPROFILE`);
@@ -160,6 +160,40 @@ release и GitHub Actions не выполнялись.
   `backup::`; полный suite — первый пункт следующей сессии.
 - Логи: `.build/s13-backup-tests3.txt`, `.build/s13-check7.txt`,
   `.build/s13-dirchild.txt` (репродукция дефекта наследования).
+
+#### Stage 1.3 — host_setup и trust capture
+
+- `host_setup.rs` портирован на Windows (коммит `507ab15`):
+  - `home()` → `platform::paths::home_dir()` (`USERPROFILE`);
+  - `.ssh` создаётся/проверяется через `is_reparse_point` и
+    `create_private_dir` (protected DACL, отказ от junction/symlink);
+  - чтение `config`: `open_readonly_nofollow`, `file_identity` (volume serial
+    + 64-bit file index вместо `dev/ino`), reparse point отклоняется;
+  - `write_config_file` → `private_file_new`; публикация — `replace_file`
+    (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`) после повторной
+    проверки снимка; guard-файл блокируется `LockFileEx`
+    (`LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY`);
+  - `answer_prompts` на Windows использует продуктный ConPTY + Job с тем же
+    протоколом ответов на passphrase; `ssh-keygen`/`ssh-add` берутся только
+    из `platform::openssh::program`;
+  - `agent_available()` на Windows возвращает `false` (ssh-agent отключён);
+  - имя пользователя — `USERNAME`.
+- `host_setup/tofu.rs`:
+  - все вызовы `ssh`/`ssh-keygen` идут через `program()`;
+  - `GlobalKnownHostsFile` использует `NUL` вместо `/dev/null`;
+  - временный capture-каталог создаётся `create_private_dir`;
+  - `known_hosts` открывается через `private_file`/`private_file_new`
+    (reparse/hardlink/owner/DACL проверяются SecureFs) и блокируется
+    `LockFileEx`.
+- `platform/windows/file.rs`: добавлены `file_identity` и
+  `lock_exclusive_nonblock`.
+- Тесты `host_setup` и `tofu` пока Unix-only: они используют POSIX-инструменты
+  (`/usr/bin/nc`, `/bin/cat`, shell-скрипты, `id -un`) и проверки mode/uid.
+  Нативные Windows-тесты для этих модулей — отдельная задача.
+- На Windows пройден `cargo check --locked --lib`; лог
+  `D:\Development\Fernruf\.build\s13-hostsetup-check4.txt`. Полный
+  `cargo test --locked --lib` после `backup`/`host_setup` ещё не завершён:
+  запуск был прерван, результат нужно получить повторно.
 
 ### Нативные тесты
 
