@@ -39,14 +39,14 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-10T19:58:28+03:00, Stage 1.3: `host_setup` включён на Windows; ConPTY-приглашение passphrase исправлено; Windows-тесты 2/3, финальный прогон ожидает стенд.
+Обновлено: 2026-12-10T20:27:25+03:00, Stage 1.3: `host_setup` включён и проверен на Windows; полный suite — 83/83. Начат Tauri release build.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён на Windows, команды зарегистрированы, идёт нативная проверка ConPTY-генерации ключа; далее `sftp`, `sync`, `workspace_snapshot` |
+| 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён, команды зарегистрированы, Windows-тесты 3/3; полный suite 83/83; далее `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
@@ -210,10 +210,11 @@ release и GitHub Actions не выполнялись.
   (коммиты `dc6e866`, `c5603da`). `ssh-keygen -y` на Windows также печатает
   комментарий, поэтому тест сравнивает первые два поля ключа (`4dd5c61`).
 - На Windows пройдены `cargo check --locked --lib` и полный
-  `cargo test --locked --lib`: **80 passed, 0 failed** (62.64 s), лог
-  `D:\Development\Fernruf\.build\s13-lib-tests2.txt` — до включения
-  Windows-набора. С ним ожидается 83 теста; финальный прогон ещё не
-  зафиксирован.
+  `cargo test --locked --lib`: **83 passed, 0 failed** (74.25 s), лог
+  `D:\Development\Fernruf\.build\s13-lib-tests5.txt`, в том числе
+  `host_setup::windows_tests` 3/3: сохранение/удаление конфига с backup,
+  отказ от `.ssh`-junction, генерация ключа с passphrase через ConPTY и
+  проверка ключевого материала.
   Важно: тесты нужно запускать с NTFS-темпом
   (`TEMP=TMP=C:\Users\dimadr\AppData\Local\Temp`); на exFAT
   (`D:\Development\tmp`) SecureFs корректно отказывает с
