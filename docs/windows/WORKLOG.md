@@ -39,7 +39,7 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-10T15:32:54+03:00, Stage 1.3: backup и host_setup закоммичены; Windows `cargo check --lib` зелёный, полный suite — следующий шаг.
+Обновлено: 2026-12-10T15:42:00+03:00, Stage 1.3: backup и host_setup закоммичены; Windows `cargo test --lib` — 80/80.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
@@ -190,10 +190,14 @@ release и GitHub Actions не выполнялись.
 - Тесты `host_setup` и `tofu` пока Unix-only: они используют POSIX-инструменты
   (`/usr/bin/nc`, `/bin/cat`, shell-скрипты, `id -un`) и проверки mode/uid.
   Нативные Windows-тесты для этих модулей — отдельная задача.
-- На Windows пройден `cargo check --locked --lib`; лог
-  `D:\Development\Fernruf\.build\s13-hostsetup-check4.txt`. Полный
-  `cargo test --locked --lib` после `backup`/`host_setup` ещё не завершён:
-  запуск был прерван, результат нужно получить повторно.
+- На Windows пройдены `cargo check --locked --lib` и полный
+  `cargo test --locked --lib`: **80 passed, 0 failed** (62.64 s), лог
+  `D:\Development\Fernruf\.build\s13-lib-tests2.txt`.
+  Важно: тесты нужно запускать с NTFS-темпом
+  (`TEMP=TMP=C:\Users\dimadr\AppData\Local\Temp`); на exFAT
+  (`D:\Development\tmp`) SecureFs корректно отказывает с
+  `DACL is not private`, и 14 тестов падают. Это не дефект кода, а среда
+  прогона.
 
 ### Нативные тесты
 
