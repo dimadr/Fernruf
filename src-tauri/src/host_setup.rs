@@ -1291,7 +1291,9 @@ mod windows_tests {
         );
         let derived = String::from_utf8_lossy(&output.stdout);
         let prefix = made.public_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-        assert_eq!(derived.trim(), prefix);
+        // Windows OpenSSH also prints the comment; the key material is what counts.
+        let derived_prefix = derived.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        assert_eq!(derived_prefix, prefix);
 
         let wrong = std::process::Command::new(program("ssh-keygen"))
             .args(["-y", "-P", "wrong passphrase", "-f"])
