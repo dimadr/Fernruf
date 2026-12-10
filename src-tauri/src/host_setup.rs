@@ -340,6 +340,9 @@ fn answer_prompts(
         }
         match pty.read(Duration::from_millis(100)) {
             ReadOutcome::Data(bytes) => {
+                if answered == 0 && std::env::var_os("FERN_RUF_PTY_DEBUG").is_some() {
+                    eprintln!("pty data: {:?}", String::from_utf8_lossy(&bytes));
+                }
                 seen.extend_from_slice(&bytes);
                 if seen.len() > 16 * 1024 {
                     let excess = seen.len() - 16 * 1024;
