@@ -340,16 +340,15 @@ fn answer_prompts(
         }
         match pty.read(Duration::from_millis(100)) {
             ReadOutcome::Data(bytes) => {
-                if answered == 0 && std::env::var_os("FERN_RUF_PTY_DEBUG").is_some() {
-                    eprintln!("pty data: {:?}", String::from_utf8_lossy(&bytes));
-                }
                 seen.extend_from_slice(&bytes);
                 if seen.len() > 16 * 1024 {
                     let excess = seen.len() - 16 * 1024;
                     seen.drain(..excess);
                 }
                 // `read_passphrase` disables echo before printing the prompt.
-                if answered < prompts && seen.ends_with(b": ") {
+                // ConPTY appends cursor and title sequences after the prompt, so
+                // look for the terminator instead of requiring it at the end.
+                if answered < prompts && seen.windows(2).any(|window| window == b": ") {
                     let line = format!("{secret}\r");
                     if pty.write(line.as_bytes(), Duration::from_secs(5)).is_err() {
                         break None;
