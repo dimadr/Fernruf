@@ -1201,3 +1201,114 @@ mod tests {
         assert!(!f.0.join("escape").exists());
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::platform::windows::file::private_file;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "fernruf-host-win-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(root.join(".ssh")).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn entry(alias: &str) -> HostEntry {
+        HostEntry {
+            alias: alias.into(),
+            hostname: "example.invalid".into(),
+            user: Some("deploy".into()),
+            port: 2222,
+            identity: None,
+        }
+    }
+
+    #[test]
+    fn save_remove_and_backup_work_on_windows() {
+        let f = Fixture::new();
+        let config = f.0.join(".ssh/config");
+        let saved = save(&f.0, &entry("win-1")).unwrap();
+        assert!(saved.backup.is_none());
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "# Fernruf\nHost win-1\n    HostName example.invalid\n    User deploy\n    Port 2222\n"
+        );
+        // The config satisfies the same SecureFs checks as application data.
+        private_file(&config, false).unwrap();
+
+        assert_eq!(save(&f.0, &entry("win-1")).unwrap_err().code, "alias_exists");
+
+        let removed = remove(&f.0, "win-1").unwrap();
+        assert!(removed.backup.is_some(), "the previous config is preserved");
+        assert!(!fs::read_to_string(&config).unwrap().contains("Host win-1"));
+    }
+
+    #[test]
+    fn keygen_receives_the_passphrase_over_conpty() {
+        let f = Fixture::new();
+        let request = NewKey {
+            name: "id_ed25519_win".into(),
+            comment: "windows bench".into(),
+            passphrase: "correct horse battery staple".into(),
+            add_to_agent: false,
+        };
+        let made = generate(&f.0, &request).unwrap();
+        assert_eq!(made.path, ".ssh/id_ed25519_win");
+        assert!(made.public_key.starts_with("ssh-ed25519 "));
+        assert!(!made.agent);
+
+        let key = f.0.join(".ssh/id_ed25519_win");
+        let output = std::process::Command::new(program("ssh-keygen"))
+            .args(["-y", "-P", &request.passphrase, "-f"])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let derived = String::from_utf8_lossy(&output.stdout);
+        let prefix = made.public_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        assert_eq!(derived.trim(), prefix);
+
+        let wrong = std::process::Command::new(program("ssh-keygen"))
+            .args(["-y", "-P", "wrong passphrase", "-f"])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(!wrong.status.success());
+    }
+
+    #[test]
+    fn ssh_dir_rejects_a_junction() {
+        let f = Fixture::new();
+        let target = f.0.join("real-ssh");
+        fs::create_dir_all(&target).unwrap();
+        fs::remove_dir_all(f.0.join(".ssh")).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(f.0.join(".ssh"))
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction created");
+        assert_eq!(save(&f.0, &entry("x")).unwrap_err().code, "ssh_dir");
+    }
+}
