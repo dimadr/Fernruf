@@ -13,7 +13,7 @@
     "package:macos": "bash scripts/package-macos.sh",
     "tauri": "node scripts/tauri.mjs"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.9.0",
