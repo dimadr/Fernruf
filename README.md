@@ -185,7 +185,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
 | 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
 | 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Pending acceptance |
-| 0.9 | Windows support, macOS and Linux packages; GitHub Actions | Planned |
+| 0.9 | macOS support, Windows/Linux packages, GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
 
 Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.
