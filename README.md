@@ -19,6 +19,10 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 > **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. The release candidate is available for download. Windows and Linux are planned.
 
+## Screenshot
+
+![Fernruf dashboard on macOS](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
 ## Why Fernruf?
 
 - **Local first.** Manage servers directly from your computer, without deploying a management gateway.
