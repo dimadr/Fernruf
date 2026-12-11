@@ -1,0 +1,53 @@
+name: Bug report / Ошибка
+description: Report a reproducible defect in Fernruf.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fernruf is provided AS IS. Replies and fixes are not guaranteed.
+        Do not include passwords, SSH keys, tokens, private host details or unredacted logs.
+        Удалите секреты и персональные данные из примеров и журналов.
+        For security vulnerabilities, use the contact method in SECURITY.md, not a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Fernruf version / Версия
+      placeholder: "0.8.5"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: macOS version and architecture / ОС и архитектура
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce / Шаги воспроизведения
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior / Ожидаемый результат
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior / Фактический результат
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized diagnostics / Обезличенная диагностика
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation / Подтверждение
+      options:
+        - label: I searched existing issues and removed all sensitive information. / Я проверил существующие Issues и удалил конфиденциальные данные.
+          required: true
