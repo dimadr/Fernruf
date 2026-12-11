@@ -1,0 +1,28 @@
+name: Feature request / Предложение
+description: Suggest a specific improvement to Fernruf.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggestions are considered at the maintainer's discretion. No implementation or reply is guaranteed.
+        Предложения рассматриваются по усмотрению автора.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case / Задача или сценарий
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed improvement / Предлагаемое улучшение
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation / Подтверждение
+      options:
+        - label: I searched existing issues and understand that implementation is not guaranteed. / Я проверил существующие Issues и понимаю, что реализация не гарантируется.
+          required: true
