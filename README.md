@@ -10,7 +10,7 @@ A lightweight, local-first SSH client and server management application for syst
 
 SSH terminals, live server metrics, historical charts and a dual-pane SFTP file manager in a single desktop application. Built around system OpenSSH, not a proprietary connection service.
 
-[Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
+[Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
 ![Version](https://img.shields.io/badge/version-0.8.5-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
