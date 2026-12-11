@@ -1,7 +1,7 @@
 # Fernruf Windows Stage 0 — полный журнал работ
 
-Дата работы: 2026-12-07 — 2026-12-09
-Последнее обновление: 2026-12-09
+Дата работы: 2026-12-07 — 2026-12-11
+Последнее обновление: 2026-12-11
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2)
 Коммиты Stage 0: `00d1f69`, `cf7a22d`
@@ -39,7 +39,7 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-10T20:27:25+03:00, Stage 1.3: `host_setup` включён и проверен на Windows; полный suite — 83/83. Начат Tauri release build.
+Обновлено: 2026-12-11T00:30:00+03:00, Stage 1.6: portable release собран и запущен на Windows. Ветка основана на 0.8.2; актуальный upstream — 0.8.4 (`e0cb904`), интеграция выделена в отдельную задачу. Далее — sftp и синхронизация с 0.8.4.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
@@ -49,7 +49,7 @@ release и GitHub Actions не выполнялись.
 | 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён, команды зарегистрированы, Windows-тесты 3/3; полный suite 83/83; далее `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
-| 1.6 Tauri/WebView2/NSIS | не начат | нативная сборка и installer |
+| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` собран и запущен в интерактивной сессии; NSIS-инсталлятор ещё не собран; требуется интеграция upstream 0.8.4 |
 
 ### Выполнено
 
@@ -221,7 +221,41 @@ release и GitHub Actions не выполнялись.
   `DACL is not private`, и 14 тестов падают. Это не дефект кода, а среда
   прогона.
 
+#### Stage 1.6 — release-сборка и проверка запуска
+
+- Release-сборка Windows:
+  `cargo build --release --locked --features tauri/custom-protocol`
+  (полная сборка 13m55s, инкрементальная — 2m42s). Без фичи
+  `custom-protocol` `tauri-build` определяет `cfg(dev)`, и бинарник
+  пытается открыть `http://localhost:1420`, показывая пустой экран:
+  `frontendDist` встроенного фронтенда не используется. Правильный
+  продуктовый путь — Tauri CLI (`npm run tauri build`), который передаёт
+  эту фичу автоматически; при прямой сборке её нужно указывать явно.
+- Запуск из SSH-сессии (session 0) падает до создания окна:
+  `Failed to setup app: ... WebView2 error: WindowsError(Error { code:
+  HRESULT(0x80070578), message: "Недопустимый дескриптор окна." })`.
+  Это ограничение окружения: у SSH-сервиса нет интерактивного рабочего
+  стола. Запуск через Task Scheduler с `/it` в сессии пользователя
+  (session 2) открывает окно; фронтенд загружается из встроенных ассетов.
+- Проверено нативно: окно `Fernruf`, список хостов из SSH-конфига (17),
+  карточки, Dashboard; снимок `.build/fernruf-screen4.png`.
+- Portable-копия: `D:\Development\Fernruf.exe` (7 982 592 bytes) —
+  самостоятельный exe, запуск именно из `D:\Development` проверен.
+  WebView2 Runtime на стенде присутствует. NSIS-инсталлятор пока не
+  собран: нужен Tauri CLI и `tauri build --bundles nsis`.
+- **Версия:** upstream `main` — `e0cb904` «Release Fernruf 0.8.4 with safe
+  SFTP upload replacement»; `windows-foundation` ответвлён от `1f0db3b`
+  (0.8.2) и не содержит `258b6ab` (0.8.3) и `e0cb904` (0.8.4). Эти коммиты
+  меняют `host_setup`, `backup`, `sftp`, `sync`, `ssh_config` и фронтенд,
+  поэтому номер версии не подменяется: сначала нужна интеграция 0.8.4,
+  затем портирование SFTP уже на актуальной базе.
+- По указанию владельца на каждом шаге запускаются 3 нативных теста
+  модуля; полный suite — только перед сборкой/релизом.
+
 ### Нативные тесты
+
+Ниже — срез Stage 1.2. Актуальный полный прогон Windows — **83/83** (см.
+раздел Stage 1.3 выше).
 
 Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
 финальная проверка после переноса коммита:
@@ -270,18 +304,22 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
   конфиге с корректным private DACL (не `%TEMP%` с чужим ACE). Unix-only
   сравнение не закрывает этот пункт; сейчас проверен только резолвер
   `System32\OpenSSH\ssh.exe` через `ssh -V`.
-- ~~Unix-gated `backup`~~ — портирован, тесты зелёные; остался полный прогон `--lib` на Windows.
-- `host_setup`, `sftp`, `sync`, `workspace_snapshot`.
+- `sftp` и `sync` остаются Unix-gated; `workspace_snapshot` компилируется
+  на Windows.
+- Интеграция upstream 0.8.4: `host_setup`, `backup`, `sftp`, `sync`,
+  `ssh_config` и фронтенд изменены в `258b6ab`/`e0cb904`; требуется merge и
+  перепорт затронутых модулей до портирования SFTP.
 - `applock.rs` — Windows stub без Credential Manager/Hello.
-- Tauri/WebView2/NSIS не собраны.
+- NSIS-инсталлятор не собран; portable exe проверен.
 - FR-011/FR-012 не проверены в runtime на Windows.
 - `ssh-agent` остаётся `Stopped`/`Disabled`; включение не запрашивалось.
 
 ### Следующий шаг
 
-- Stage 1.3: последовательно портировать Unix-gated модули, начиная с
-  `backup` и `host_setup` (файлы, ключи, SSH-конфиг), затем `sftp`, `sync`,
-  `workspace_snapshot`; после каждого — нативные тесты и запись в журнал.
+- Интегрировать upstream 0.8.4 в `windows-foundation` (merge и перепорт
+  затронутых модулей), затем портировать `sftp`, `sync` и `applock`.
+- На каждом шаге — 3 нативных теста модуля и запись в журнал; полный suite
+  и NSIS — перед сборкой/релизом.
 
 ---
 
