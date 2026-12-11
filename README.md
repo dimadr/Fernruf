@@ -182,6 +182,10 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 
 Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.
 
+## Support and feedback
+
+Fernruf is provided free of charge, AS IS. Individual technical support is not offered. Use [Issues](https://github.com/dimadr/Fernruf/issues/new/choose) for reproducible bugs and concrete feature requests. The maintainer reviews submissions at their discretion; replies, fixes and delivery dates are not guaranteed. Read [SECURITY.md](SECURITY.md) before reporting vulnerabilities. Do not publish credentials or private configuration.
+
 ## License and project status
 
 Fernruf is free, source-available software under the [Fernruf Source Available License 1.0 (FSAL-1.0)](LICENSE) ([Russian translation](LICENSE.ru.md)). Personal and commercial use, internal modifications and free redistribution of unmodified copies are permitted. Sale, redistribution of modified versions and reuse of Fernruf code in other products require prior written authorization from the copyright holder. Voluntary contributions are welcome and confer no additional rights. The software is provided AS IS.
