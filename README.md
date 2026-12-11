@@ -1,5 +1,9 @@
 # Fernruf
 
+**[Download Fernruf 0.8.5 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.5/Fernruf_0.8.5_aarch64.dmg)** · [Release notes and SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.5)
+
+macOS 13+ · Apple Silicon (ARM64) · Free · FSAL-1.0
+
 **Your servers. Your keys. Your infrastructure.**
 
 A lightweight, local-first SSH client and server management application for system administrators, developers and self-hosting enthusiasts.
@@ -13,7 +17,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. Public download is pending. Windows and Linux are planned.
+> **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. The release candidate is available for download. Windows and Linux are planned.
 
 ## Why Fernruf?
 
@@ -131,11 +135,11 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.5 DMG has been built and verified; public distribution is pending. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
+The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.5 DMG has been built and verified; the release candidate is available for download. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
 
 **SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
 
-To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
+To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools.
 
 ~~~sh
 git clone https://github.com/dimadr/Fernruf.git
