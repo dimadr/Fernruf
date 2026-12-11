@@ -183,10 +183,12 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.7.1 | Terminal stability, local terminal tabs, resizable work area, New SSH host dialog, interface languages, sidebar colour | Completed |
 | 0.7.2 | Shared Button and Dialog components, app-wide colour, sidebar fixes and SSH tab fingerprint confirmation | Completed |
 | 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
-| 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
-| 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Pending acceptance |
-| 0.9 | macOS support, Windows/Linux packages, GitHub Actions | Planned |
-| 1.0 | Final independent security audit and release readiness | Planned |
+| 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | Completed |
+| 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Completed |
+| 0.8.4 | Current SSH profile resolution, FR-013 fix, safer SFTP file replacement | Completed |
+| **0.8.5 RC** | Transactional SSH file restoration, interrupted SFTP transfer recovery, security hardening, FSAL-1.0, first public macOS ARM64 release | **Published** |
+| 0.9 | Cross-platform support for macOS, Windows and Linux, GitHub Actions | In progress |
+| 1.0 | Independent security audit, stabilization and first stable cross-platform release | Planned |
 
 Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.
 
