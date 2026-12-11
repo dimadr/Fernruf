@@ -10,7 +10,7 @@ macOS 13+ · Apple Silicon (ARM64) · Бесплатно · FSAL-1.0
 
 SSH-терминал, оперативный мониторинг серверов, история метрик и двухпанельный SFTP-файловый менеджер в одном настольном приложении. В основе — системный OpenSSH, а не проприетарный сервис подключения.
 
-[English](README.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
 
 **Текущая версия — 0.8.5.** Apple Silicon (ARM64), macOS 13 и новее. Сборка прошла целевые регрессионные проверки и проверку артефактов. Кандидат в релиз доступен для скачивания. Windows и Linux запланированы.
 
