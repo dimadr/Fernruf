@@ -1,5 +1,9 @@
 # Fernruf
 
+**[Скачать Fernruf 0.8.5 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.5/Fernruf_0.8.5_aarch64.dmg)** · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.5)
+
+macOS 13+ · Apple Silicon (ARM64) · Бесплатно · FSAL-1.0
+
 **Ваши серверы. Ваши ключи. Ваша инфраструктура.**
 
 Легковесный локальный SSH-клиент и инструмент управления серверами для системных администраторов, разработчиков и пользователей собственной инфраструктуры.
@@ -8,7 +12,7 @@ SSH-терминал, оперативный мониторинг серверо
 
 [English](README.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
 
-**Текущая версия — 0.8.5.** Apple Silicon (ARM64), macOS 13 и новее. Сборка прошла целевые регрессионные проверки и проверку артефактов. Публичная загрузка пока недоступна. Windows и Linux запланированы.
+**Текущая версия — 0.8.5.** Apple Silicon (ARM64), macOS 13 и новее. Сборка прошла целевые регрессионные проверки и проверку артефактов. Кандидат в релиз доступен для скачивания. Windows и Linux запланированы.
 
 ## Зачем Fernruf?
 
@@ -107,11 +111,11 @@ Rust + Tauri 2 — настольное приложение и backend; SvelteK
 
 ## Установка и сборка
 
-Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.5 собран и проверен; публичная загрузка пока недоступна. APP имеет ad-hoc подпись, не нотариализован; Gatekeeper может блокировать первый запуск. Сборки для Intel Mac, Windows и Linux в этом выпуске отсутствуют.
+Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.5 собран и проверен; кандидат в релиз доступен для скачивания. APP имеет ad-hoc подпись, не нотариализован; Gatekeeper может блокировать первый запуск. Сборки для Intel Mac, Windows и Linux в этом выпуске отсутствуют.
 
 **Перезапись SFTP:** размер существующего удалённого файла — не более 32 МиБ; имя назначения временно недоступно при публикации. Прерванную передачу можно восстановить на исходном Mac при сохранённом журнале и ключе Keychain. Требования и порядок восстановления описаны в [SECURITY.md](SECURITY.md).
 
-Необходимы Rust, Node.js/npm, OpenSSH и [системные зависимости Tauri](https://v2.tauri.app/start/prerequisites/). Для macOS — Xcode Command Line Tools. Пока репозиторий закрытый, необходим доступ к нему.
+Необходимы Rust, Node.js/npm, OpenSSH и [системные зависимости Tauri](https://v2.tauri.app/start/prerequisites/). Для macOS — Xcode Command Line Tools.
 
 ~~~sh
 git clone https://github.com/dimadr/Fernruf.git
