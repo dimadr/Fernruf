@@ -39,7 +39,7 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-11T00:30:00+03:00, Stage 1.6: portable release собран и запущен на Windows. Ветка основана на 0.8.2; актуальный upstream — 0.8.4 (`e0cb904`), интеграция выделена в отдельную задачу. Далее — sftp и синхронизация с 0.8.4.
+Обновлено: 2026-12-11T10:25:00+03:00, Stage 1.6: найдена и исправлена причина падения по кнопке SSH (незарегистрированный `State<Confirmations>`), добавлен `CREATE_NO_WINDOW` для дочерних `ssh.exe`. exe пересобран; интерактивная проверка ожидает входа в сессию стенда.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
@@ -49,7 +49,7 @@ release и GitHub Actions не выполнялись.
 | 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён, команды зарегистрированы, Windows-тесты 3/3; полный suite 83/83; далее `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
-| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` собран и запущен в интерактивной сессии; NSIS-инсталлятор ещё не собран; требуется интеграция upstream 0.8.4 |
+| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` собран и запущен; падение по кнопке SSH исправлено (`Confirmations`), консольные окна скрыты; нужна повторная интерактивная проверка и NSIS; требуется интеграция upstream 0.8.4 |
 
 ### Выполнено
 
@@ -252,6 +252,34 @@ release и GitHub Actions не выполнялись.
 - По указанию владельца на каждом шаге запускаются 3 нативных теста
   модуля; полный suite — только перед сборкой/релизом.
 
+##### Исправление падения по кнопке SSH
+
+- Сообщение владельца: при запуске `Fernruf.exe` мелькнули 7–8 окон, после
+  нажатия кнопки в окне приложение упало.
+- Журнал событий Windows: два падения `Fernruf.exe` 0.8.2
+  (`C:\Users\dimadr\Videos\Fernruf.exe`) 10.12 в 21:43 с
+  `0xC0000409` (Rust `panic=abort`), смещение `0x3f36b5`; WER-дампы
+  `Fernruf.exe.2804.dmp` и `Fernruf.exe.4860.dmp` сохранены.
+- В дампе найдена строка паники:
+  `state() called before manage() for
+  ssh_manager_lib::host_setup::tofu::Confirmations`.
+  Причина: в `1734958` команды `host_setup` включили на Windows, но
+  `app.manage(host_setup::Confirmations::default())` в `lib.rs` остался под
+  `#[cfg(unix)]`. Кнопка SSH вызывает `ssh_host_test`, тот берёт
+  `State<Confirmations>` — Tauri паникует, `panic=abort` завершает процесс.
+- Исправление (`73b80c9`):
+  - `Confirmations` регистрируется на обеих платформах;
+  - `ssh_runner::spawn_piped` на Windows ставит `CREATE_NO_WINDOW`
+    (`0x0800_0000`), поэтому дочерние `ssh.exe` больше не создают видимые
+    консольные окна (те самые «мелькнувшие» окна).
+- exe пересобран с `--features tauri/custom-protocol` и обновлён в
+  `D:\Development\Fernruf.exe` (7 984 128 байт, 11.12 10:23).
+- `host_setup::windows_tests` — 3/3 (лог `s16-crashfix-tests.txt`).
+- **Не закрыто:** интерактивная проверка нажатия кнопки. Стенд
+  перезагрузился в 08:30 и стоит на экране входа; интерактивной сессии нет,
+  поэтому Task Scheduler с `/it` не запускает приложение. Повторить после
+  входа пользователя в сессию.
+
 ### Нативные тесты
 
 Ниже — срез Stage 1.2. Актуальный полный прогон Windows — **83/83** (см.
@@ -316,6 +344,9 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
 
 ### Следующий шаг
 
+- После входа пользователя в сессию стенда повторить интерактивную проверку:
+  кнопка SSH на исправленном `D:\Development\Fernruf.exe` не должна ронять
+  приложение, консольные окна не должны мелькать.
 - Интегрировать upstream 0.8.4 в `windows-foundation` (merge и перепорт
   затронутых модулей), затем портировать `sftp`, `sync` и `applock`.
 - На каждом шаге — 3 нативных теста модуля и запись в журнал; полный suite
