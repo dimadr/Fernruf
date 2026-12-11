@@ -184,7 +184,7 @@ Offline backup/import is a separate, explicit operation; it does not change the 
 
 ## License and project status
 
-The project is intended to be free and open source. The package metadata currently declares MIT, but a standalone license text has not yet been committed. The maintainer will finalize the distribution terms before the public release.
+Fernruf is free, source-available software under the [Fernruf Source Available License 1.0 (FSAL-1.0)](LICENSE) ([Russian translation](LICENSE.ru.md)). Personal and commercial use, internal modifications and free redistribution of unmodified copies are permitted. Sale, redistribution of modified versions and reuse of Fernruf code in other products require prior written authorization from the copyright holder. Voluntary contributions are welcome and confer no additional rights. The software is provided AS IS.
 
 Fernruf is pre-release software. Keep independent backups and evaluate it before using it with critical infrastructure.
 
