@@ -68,6 +68,7 @@ impl Entry {
 
 #[derive(Clone)]
 pub struct Remote {
+    pub copy_data: bool,
     pub wire: Arc<RawSftpSession>,
     pub replace: bool,
 }

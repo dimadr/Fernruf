@@ -38,6 +38,7 @@ pub enum Side {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Action {
     List,
+    Recover { name: String },
     Mkdir {
         name: String,
     },
@@ -75,6 +76,12 @@ impl Request {
                     path: source.path().into(),
                     entries: source.entries().await?,
                 }));
+            }
+            Action::Recover { name } => {
+                let Directory::Remote { path, server } = &source else {
+                    return Err("Recovery requires a remote directory".into());
+                };
+                upload::recover(server, path, &name, job).await?;
             }
             Action::Mkdir { name } => source.mkdir(&name).await?,
             Action::Rename { name, to } => {
@@ -192,7 +199,7 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
         wire = Some(Arc::new(RawSftpSession::new(pipes)));
         child = Some(p);
     }
-    let upload = req.side == Side::Local && matches!(req.action, Action::Copy { .. });
+    let cooperative = matches!(req.action, Action::Recover { .. }) || req.side == Side::Local && matches!(req.action, Action::Copy { .. });
     let work = async {
         let server = if let Some(w) = &wire {
             let v = tokio::time::timeout(Duration::from_secs(20), w.init()).await??;
@@ -201,6 +208,7 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
             }
             Some(Remote {
                 wire: w.clone(),
+                copy_data: v.extensions.get("copy-data").is_some_and(|version| version == "1"),
                 replace: v
                     .extensions
                     .get("posix-rename@openssh.com")
@@ -213,7 +221,7 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
     };
     // Upload cancellation is cooperative: never drop a future between capturing
     // an existing destination and restoring or publishing its directory entry.
-    let result = if upload { work.await } else { match select(Box::pin(stop.changed()), Box::pin(work)).await {
+    let result = if cooperative { work.await } else { match select(Box::pin(stop.changed()), Box::pin(work)).await {
         Either::Left(_) => Err("Операция отменена".into()),
         Either::Right((result, _)) => result,
     } };
@@ -328,6 +336,7 @@ pub fn sftp_control(id: u32, control: Control, state: State<'_, Manager>) {
 }
 #[tauri::command]
 pub async fn sftp_run(
+    app: tauri::AppHandle,
     id: u32,
     op: u32,
     request: Request,
@@ -358,6 +367,8 @@ pub async fn sftp_run(
         });
         (permit, host, rx, answers)
     };
+    use tauri::Manager as _;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
     let runtime = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -374,6 +385,8 @@ pub async fn sftp_run(
                 };
                 let notification = stop.clone();
                 let mut job = Job {
+                    host,
+                    data_dir: data_dir?,
                     stop,
                     answers,
                     notify: Box::new(move |u| {

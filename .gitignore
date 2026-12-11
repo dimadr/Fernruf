@@ -16,3 +16,12 @@ vite.config.ts.timestamp-*
 
 # Encrypted Fernruf backups
 *.fernbackup
+
+
+# Local handoff, audit notes and IDE files
+/HANDOFF.md
+/MIGRATION_TASKS.md
+/log glm 5 4 06 12.md
+/.vscode/
+/src-tauri/icons/android/
+/src-tauri/icons/ios/

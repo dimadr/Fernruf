@@ -41,6 +41,9 @@ pub fn key(create: bool) -> Result<Key> {
 }
 #[cfg(test)]
 pub fn key(_: bool) -> Result<Key> {
+    if std::env::var_os("FERNRUF_TEST_RESTORE_CHILD").is_some() {
+        return Ok(Zeroizing::new([0x42; crypto::KEY]));
+    }
     // Fixture processes never access the user's Keychain.
     static KEY: std::sync::OnceLock<[u8; crypto::KEY]> = std::sync::OnceLock::new();
     if KEY.get().is_none() {

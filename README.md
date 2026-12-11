@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.4-477a68)
+![Version](https://img.shields.io/badge/version-0.8.5-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.4** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.5** is the current development milestone. Linux release packaging and the final security audit are pending.
 
 ## Why Fernruf?
 
@@ -123,7 +123,7 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The current tested development target is macOS on Apple Silicon. Local packages contain an ad-hoc signed APP by default. Developer ID signing, notarization and installation validation are pending. Linux packaging is planned for 0.9.
+The macOS package requires macOS 13 or later on Apple Silicon. Local packages contain an ad-hoc signed APP by default. Developer ID signing, notarization and installation validation are pending. Linux packaging is planned for 0.9.
 
 To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
 

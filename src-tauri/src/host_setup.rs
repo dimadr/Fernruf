@@ -699,7 +699,71 @@ fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> R
     if read_config(config)? != *original {
         return Err(Failure::new("config_changed", config.display().to_string()));
     }
-    fs::rename(staging, config).map_err(|error| Failure::new("config_write", error.to_string()))
+    exchange_config(config, staging, original)
+}
+
+// Once exchanged, the staging name may own an external editor's inode.
+// Keep it under an independent private name until its identity and final
+// contents are verified, including writes through a pre-existing descriptor.
+fn exchange_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> Result<(), Failure> {
+    use crate::backup::transaction::Dir;
+    let parent = config.parent().ok_or_else(|| Failure::new("config_write", "Missing parent"))?;
+    let slot = format!(".fernruf-config-recovery-{}", uuid::Uuid::new_v4());
+    let retained = parent.join(&slot).join("config");
+    let io_error = |err: io::Error| Failure::new("config_write", format!("{}: {err}", retained.display()));
+    let root = Dir::home(parent).map_err(io_error)?;
+    let incoming = read_config(staging)?;
+    root.mkdir(&slot).map_err(io_error)?;
+    let private = root.dir(&slot).map_err(io_error)?;
+    private.private().map_err(io_error)?;
+    let name = staging.file_name().and_then(|n| n.to_str()).ok_or_else(|| Failure::new("config_write", "Invalid staging name"))?;
+    root.publish(name, &private, "config", false).map_err(io_error)?;
+    private.publish("config", &root, "config", true).map_err(io_error)?;
+    let idle = private.quiesce("config", "writer");
+    if idle.is_ok() && read_config(&retained)? == *original {
+        private.discard("config", false).map_err(io_error)?;
+        root.discard(&slot, true).map_err(io_error)?;
+        return Ok(());
+    }
+    // A second race can exchange yet another editor's inode into the slot.
+    // Always retain it. Never unlink either side on the error path.
+    if read_config(config)? == incoming {
+        private.publish("config", &root, "config", true).map_err(io_error)?;
+    }
+    Err(Failure::new("config_changed", format!("{} ({})", config.display(), retained.display())))
+
+}
+
+const CONFIG_BACKUP_PREFIX: &str = "config.fernruf-backup-";
+const CONFIG_BACKUP_LIMIT: usize = 10;
+
+fn rotate_config_backups(dir: &Path, newest: &Path) -> io::Result<()> {
+    let owner = unsafe { nix::libc::geteuid() };
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(CONFIG_BACKUP_PREFIX)) else {
+            continue;
+        };
+        let Ok(id) = uuid::Uuid::parse_str(suffix) else { continue };
+        if id.get_version() != Some(uuid::Version::Random) || id.to_string() != suffix {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.is_file() && metadata.uid() == owner && metadata.nlink() == 1
+            && metadata.permissions().mode() & 0o7777 == 0o600
+        {
+            let path = entry.path();
+            let created = metadata.created().or_else(|_| metadata.modified())?;
+            backups.push((path == newest, created, path));
+        }
+    }
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, _, path) in backups.into_iter().skip(CONFIG_BACKUP_LIMIT) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 // Returns an independent copy of the previous config. The stable guard
@@ -737,7 +801,7 @@ fn replace_config_checked(
         if !original.bytes.is_empty() {
             backup = Some(write_config_file(
                 dir,
-                "config.fernruf-backup-",
+                CONFIG_BACKUP_PREFIX,
                 &original.bytes,
                 0o600,
                 "backup",
@@ -752,6 +816,13 @@ fn replace_config_checked(
         }
     }
     result?;
+    // The configuration is already committed. A pruning failure must never
+    // be reported as a failed write or remove the just-created recovery copy.
+    if let Some(copy) = &backup {
+        if let Err(error) = rotate_config_backups(dir, copy) {
+            eprintln!("Fernruf config backup rotation: {error}");
+        }
+    }
     Ok(backup)
 }
 
@@ -1180,6 +1251,20 @@ mod tests {
     }
 
     #[test]
+    fn config_exchange_returns_the_actual_displaced_editor_file() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let path = dir.join("config");
+        fs::write(&path, b"before").unwrap();
+        let original = read_config(&path).unwrap();
+        let staging = write_config_file(&dir, ".fernruf-config-", b"fernruf", 0o600, "config_write").unwrap();
+        fs::write(dir.join("editor"), b"external").unwrap();
+        fs::rename(dir.join("editor"), &path).unwrap();
+        assert_eq!(exchange_config(&path, &staging, &original).unwrap_err().code, "config_changed");
+        assert_eq!(fs::read(path).unwrap(), b"external");
+    }
+
+    #[test]
     fn a_missing_config_is_created_and_a_symlinked_one_is_refused() {
         let f = Fixture::new();
         let config = f.0.join(".ssh/config");
@@ -1310,6 +1395,33 @@ mod tests {
         assert!(!asks_password("deploy@db: Permission denied (publickey).\nConnection closed."));
     }
 
+    #[test]
+    fn config_backup_rotation_keeps_ten_and_leaves_other_files_alone() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join(".ssh");
+        let config = dir.join("config");
+        fs::write(&config, b"# initial").unwrap();
+        let user_copy = dir.join("config.fernruf-backup-manual");
+        fs::write(&user_copy, b"user backup").unwrap();
+        let link = dir.join(format!("{CONFIG_BACKUP_PREFIX}{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(&user_copy, &link).unwrap();
+        let mut latest = None;
+        for version in 0..12 {
+            let original = read_config(&config).unwrap();
+            latest = replace_config(&dir, &config, &original, format!("# {version}").as_bytes()).unwrap();
+        }
+        let count = fs::read_dir(&dir).unwrap().filter(|entry| {
+            let entry = entry.as_ref().unwrap();
+            entry.file_type().unwrap().is_file()
+                && entry.file_name().to_str().and_then(|name| name.strip_prefix(CONFIG_BACKUP_PREFIX))
+                    .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        }).count();
+        assert_eq!(count, CONFIG_BACKUP_LIMIT);
+        assert_eq!(fs::read(latest.unwrap()).unwrap(), b"# 10");
+        assert_eq!(fs::read(user_copy).unwrap(), b"user backup");
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+
     // A real `ssh-keygen`: the passphrase must reach it only through the PTY.
     #[test]
     fn keygen_receives_the_passphrase_through_the_pty_and_never_replaces_a_key() {
@@ -1326,7 +1438,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(made.path, ".ssh/id_ed25519_lab");
-        assert!(made.public_key.starts_with("ssh-ed25519 ") && made.public_key.ends_with(" id_ed25519_lab@fernruf"));
+        let public_file = fs::read_to_string(f.0.join(".ssh/id_ed25519_lab.pub")).unwrap();
+        assert_eq!(public_file.trim_end(), format!("{} id_ed25519_lab@fernruf", made.public_key));
+        assert!(made.public_key.starts_with("ssh-ed25519 "));
+        assert_eq!(made.public_key.split_whitespace().count(), 2);
         let key = f.0.join(".ssh/id_ed25519_lab");
         assert_eq!(mode(&key), 0o600);
 
@@ -1359,7 +1474,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(empty.public_key.starts_with("ssh-ed25519 ") && empty.public_key.ends_with(" plain key"));
+        let public_file = fs::read_to_string(f.0.join(".ssh/id_ed25519_plain.pub")).unwrap();
+        assert_eq!(public_file.trim_end(), format!("{} plain key", empty.public_key));
+        assert!(empty.public_key.starts_with("ssh-ed25519 "));
+        assert_eq!(empty.public_key.split_whitespace().count(), 2);
         assert_eq!(
             generate(&f.0, &NewKey { name: "../escape".into(), ..NewKey { passphrase: String::new(), ..request } })
                 .unwrap_err()

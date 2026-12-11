@@ -1,8 +1,8 @@
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
@@ -25,6 +25,10 @@ struct Record {
     verifier: String,
     timeout_secs: u64,
     biometric: bool,
+    #[serde(default)]
+    failures: u32,
+    #[serde(default)]
+    retry_until_ms: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -207,7 +211,6 @@ struct Inner {
     locked: bool,
     lock_epoch: u64,
     last_activity: Instant,
-    failures: u32,
     retry_after: Option<Instant>,
     biometric_available: bool,
 }
@@ -252,34 +255,8 @@ impl Inner {
 
     fn mark_unlocked(&mut self, now: Instant) {
         self.locked = false;
-        self.failures = 0;
         self.retry_after = None;
         self.last_activity = now;
-    }
-
-    fn verify_pin(&mut self, pin: &str, now: Instant) -> Result<(), String> {
-        let record = self.record()?;
-        if let Some(until) = self.retry_after.filter(|until| *until > now) {
-            let seconds = until
-                .saturating_duration_since(now)
-                .as_secs()
-                .saturating_add(1);
-            return Err(format!(
-                "Слишком много попыток. Повторите через {seconds} с"
-            ));
-        }
-        if !valid_pin(pin) || !verifies(pin, record) {
-            self.failures = self.failures.saturating_add(1);
-            let delay = retry_delay(self.failures);
-            self.retry_after = Some(now + delay);
-            return Err(format!(
-                "Неверный PIN. Следующая попытка через {} с",
-                delay.as_secs()
-            ));
-        }
-        self.failures = 0;
-        self.retry_after = None;
-        Ok(())
     }
 
     fn touch(&mut self, now: Instant) {
@@ -291,6 +268,11 @@ impl Inner {
 
 pub struct AppLock {
     inner: Mutex<Inner>,
+    // Only credential operations take this gate. Status, activity and lock
+    // transitions remain responsive while Keychain or Argon2id is running.
+    credentials_gate: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    _instance: Option<nix::fcntl::Flock<std::fs::File>>,
     store: Box<dyn RecordStore>,
     biometric: Arc<dyn Biometric>,
 }
@@ -303,27 +285,54 @@ enum LockSource {
 }
 
 impl AppLock {
-    pub fn new() -> Self {
-        Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric))
+    pub fn new(data_dir: Result<&std::path::Path, &String>) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let instance = {
+            use nix::fcntl::{Flock, FlockArg};
+            let dir = data_dir.map_err(Clone::clone)?;
+            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+            let file = crate::local::private_file(&dir.join("applock.guard"), true)
+                .map_err(|error| error.to_string())?;
+            Flock::lock(file, FlockArg::LockExclusiveNonblock)
+                .map_err(|(_, error)| error.to_string())?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = data_dir;
+        let lock = Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric));
+        #[cfg(target_os = "macos")]
+        let lock = Self {
+            _instance: Some(instance),
+            ..lock
+        };
+        Ok(lock)
     }
 
     fn from_parts(store: Box<dyn RecordStore>, biometric: Arc<dyn Biometric>) -> Self {
         let now = Instant::now();
         let credentials = load_credentials(store.as_ref());
         let locked = !matches!(credentials, Ok(None));
+        let retry_after = restore_delay(&credentials, now);
         Self {
             inner: Mutex::new(Inner {
                 credentials,
                 locked,
                 lock_epoch: 0,
                 last_activity: now,
-                failures: 0,
-                retry_after: None,
+                retry_after,
                 biometric_available: biometric.available(),
             }),
+            credentials_gate: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            _instance: None,
             store,
             biometric,
         }
+    }
+
+    fn credential_operation(&self) -> Result<MutexGuard<'_, ()>, String> {
+        self.credentials_gate
+            .try_lock()
+            .map_err(|_| "Операция App Lock уже выполняется".to_string())
     }
 
     pub fn status(&self, now: Instant) -> LockStatus {
@@ -332,15 +341,82 @@ impl AppLock {
     }
 
     fn retry_keychain(&self, now: Instant) -> LockStatus {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.credentials.is_err() {
-            inner.credentials = load_credentials(self.store.as_ref());
-            // Reading an existing record restores the PIN/Touch ID challenge.
+        let Ok(_operation) = self.credential_operation() else {
+            return self.status(now);
+        };
+        if self.inner.lock().unwrap().credentials.is_err() {
+            let credentials = load_credentials(self.store.as_ref());
+            let mut inner = self.inner.lock().unwrap();
+            inner.retry_after = restore_delay(&credentials, now);
+            inner.credentials = credentials;
             if matches!(inner.credentials, Ok(None)) {
                 inner.mark_unlocked(now);
             }
         }
-        inner.status(now, inner.biometric_available)
+        self.status(now)
+    }
+
+    fn verified_pin(&self, pin: &str, now: Instant) -> Result<(Record, u64), String> {
+        let (mut record, epoch) = {
+            let inner = self.inner.lock().unwrap();
+            let record = inner.record()?;
+            if let Some(until) = inner.retry_after.filter(|until| *until > now) {
+                let seconds = until
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .saturating_add(1);
+                return Err(format!(
+                    "Слишком много попыток. Повторите через {seconds} с"
+                ));
+            }
+            (record.clone(), inner.lock_epoch)
+        };
+
+        // Persist the attempt before testing the PIN, including if Fernruf is
+        // terminated during Argon2id. A failed Keychain write grants no guess.
+        record.failures = record.failures.saturating_add(1);
+        let delay = retry_delay(record.failures);
+        record.retry_until_ms = wall_ms().saturating_add(delay.as_millis() as u64);
+        self.store.save(&record)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.credentials = Ok(Some(record.clone()));
+            inner.retry_after = Some(now + delay);
+        }
+        if !valid_pin(pin) || !verifies(pin, &record) {
+            return Err(format!(
+                "Неверный PIN. Следующая попытка через {} с",
+                delay.as_secs()
+            ));
+        }
+        record.failures = 0;
+        record.retry_until_ms = 0;
+        Ok((record, epoch))
+    }
+
+    fn check_epoch(&self, epoch: u64) -> Result<(), String> {
+        if self.inner.lock().unwrap().lock_epoch != epoch {
+            return Err("Приложение заблокировано".into());
+        }
+        Ok(())
+    }
+
+    fn finish_unlock(
+        &self,
+        record: Record,
+        epoch: u64,
+        now: Instant,
+    ) -> Result<LockStatus, String> {
+        self.check_epoch(epoch)?;
+        self.store.save(&record)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.credentials = Ok(Some(record));
+        inner.retry_after = None;
+        if inner.lock_epoch != epoch {
+            return Err("Приложение заблокировано".into());
+        }
+        inner.mark_unlocked(now);
+        Ok(inner.status(now, inner.biometric_available))
     }
 
     pub fn guard(&self, _now: Instant) -> Result<(), String> {
@@ -376,35 +452,41 @@ impl AppLock {
         valid_pin(pin)
             .then_some(())
             .ok_or("PIN должен состоять из 6 цифр")?;
-        let mut inner = self.inner.lock().unwrap();
-        if inner.credentials.as_ref().map_err(Clone::clone)?.is_some() {
-            return Err("PIN уже настроен".into());
-        }
-        if biometric && !inner.biometric_available {
-            return Err("Touch ID недоступен на этом Mac".into());
+        let _operation = self.credential_operation()?;
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.credentials.as_ref().map_err(Clone::clone)?.is_some() {
+                return Err("PIN уже настроен".into());
+            }
+            if biometric && !inner.biometric_available {
+                return Err("Touch ID недоступен на этом Mac".into());
+            }
         }
         let record = new_record(pin, timeout_secs, biometric)?;
         self.store.create(&record)?;
+        let mut inner = self.inner.lock().unwrap();
         inner.credentials = Ok(Some(record));
         inner.mark_unlocked(now);
         Ok(inner.status(now, inner.biometric_available))
     }
 
     pub fn unlock(&self, pin: &str, now: Instant) -> Result<LockStatus, String> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.verify_pin(pin, now)?;
-        inner.mark_unlocked(now);
-        Ok(inner.status(now, inner.biometric_available))
+        let _operation = self.credential_operation()?;
+        let (record, epoch) = self.verified_pin(pin, now)?;
+        self.finish_unlock(record, epoch, now)
     }
 
-    fn biometric_unlocked(&self, epoch: u64, now: Instant) -> Result<LockStatus, String> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.biometric_ready()?;
-        if inner.lock_epoch != epoch {
-            return Err("Приложение заблокировано".into());
-        }
-        inner.mark_unlocked(now);
-        Ok(inner.status(now, inner.biometric_available))
+    fn unlock_biometric(&self, reason: &str) -> Result<LockStatus, String> {
+        let _operation = self.credential_operation()?;
+        let (mut record, epoch) = {
+            let inner = self.inner.lock().unwrap();
+            inner.biometric_ready()?;
+            (inner.record()?.clone(), inner.lock_epoch)
+        };
+        self.biometric.authenticate(reason)?;
+        record.failures = 0;
+        record.retry_until_ms = 0;
+        self.finish_unlock(record, epoch, Instant::now())
     }
 
     pub fn update(
@@ -421,30 +503,45 @@ impl AppLock {
                 return Err("Новый PIN должен состоять из 6 цифр".into());
             }
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.verify_pin(current_pin, now)?;
-        if biometric && !inner.biometric_available {
+        let _operation = self.credential_operation()?;
+        if biometric && !self.inner.lock().unwrap().biometric_available {
             return Err("Touch ID недоступен на этом Mac".into());
         }
-        let mut record = inner.record()?.clone();
+        let (mut record, epoch) = self.verified_pin(current_pin, now)?;
         if let Some(pin) = new_pin {
             record = new_record(pin, timeout_secs, biometric)?;
         } else {
             record.timeout_secs = timeout_secs;
             record.biometric = biometric;
         }
+        self.check_epoch(epoch)?;
         self.store.save(&record)?;
+        let mut inner = self.inner.lock().unwrap();
         inner.credentials = Ok(Some(record));
+        inner.retry_after = None;
         Ok(inner.status(now, inner.biometric_available))
     }
 
     pub fn disable(&self, current_pin: &str, now: Instant) -> Result<LockStatus, String> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.verify_pin(current_pin, now)?;
+        let _operation = self.credential_operation()?;
+        let (record, epoch) = self.verified_pin(current_pin, now)?;
+        self.check_epoch(epoch)?;
         self.store.delete()?;
-        inner.credentials = Ok(None);
-        inner.mark_unlocked(now);
-        Ok(inner.status(now, inner.biometric_available))
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.lock_epoch == epoch {
+                inner.credentials = Ok(None);
+                inner.mark_unlocked(now);
+                return Ok(inner.status(now, inner.biometric_available));
+            }
+        }
+        // A lock arrived while the authorized deletion was in flight. Restore
+        // the challenge and leave the current epoch locked.
+        self.store.create(&record)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.credentials = Ok(Some(record));
+        inner.retry_after = None;
+        Err("Приложение заблокировано".into())
     }
 
     fn enter_lock(
@@ -455,6 +552,11 @@ impl AppLock {
     ) -> Option<LockStatus> {
         let mut inner = self.inner.lock().unwrap();
         if inner.locked {
+            // A new explicit or system lock invalidates authentication already in flight.
+            if !matches!(source, LockSource::Idle) {
+                inner.lock_epoch += 1;
+                return Some(inner.status(now, inner.biometric_available));
+            }
             return None;
         }
         let record = inner.record().ok()?;
@@ -466,8 +568,6 @@ impl AppLock {
         }
         inner.locked = true;
         inner.lock_epoch += 1;
-        inner.failures = 0;
-        inner.retry_after = None;
         inner.last_activity = now;
         // Hold the App Lock mutex until the terminal generation has been revoked,
         // so even immediate authentication cannot overtake the transition.
@@ -478,16 +578,19 @@ impl AppLock {
     pub fn touch(&self, now: Instant) {
         self.inner.lock().unwrap().touch(now);
     }
+}
 
-    fn authenticate_biometric(&self, reason: &str) -> Result<u64, String> {
-        let epoch = {
-            let inner = self.inner.lock().unwrap();
-            inner.biometric_ready()?;
-            inner.lock_epoch
-        };
-        self.biometric.authenticate(reason)?;
-        Ok(epoch)
-    }
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn restore_delay(credentials: &Credentials, now: Instant) -> Option<Instant> {
+    let record = credentials.as_ref().ok()?.as_ref()?;
+    let remaining = Duration::from_millis(record.retry_until_ms.saturating_sub(wall_ms()));
+    (!remaining.is_zero()).then(|| now + remaining.min(retry_delay(record.failures)))
 }
 
 fn valid_pin(pin: &str) -> bool {
@@ -516,6 +619,8 @@ fn new_record(pin: &str, timeout_secs: u64, biometric: bool) -> Result<Record, S
         verifier: hex(&key[..]),
         timeout_secs,
         biometric,
+        failures: 0,
+        retry_until_ms: 0,
     })
 }
 
@@ -713,15 +818,15 @@ pub async fn applock_unlock(app: AppHandle, pin: String) -> Result<LockStatus, S
         let status = app.state::<AppLock>().unlock(&pin, Instant::now())?;
         crate::check_pending_restore(&app);
         Ok(status)
-    }).await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn applock_biometric_unlock(app: AppHandle) -> Result<LockStatus, String> {
     blocking(move || {
         let lock = app.state::<AppLock>();
-        let epoch = lock.authenticate_biometric("разблокировать Fernruf")?;
-        let status = lock.biometric_unlocked(epoch, Instant::now())?;
+        let status = lock.unlock_biometric("разблокировать Fernruf")?;
         crate::check_pending_restore(&app);
         Ok(status)
     })
@@ -902,8 +1007,7 @@ mod tests {
             assert!(app.status(now).locked);
             assert!(app.setup("654321", 60, true, now).is_err());
             assert!(app.unlock("123456", now).is_err());
-            assert!(app.authenticate_biometric("fixture").is_err());
-            assert!(app.biometric_unlocked(0, now).is_err());
+            assert!(app.unlock_biometric("fixture").is_err());
             assert!(app.update("123456", None, 60, false, now).is_err());
             assert!(app.disable("123456", now).is_err());
             assert!(app.retry_keychain(now).locked);
@@ -924,9 +1028,8 @@ mod tests {
         let recovered = app.retry_keychain(now);
         assert!(recovered.configured && recovered.locked && recovered.error.is_none());
         assert!(app.setup("654321", 60, false, now).is_err());
-        assert!(app.authenticate_biometric("fixture").is_ok());
-        assert!(!app.unlock("123456", now).unwrap().locked);
         assert_eq!(store.lock().unwrap().writes, 0);
+        assert!(!app.unlock("123456", now).unwrap().locked);
 
         let (app, store) = faulty_app(StoreState {
             read_error: Some("access denied".into()),
@@ -941,18 +1044,74 @@ mod tests {
 
     #[test]
     fn biometric_result_cannot_unlock_a_later_lock_epoch() {
+        use std::{sync::mpsc, thread};
+
+        struct WaitingBiometrics(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>);
+        impl Biometric for WaitingBiometrics {
+            fn available(&self) -> bool {
+                true
+            }
+            fn authenticate(&self, _: &str) -> Result<(), String> {
+                self.0.send(()).unwrap();
+                self.1.lock().unwrap().recv().unwrap();
+                Ok(())
+            }
+        }
+
+        let (entered, waiting) = mpsc::sync_channel(0);
+        let (release, resume) = mpsc::sync_channel(0);
+        let app = AppLock::from_parts(
+            Box::new(MemoryStore(Mutex::new(Some(
+                new_record("123456", 60, true).unwrap(),
+            )))),
+            Arc::new(WaitingBiometrics(entered, Mutex::new(resume))),
+        );
+        thread::scope(|scope| {
+            let authentication = scope.spawn(|| app.unlock_biometric("fixture"));
+            waiting.recv().unwrap();
+            let now = Instant::now();
+            let epoch = app.status(now).lock_epoch;
+            assert!(app.unlock("123456", now).is_err());
+            assert!(app.update("123456", Some("654321"), 60, true, now).is_err());
+            assert!(
+                app.enter_lock(LockSource::System, now, || {})
+                    .unwrap()
+                    .lock_epoch
+                    > epoch
+            );
+            release.send(()).unwrap();
+            assert!(authentication.join().unwrap().is_err());
+            assert!(app.status(now).locked);
+        });
+    }
+
+    #[test]
+    fn pin_retry_survives_restart_and_resets_after_success() {
         let now = Instant::now();
-        let (app, _) = faulty_app(StoreState {
-            record: Some(new_record("123456", 60, true).unwrap()),
+        let original = new_record("123456", 60, false).unwrap();
+        let (app, store) = faulty_app(StoreState {
+            record: Some(Record {
+                failures: 7,
+                ..original
+            }),
             ..StoreState::default()
         });
-        let older = app.authenticate_biometric("fixture").unwrap();
-        assert!(!app.biometric_unlocked(older, now).unwrap().locked);
-        app.enter_lock(LockSource::Manual, now, || {}).unwrap();
-        assert!(app.biometric_unlocked(older, now).is_err());
-        assert!(app.status(now).locked);
-        let current = app.authenticate_biometric("fixture").unwrap();
-        assert!(!app.biometric_unlocked(current, now).unwrap().locked);
+        assert!(app.unlock("000000", now).is_err());
+        assert_eq!(store.lock().unwrap().record.as_ref().unwrap().failures, 8);
+        let reopened =
+            AppLock::from_parts(Box::new(FaultyStore(store.clone())), Arc::new(NoBiometrics));
+        assert!(reopened.status(Instant::now()).retry_after_secs > 0);
+        assert!(reopened.unlock("123456", Instant::now()).is_err());
+        assert_eq!(store.lock().unwrap().record.as_ref().unwrap().failures, 8);
+        assert!(
+            !reopened
+                .unlock("123456", Instant::now() + Duration::from_secs(121))
+                .unwrap()
+                .locked
+        );
+        let state = store.lock().unwrap();
+        let record = state.record.as_ref().unwrap();
+        assert_eq!((record.failures, record.retry_until_ms), (0, 0));
     }
 
     #[test]

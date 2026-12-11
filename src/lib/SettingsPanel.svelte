@@ -1,6 +1,6 @@
 <script lang="ts">
   import { checkRecordCount } from './organisation';
-  import { needsSyncRecovery, type Choice } from './sync-view';
+  import { needsSyncRecovery, type View, type Choice } from './sync-view';
   import type { WorkspaceSnapshot } from './workspaces';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -79,10 +79,12 @@
     config: string[]; keys: string[]; workspaces: boolean;
   };
 
-  let { dashboard, apply, applyImport, onWorkspaceDecision, appearanceColor, onColor, busy = $bindable(false) }: {
+  let { syncView, locked, dashboard, apply, applyImport, onWorkspaceDecision, appearanceColor, onColor, busy = $bindable(false) }: {
+    syncView: () => View;
+    locked: boolean;
     dashboard: Dashboard;
     apply: (state: SyncedState, token: string | null, recovering?: boolean, choice?: Choice,
-      submitted?: WorkspaceSnapshot) => boolean;
+      submitted?: WorkspaceSnapshot, exchangeBase?: View) => boolean;
     applyImport: (result: BackupImportResult, completed: Set<string>) => void;
     onWorkspaceDecision: (replace: boolean) => void;
     busy?: boolean;
@@ -136,9 +138,19 @@
   }
 
   let dirty = $derived(!status || JSON.stringify(config()) !== JSON.stringify(saved(status)));
+  let pendingExchange: { token: string | null; base: View; workspaces?: WorkspaceSnapshot } | undefined;
+  function applyExchange(value: SyncStatus, base: View, workspaces?: WorkspaceSnapshot) {
+    pendingExchange = { token: value.state_token, base, workspaces };
+    viewConflict = !apply(value.state, value.state_token, false, undefined, workspaces, base);
+    if (!viewConflict) pendingExchange = undefined;
+    return !viewConflict;
+  }
+
   function restore(value: SyncStatus, choice?: Choice) {
     if (dashboard.ready && needsSyncRecovery(value.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt)) {
-      viewConflict = !apply(value.state, value.state_token, true, choice);
+      const pending = pendingExchange?.token === value.state_token ? pendingExchange : undefined;
+      viewConflict = !apply(value.state, value.state_token, true, choice, pending?.workspaces, pending?.base);
+      if (!viewConflict) pendingExchange = undefined;
     }
   }
 
@@ -213,6 +225,7 @@
     if (!dashboard.ready || viewConflict || needsSyncRecovery(previous.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt)) {
       throw Error(t('page.twoWindows'));
     }
+    const base = syncView();
     const snapshot = local();
     checkRecordCount(snapshot.profiles.length + snapshot.groups.length + snapshot.favourites.length +
       Object.keys(snapshot.settings).length + Number(!!snapshot.workspaces));
@@ -226,7 +239,7 @@
       message = t('settings.passphraseChanged');
       return;
     }
-    apply(status.state, status.state_token, false, undefined, args.local.workspaces);
+    if (!applyExchange(status, base, snapshot.workspaces)) return;
     message = t(outcome.published ? 'settings.published' : 'settings.notPublished');
     if (status.conflicts.length) message += '. ' + t('settings.conflictsCount', { count: status.conflicts.length });
   }
@@ -244,11 +257,13 @@
     if (!status || !dashboard.ready || viewConflict || needsSyncRecovery(status.state_token, dashboard.stateToken, dashboard.hasOrganisationReceipt) || dashboard.pendingWorkspaces || backupBusy) return;
     busy = true; error = ''; message = '';
     try {
+      const base = syncView();
+      const submitted = dashboard.syncWorkspaces;
       const next = await invoke<SyncStatus>('sync_resolve_conflict', {
         id: conflict.id, useRemote, config: saved(status!), stateToken: dashboard.stateToken
       });
       status = next;
-      apply(next.state, next.state_token);
+      if (!applyExchange(next, base, submitted)) return;
       if (useRemote) message = t('settings.tookRemote');
       else await publish(next);
     } catch (e) { error = String(e); await reload(); }
@@ -369,6 +384,28 @@
   let exportError = $state('');
   let importPath = $state('');
   let importPassphrase = $state('');
+  let recoveryStatus = $state('');
+  async function recoverSshFiles() {
+    backupBusy = true;
+    recoveryStatus = '';
+    try {
+      await invoke('backup_reconcile');
+      recoveryStatus = t('settings.recoveryDone');
+    } catch (error) {
+      recoveryStatus = String(error);
+    } finally {
+      backupBusy = false;
+    }
+  }
+  $effect(() => {
+    if (locked) {
+      passphrase = '';
+      clearPassphraseChange();
+      backupPassphrase = '';
+      backupConfirmation = '';
+      importPassphrase = '';
+    }
+  });
   let preview = $state<BackupPreview>();
   let pendingImport = $state.raw<BackupImportResult>();
   const completedImportSections = new Set<string>();
@@ -478,7 +515,7 @@
 <section class="settings" aria-label={t('settings.title')}>
   <AppearanceSettings color={appearanceColor} onChange={onColor} />
 
-  <AppLockPanel />
+  <AppLockPanel {locked} />
 
   {#if dashboard.pendingWorkspaces}
     <article class="card">
@@ -652,6 +689,8 @@
       <span class="badge">Fernruf {version}</span>
     </div>
 
+    <Button type="button" disabled={busy || backupBusy} onclick={recoverSshFiles}>{t('settings.recoverSsh')}</Button>
+    {#if recoveryStatus}<p role="status">{recoveryStatus}</p>{/if}
     <h3>{t('settings.export')}</h3>
     <div class="grid">
       <label class="wide">{t('settings.archivePath')}
@@ -764,7 +803,7 @@
                     checked={previewSelection.config.includes(file.path)}
                     onchange={() => previewSelection.config = toggle(previewSelection.config, file.path)} />
                   <span class="mono">{file.path}</span>
-                  <small>{bytes(file.bytes)}{file.exists ? ' · ' + t('app.exists') : ''}{file.blocked ? ` · ${file.blocked}` : ''}</small>
+                  <small>{bytes(file.bytes)}{file.exists ? ' · ' + t('app.exists') : ''}{file.blocked ? ` · ${backend(file.blocked)}` : ''}</small>
                 </label>
               {/each}
             {:else}<p class="empty">{t('app.none')}</p>{/if}
@@ -781,7 +820,7 @@
                     checked={previewSelection.keys.includes(key.path)}
                     onchange={() => previewSelection.keys = toggle(previewSelection.keys, key.path)} />
                   <span class="mono">{key.path}</span>
-                  <small>{bytes(key.bytes)}{key.has_public ? ' · + .pub' : ''}{key.exists || key.public_exists ? ' · ' + t('app.exists') : ''}{key.blocked ? ` · ${key.blocked}` : ''}</small>
+                  <small>{bytes(key.bytes)}{key.has_public ? ' · + .pub' : ''}{key.exists || key.public_exists ? ' · ' + t('app.exists') : ''}{key.blocked ? ` · ${backend(key.blocked)}` : ''}</small>
                 </label>
               {/each}
             {:else}<p class="empty">{t('app.none')}</p>{/if}

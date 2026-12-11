@@ -81,6 +81,8 @@ impl Harness {
         let ticks = Arc::new(AtomicUsize::new(0));
         let (questions, updates) = (prompts.clone(), ticks.clone());
         let job = Job {
+            host: "lab.invalid".into(),
+            data_dir: std::env::temp_dir(),
             stop: rx,
             answers,
             partial: None,
@@ -368,6 +370,8 @@ fn closing_panel_cancels_and_reaps_delayed_sftp_negotiation() {
         let worker = tokio::spawn(async move {
             let _permit = permit;
             let mut job = Job {
+            host: "lab.invalid".into(),
+            data_dir: std::env::temp_dir(),
                 stop: receiver,
                 answers,
                 notify: Box::new(|_| panic!("cancelled operation reported progress")),
@@ -428,4 +432,103 @@ fn transport_requests_only_the_subsystem_with_agent_and_host_key_checks() {
         command.get_envs().next().is_none(),
         "keep the existing agent environment"
     );
+}
+
+// A real local sftp-server is killed only after the private destination inode
+// has received new bytes. The retry uses a fresh process and a fresh Job.
+#[test]
+fn disconnected_upload_recovers_original_on_new_session() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    check(async {
+        let temp = Temp::new();
+        let data = temp.dir("app-data");
+        let a = temp.dir("source");
+        let b = temp.dir("destination");
+        let dest = Path::new(&b).join("item");
+        fs::write(Path::new(&a).join("item"), vec![42; 6 * 1024 * 1024])?;
+        fs::write(&dest, b"preserve these bytes")?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o640))?;
+        #[cfg(target_os = "macos")]
+        {
+            assert!(std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow readattr"]).arg(&dest).status()?.success());
+        }
+        let acl = |p: &Path| -> Result<Vec<String>> {
+            #[cfg(target_os = "macos")]
+            {
+                let listing = std::process::Command::new("/bin/ls").arg("-led").arg(p).output()?;
+                assert!(listing.status.success());
+                return Ok(String::from_utf8(listing.stdout)?.lines().skip(1).map(str::to_owned).collect());
+            }
+            #[cfg(not(target_os = "macos"))]
+            { let _ = p; Ok(Vec::new()) }
+        };
+        let original_acl = acl(&dest)?;
+        #[cfg(target_os = "macos")]
+        assert!(!original_acl.is_empty());
+        let meta = fs::metadata(&dest)?;
+        let mut job = Harness::new(true, false);
+        job.job.data_dir = PathBuf::from(&data);
+        let pidfile = temp.0.join("server.pid");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"echo $$ > "$1"; exec "$2""#, "fixture"])
+            .arg(&pidfile).arg(server().as_std().get_program());
+        let notify = job.job.notify;
+        let public = dest.clone();
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = killed.clone();
+        job.job.notify = Box::new(move |update| {
+            if matches!(update, Update::Progress { .. }) && !public.exists()
+                && !flag.swap(true, Ordering::SeqCst) {
+                let pid: i32 = fs::read_to_string(&pidfile)?.trim().parse()?;
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL)?;
+            }
+            notify(update)
+        });
+        assert!(perform(Some(command), copy(Side::Local, &a, &b, "item"), &mut job.job).await.is_err());
+        assert!(killed.load(Ordering::SeqCst));
+        let folder = fs::read_dir(&b)?.filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .find(|name| name.starts_with(".fernruf-upload-")).unwrap();
+        let mut retry = Harness::new(true, false);
+        retry.job.data_dir = data.into();
+        let recover = || request(Side::Remote, &b, Action::Recover { name: folder.clone() });
+        fs::write(&dest, b"independent new file")?;
+        assert!(retry.run(recover()).await.is_err());
+        assert_eq!(fs::read(&dest)?, b"independent new file");
+        fs::rename(&dest, temp.0.join("external"))?;
+        retry.run(recover()).await?;
+        assert_eq!(fs::read(&dest)?, b"preserve these bytes");
+        let after = fs::metadata(&dest)?;
+        assert_eq!((after.ino(), after.uid(), after.gid(), after.mode()), (meta.ino(), meta.uid(), meta.gid(), meta.mode()));
+        assert_eq!(acl(&dest)?, original_acl);
+        Ok(())
+    });
+}
+
+#[test]
+fn cancel_during_destination_write_rolls_back() {
+    check(async {
+        let temp = Temp::new();
+        let a = temp.dir("source");
+        let b = temp.dir("destination");
+        fs::write(Path::new(&a).join("item"), vec![67; 6 * 1024 * 1024])?;
+        let target = Path::new(&b).join("item");
+        fs::write(&target, b"original")?;
+        let mut harness = Harness::new(true, false);
+        harness.job.data_dir = temp.0.clone();
+        let notify = harness.job.notify;
+        let stop = harness.stop.clone();
+        let path = target.clone();
+        harness.job.notify = Box::new(move |u| {
+            if matches!(u, Update::Progress { .. }) && !path.exists() {
+                stop.send_replace(true);
+            }
+            notify(u)
+        });
+        let result = harness.run(copy(Side::Local, &a, &b, "item")).await;
+        assert!(result.is_err() && *harness.stop.borrow());
+        assert_eq!(fs::read(target)?, b"original");
+        assert_eq!(fs::read_dir(b)?.count(), 1);
+        Ok(())
+    });
 }

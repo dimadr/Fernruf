@@ -467,8 +467,13 @@ import { messages } from '../lib/i18n/messages';
     workspaces?: WorkspaceSnapshot;
   };
 
+  function syncView(): View {
+    return { enabled: [...prefs.enabled], interval: prefs.interval, theme: light ? 'light' : 'dark',
+      organisation: $state.snapshot(org), receiptVersion: 2 };
+  }
+
   function applySynced(state: SyncedState, token: string | null, recovering = false, choice?: Choice,
-    submitted?: WorkspaceSnapshot) {
+    submitted?: WorkspaceSnapshot, exchangeBase?: View) {
     const known = new Set(servers);
     const current: View = { enabled: [...prefs.enabled],
       interval: prefs.interval, theme: light ? 'light' : 'dark' };
@@ -482,9 +487,10 @@ import { messages } from '../lib/i18n/messages';
       interval: intervals.includes(monitor_interval as Interval) ? Number(monitor_interval) : current.interval,
       theme: theme === 'light' || theme === 'dark' ? theme : current.theme
     };
-    const view = recovering ? replay(syncBase, current, saved, choice) : saved;
+    const base = exchangeBase ?? syncBase;
+    const view = recovering || exchangeBase ? replay(base, current, saved, choice) : saved;
     const localOrg = recovering ? readOrganisation(localStorage.getItem(organisationKey)) : org;
-    const organisation = recovering ? replayOrganisation(syncBase?.receiptVersion === 2 ? syncBase.organisation : undefined, localOrg, incoming, choice) : incoming;
+    const organisation = recovering || exchangeBase ? replayOrganisation(base?.receiptVersion === 2 ? base.organisation : undefined, localOrg, incoming, choice) : incoming;
     if (!view || !organisation) return false;
     checkOrganisationSize(organisation);
     stageSyncedWorkspaces(state.workspaces, submitted);
@@ -577,6 +583,8 @@ import { messages } from '../lib/i18n/messages';
     if (next.lock_epoch > (lockState?.lock_epoch ?? 0)) {
       lockEpoch++;
       workspaces = stopWorkspaceTerminals(workspaces);
+      newHostOpen = false;
+      unlockPin = '';
       hostKeyPrompt = null;
       hostKeyChanged = null;
       connectionError = null;
@@ -799,7 +807,7 @@ import { messages } from '../lib/i18n/messages';
   // Reading another Mac's saved layout must not publish the disappearance of its tabs.
   // An explicit layout edit starts with the windows visible in the affected workspace.
   function layoutForEdit(...ids: number[]): Workspaces {
-    if (visibleWorkspaces === workspaces) return workspaces;
+    if (!discovered || visibleWorkspaces === workspaces) return workspaces;
     return { ...workspaces, items: workspaces.items.map(item => ids.includes(item.id)
       ? getWorkspace(visibleWorkspaces, item.id)! : item) };
   }
@@ -929,7 +937,7 @@ import { messages } from '../lib/i18n/messages';
   function startTerminal(launch: TabLaunch, host: string, kind: TabKind) {
     const target = launchWorkspace(launch);
     if (!target) return;
-    const layout = launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX
+    const layout = discovered && launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX
       ? visibleWorkspaces : layoutForEdit(target.id);
     const next = launch.tabId === undefined
       ? openWorkspaceTab(layout, target.id, host, kind)
@@ -1144,7 +1152,7 @@ import { messages } from '../lib/i18n/messages';
       storageError = code === 'alias_missing' ? t('card.deleteError.alias_missing', { host })
         : code === 'alias_shared' ? t('card.deleteError.alias_shared', { host })
         : code === 'alias_invalid' ? t('card.deleteError.alias_invalid', { host })
-        : backend(String(e));
+        : commandFailure(e);
       return;
     }
     deletingHost = '';
@@ -1288,7 +1296,7 @@ import { messages } from '../lib/i18n/messages';
       onDrop={workspaceDrop}>
       {#snippet monitor()}
         {#if settingsVisible}
-          <SettingsPanel {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
+          <SettingsPanel {syncView} locked={lockState?.locked ?? true} {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
             {appearanceColor} onColor={setAppearanceColor} />
         {:else if sftpHost}
           {#key sftpHost}<SftpPanel host={sftpHost} password={passwordOnly(sftpHost)} />{/key}

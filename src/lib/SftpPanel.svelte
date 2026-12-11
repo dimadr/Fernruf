@@ -20,6 +20,7 @@
   };
   type Action =
     | { type: 'list' }
+    | { type: 'recover'; name: string }
     | { type: 'mkdir'; name: string }
     | { type: 'rename'; name: string; to: string }
     | { type: 'copy'; names: string[]; destination: string }
@@ -219,6 +220,13 @@
           <Button type="button" variant="unstyled" class="fr-btn-sftp" disabled={!ready || !p.selection.length} onclick={()=>beginEdit(side,'delete')}>{t('sftp.delete')}</Button>
           <label><input type="checkbox" checked={p.hidden} disabled={!ready} onchange={()=>hidden(side)} /> {t('sftp.hidden')}</label>
         </div>
+        {#if side === 'remote'}
+          {#each p.entries.filter(entry => entry.kind === 'directory' && /^\.fernruf-upload-[0-9a-f-]{36}$/.test(entry.name)) as entry}
+            <Button type="button" disabled={!ready} onclick={() => act(side, { type: 'recover', name: entry.name })}>
+              {t('sftp.recoverOriginal')} · {entry.name}
+            </Button>
+          {/each}
+        {/if}
         {#if p.error}<p class="error" role="alert">{backend(p.error)}</p>{/if}
         <div class="files">
           <table>

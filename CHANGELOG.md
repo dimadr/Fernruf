@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.5 · 2026-12-11
+
+- Added recovery for interrupted SSH restores and SFTP uploads. SFTP maintains the destination inode and its access controls. During replacement the destination name is temporarily unavailable.
+- Made SSH config publication preserve concurrent external edits and retained the ten most recent Fernruf config backups.
+- Persisted App Lock retry delays across restarts and moved PIN verification and Keychain work outside the shared state lock.
+- Fixed workspace and Sync edits, refreshed backend translations, and updated serde_json.
+- Set macOS 13.0 as the minimum, remapped local build paths, and documented third-party licenses.
+
 ## 0.8.4 · 2026-12-10
 
 ### Security

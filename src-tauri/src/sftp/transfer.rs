@@ -29,6 +29,8 @@ pub enum Update {
     },
 }
 pub struct Job {
+    pub host: String,
+    pub data_dir: std::path::PathBuf,
     pub stop: watch::Receiver<bool>,
     pub answers: mpsc::Receiver<(u32, bool)>,
     pub notify: Box<dyn Fn(Update) -> Result<()> + Send + Sync>,
@@ -59,6 +61,11 @@ impl Job {
         };
         if existing.kind != Kind::File {
             return Err(format!("Назначение не является обычным файлом: {name}").into());
+        }
+        if matches!(target, Directory::Remote { .. })
+            && existing.size.is_none_or(|size| size > super::upload::MAX_ORIGINAL)
+        {
+            return Err("Цель изменилась или превышает предел отката 32 МиБ".into());
         }
         self.ticket += 1;
         (self.notify)(Update::Overwrite {
@@ -122,14 +129,38 @@ impl Job {
         };
         let confirmed = self.replace(dst, name).await?;
         let replace = confirmed.is_some();
-        let mut input = Stream::open(src, name, false).await?;
+        let mut input = Stream::open(src, name, OpenFlags::READ).await?;
         let size = input.size().await?;
+        if let (Directory::Remote { path, server }, Some(existing)) = (dst, confirmed.as_ref()) {
+            if !server.copy_data {
+                let Stream::Local(file) = input else { return Err("Expected local source".into()) };
+                return super::upload::publish(server, path, name, super::upload::Source::Local(file),
+                    size, existing, self).await;
+            }
+        }
         let mut random = [0u8; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
         let temp = format!(".omny-{:032x}.part", u128::from_ne_bytes(random));
-        let mut output = Stream::open(dst, &temp, true).await?;
+        let mut flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        if replace && matches!(dst, Directory::Remote { .. }) { flags |= OpenFlags::READ; }
+        let mut output = Stream::open(dst, &temp, flags).await?;
         self.partial = Some((dst.clone(), temp.clone()));
         output.ensure_private().await?;
+        if let (Directory::Remote { path, server }, Some(existing)) = (dst, confirmed.as_ref()) {
+            // An unlinked staging handle survives long enough for copy-data,
+            // but no uploaded bytes remain under a temporary name after a crash.
+            if dst.remove(&temp, false).await.is_err() {
+                output.close(false).await?;
+                dst.remove(&temp, false).await?;
+                self.partial = None;
+                let Stream::Local(file) = input else { return Err("Expected local source".into()) };
+                return super::upload::publish(server, path, name, super::upload::Source::Local(file),
+                    size, existing, self).await;
+            }
+            self.partial = None;
+        }
+        use sha2::{Digest, Sha256};
+        let mut digest = (replace && matches!(dst, Directory::Remote { .. })).then(Sha256::new);
         let mut done = 0;
         let start = Instant::now();
         let mut buf = vec![0; CHUNK];
@@ -142,6 +173,7 @@ impl Job {
             if n as u64 > size - done {
                 return Err("Размер источника изменился".into());
             }
+            if let Some(hash) = &mut digest { hash.update(&buf[..n]); }
             output.write(done, &buf[..n]).await?;
             done += n as u64;
             if self.last_update.elapsed() >= Duration::from_millis(150) {
@@ -158,16 +190,24 @@ impl Job {
             return Err("Неполная передача: размер источника изменился".into());
         }
         input.close(false).await?;
+        self.check()?;
+        if let (Directory::Remote { path, server }, Some(existing), Stream::Remote(_, handle)) =
+            (dst, confirmed.as_ref(), &output)
+        {
+            // Keep the exclusive staging handle through server-side copy. A
+            // subsequent replacement of the temporary name cannot change the input.
+            let hash = digest.expect("remote overwrite hashes its source").finalize().into();
+            let source = super::upload::Source::Staged(handle, hash);
+            super::upload::publish(server, path, name, source, size, existing, self).await?;
+            output.close(false).await?;
+            return Ok(());
+        }
         let incoming = match &output {
             Stream::Local(file) => Some(file.metadata()?),
             _ => None,
         };
         output.close(true).await?;
-        self.check()?;
-        if let (Directory::Remote { path, server }, Some(existing)) = (dst, confirmed.as_ref()) {
-            super::upload::publish(server, path, name, &temp, existing).await?;
-            dst.remove(&temp, false).await?;
-        } else if replace {
+        if replace {
             #[cfg(target_os = "macos")]
             if let (Directory::Local { fd, .. }, Some(old), Some(new)) = (dst, local_original, incoming) {
                 self.partial = None;
@@ -200,16 +240,12 @@ enum Stream {
     Remote(Remote, SftpHandle),
 }
 impl Stream {
-    async fn open(dir: &Directory, name: &str, create: bool) -> Result<Self> {
+    async fn open(dir: &Directory, name: &str, flags: OpenFlags) -> Result<Self> {
         check_name(name)?;
+        let create = flags.contains(OpenFlags::CREATE);
         match dir {
             Directory::Local { .. } => Ok(Self::Local(dir.local_file(name, create)?)),
             Directory::Remote { path, server } => {
-                let flags = if create {
-                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
-                } else {
-                    OpenFlags::READ
-                };
                 let attrs = FileAttributes {
                     permissions: create.then_some(0o600),
                     ..Default::default()

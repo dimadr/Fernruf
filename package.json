@@ -1,6 +1,6 @@
 {
   "name": "fernruf",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "Fernruf — local-first SSH client and server manager",
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "package:macos": "bash scripts/package-macos.sh",
-    "tauri": "tauri"
+    "tauri": "node scripts/tauri.mjs"
   },
   "license": "MIT",
   "dependencies": {

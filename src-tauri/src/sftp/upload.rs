@@ -1,20 +1,25 @@
 //! SFTP v3 cannot copy an inode's ACL, or atomically compare permissions at rename.
 //! Keep the confirmed destination's inode and edit it under a private name instead.
+use super::transfer::{Job, Update};
 use super::{
     Result,
     filesystem::{Entry, Remote, child_path},
 };
+use crate::backup::transaction::Dir;
 use crate::sync::crypto;
 use russh_sftp::{
     client::{RawSftpSession, error::Error},
     protocol::{FileAttributes, OpenFlags, Packet, SftpHandle, StatusCode},
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use zeroize::Zeroizing;
 
 const BLOCK: usize = 32768;
 const SERVICE: &str = "com.dimadr.fernruf.sftp-upload";
 // Bound the rollback snapshot. New files can still be streamed at arbitrary size.
-const MAX_ORIGINAL: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_ORIGINAL: u64 = 32 * 1024 * 1024;
 
 #[cfg(all(target_os = "macos", not(test)))]
 fn keep_key(id: &str, key: &[u8]) -> Result<()> {
@@ -28,11 +33,41 @@ fn forget_key(id: &str) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
-fn keep_key(_: &str, _: &[u8]) -> Result<()> {
+fn keys() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>> {
+    static KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    KEYS.get_or_init(Default::default)
+}
+#[cfg(test)]
+fn keep_key(id: &str, key: &[u8]) -> Result<()> {
+    keys().lock().unwrap().insert(id.into(), key.into());
     Ok(())
 }
 #[cfg(test)]
-fn forget_key(_: &str) -> Result<()> {
+fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(
+        keys()
+            .lock()
+            .unwrap()
+            .get(id)
+            .ok_or("Unknown recovery key")?
+            .clone(),
+    ))
+}
+#[cfg(all(target_os = "macos", not(test)))]
+fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(
+        security_framework::passwords::get_generic_password(SERVICE, id)?,
+    ))
+}
+#[cfg(all(not(target_os = "macos"), not(test)))]
+fn load_key(_: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Err("Recovery requires Keychain".into())
+}
+
+#[cfg(test)]
+fn forget_key(id: &str) -> Result<()> {
+    keys().lock().unwrap().remove(id);
     Ok(())
 }
 #[cfg(all(not(target_os = "macos"), not(test)))]
@@ -121,32 +156,209 @@ async fn single_link(s: &RawSftpSession, dir: &str, name: &str) -> Result<()> {
     check
 }
 
+const PREFIX: &str = ".fernruf-upload-";
+const LOCAL: &str = "sftp-recovery";
+
+#[derive(Serialize, Deserialize)]
+enum Phase {
+    Capturing,
+    Writing,
+    Publishing { digest: [u8; 32], size: u64 },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    host: String,
+    parent: String,
+    name: String,
+    held: String,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    size: u64,
+    mtime: Option<u32>,
+    phase: Phase,
+}
+
+struct Journal {
+    root: Dir,
+    dir: Dir,
+    id: String,
+    key: Zeroizing<Vec<u8>>,
+}
+impl Journal {
+    fn root(job: &Job) -> Result<Dir> {
+        let root = Dir::home(&job.data_dir)?.ensure(LOCAL)?;
+        root.private()?;
+        Ok(root)
+    }
+    fn create(job: &Job, receipt: &Receipt) -> Result<Self> {
+        let root = Self::root(job)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        root.mkdir(&id)?;
+        let dir = root.dir(&id)?;
+        dir.private()?;
+        dir.lock(true)?;
+        let key = Zeroizing::new(crypto::random::<{ crypto::KEY }>()?.to_vec());
+        keep_key(&id, &key)?;
+        let journal = Self { root, dir, id, key };
+        journal.record(receipt)?;
+        Ok(journal)
+    }
+    fn open(job: &Job, id: &str) -> Result<Self> {
+        if uuid::Uuid::parse_str(id)?.to_string() != id {
+            return Err("Invalid recovery ID".into());
+        }
+        let root = Self::root(job)?;
+        let dir = root.dir(id)?;
+        dir.private()?;
+        dir.lock(true)?;
+        let key = load_key(id)?;
+        if key.len() != crypto::KEY {
+            return Err("Invalid recovery key".into());
+        }
+        Ok(Self {
+            root,
+            dir,
+            id: id.into(),
+            key,
+        })
+    }
+    fn save(&self, name: &str, data: &[u8]) -> Result<()> {
+        let nonce = crypto::random::<{ crypto::NONCE }>()?;
+        let aad = format!("Fernruf SFTP v2/{}/{name}", self.id);
+        let mut sealed = nonce.to_vec();
+        sealed.extend(crypto::encrypt(&self.key, &nonce, aad.as_bytes(), data)?);
+        self.dir.discard("next", false)?;
+        self.dir.write("next", &sealed, 0o600)?;
+        self.dir.replace_private("next", name)?;
+        Ok(())
+    }
+    fn read(&self, name: &str, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        self.dir
+            .file(name)?
+            .take(limit + 41)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() < 40 || bytes.len() as u64 > limit + 40 {
+            return Err("Invalid recovery file".into());
+        }
+        let (nonce, body) = bytes.split_at(crypto::NONCE);
+        let aad = format!("Fernruf SFTP v2/{}/{name}", self.id);
+        Ok(crypto::decrypt(&self.key, nonce, aad.as_bytes(), body)?)
+    }
+    fn record(&self, receipt: &Receipt) -> Result<()> {
+        self.save("receipt", &serde_json::to_vec(receipt)?)
+    }
+    fn retire(self) -> Result<()> {
+        for name in ["next", "original", "receipt"] {
+            self.dir.discard(name, false)?;
+        }
+        self.root.discard(&self.id, true)?;
+        forget_key(&self.id)
+    }
+}
+
+pub(super) enum Source<'a> {
+    Local(std::fs::File),
+    Staged(&'a SftpHandle, [u8; 32]),
+}
+
+async fn attrs(s: &RawSftpSession, path: &str) -> Result<Option<FileAttributes>> {
+    match s.lstat(path).await {
+        Ok(reply) => Ok(Some(reply.attrs)),
+        Err(Error::Status(e)) if e.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn private_dir(a: &FileAttributes, owner: u32) -> Result<()> {
+    if !a.is_dir() || a.uid != Some(owner) || a.permissions.map(|p| p & 0o7777) != Some(0o700) {
+        return Err("Каталог замены не является приватным".into());
+    }
+    Ok(())
+}
+
+impl Receipt {
+    fn identity(&self, a: &FileAttributes) -> Result<()> {
+        let mode = a.permissions.ok_or("Нет сведений о правах")? & 0o7777;
+        if !a.is_regular()
+            || a.uid != Some(self.uid)
+            || a.gid != Some(self.gid)
+            || (mode != self.mode && mode != self.mode & 0o777)
+        {
+            return Err("Изменились файл, владелец или группа".into());
+        }
+        Ok(())
+    }
+}
+
+// OpenSSH copy-data runs entirely on the server. Bound each request so
+// cancellation is observed even when copying large files on slow storage.
+async fn copy_staged(
+    s: &RawSftpSession,
+    input: &SftpHandle,
+    h: &SftpHandle,
+    size: u64,
+    job: &Job,
+    path: &str,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    let mut pos = 0;
+    while pos < size {
+        job.check()?;
+        let length = (size - pos).min(4 * 1024 * 1024);
+        let data = russh_sftp::ser::to_bytes(&(input, pos, length, h, pos))?;
+        match s.extended("copy-data", data.to_vec()).await? {
+            Packet::Status(status) if status.status_code == StatusCode::Ok => (),
+            Packet::Status(status) => return Err(Error::Status(status).into()),
+            _ => return Err("Invalid SFTP copy-data response".into()),
+        }
+        pos += length;
+        (job.notify)(Update::Progress {
+            path: path.into(),
+            done: pos,
+            total: size,
+            speed: (pos as f64 / start.elapsed().as_secs_f64().max(0.001)) as u64,
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) async fn publish(
     server: &Remote,
     parent: &str,
     name: &str,
-    temp: &str,
+    source: Source<'_>,
+    size: u64,
     confirmed: &Entry,
+    job: &Job,
 ) -> Result<()> {
     let s = &*server.wire;
     let target = child_path(parent, name);
-    let incoming = s
-        .open(
-            child_path(parent, temp),
-            OpenFlags::READ,
-            FileAttributes::default(),
-        )
-        .await?
-        .handle;
-    let staged = s.fstat(&incoming).await?.attrs;
-    let size = staged.size.ok_or("Неизвестный размер загрузки")?;
-    let owner = staged.uid.ok_or("Неизвестный владелец")?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let dir = child_path(parent, &format!(".fernruf-upload-{id}"));
-    let held = child_path(&dir, name);
-    let undo = child_path(&dir, if name == "undo" { "undo-1" } else { "undo" });
-    let key = Zeroizing::new(crypto::random::<{ crypto::KEY }>()?);
-    keep_key(&id, &key[..])?;
+    let initial = s.lstat(&target).await?.attrs;
+    if !initial.is_regular()
+        || initial.size != confirmed.size
+        || initial.mtime.map(i64::from) != confirmed.modified
+        || initial.size.is_none_or(|n| n > MAX_ORIGINAL)
+    {
+        return Err("Цель изменилась или превышает предел отката 32 МиБ".into());
+    }
+    let mut receipt = Receipt {
+        host: job.host.clone(),
+        parent: parent.into(),
+        name: name.into(),
+        held: format!("original-{}", uuid::Uuid::new_v4()),
+        uid: initial.uid.ok_or("Неизвестный владелец")?,
+        gid: initial.gid.ok_or("Unknown group")?,
+        mode: initial.permissions.ok_or("Нет сведений о правах")? & 0o7777,
+        size: initial.size.unwrap(),
+        mtime: initial.mtime,
+        phase: Phase::Capturing,
+    };
+    let journal = Journal::create(job, &receipt)?;
+    let dir = child_path(parent, &format!("{PREFIX}{}", journal.id));
+    let held = child_path(&dir, &receipt.held);
     if let Err(e) = s
         .mkdir(
             &dir,
@@ -157,34 +369,24 @@ pub(super) async fn publish(
         )
         .await
     {
-        forget_key(&id)?;
+        // No capture request has been sent yet, even if the mkdir reply was lost.
+        journal.retire()?;
         return Err(e.into());
     }
-    let mut captured = false;
-    let mut changed = false;
-    let mut undo_created = false;
-    let mut original = Zeroizing::new(Vec::new());
-    let mut destination = None;
     let result: Result<()> = async {
-        let d = s.lstat(&dir).await?.attrs;
-        if !d.is_dir() || d.uid != Some(owner) || d.permissions.map(|p| p & 0o7777) != Some(0o700) {
-            return Err("Каталог замены не является приватным".into());
-        }
-        // OpenSSH's ordinary RENAME is exclusive. Never use posix-rename here.
+        private_dir(&s.lstat(&dir).await?.attrs, receipt.uid)?;
+        job.check()?;
         s.rename(&target, &held).await?;
-        captured = true;
         let old = s.lstat(&held).await?.attrs;
-        if !old.is_regular()
-            || old.uid != Some(owner)
-            || old.gid.is_none()
-            || old.size != confirmed.size
-            || old.mtime.map(i64::from) != confirmed.modified
-            || old.size.is_none_or(|n| n > MAX_ORIGINAL)
+        receipt.identity(&old)?;
+        if old.size != initial.size
+            || old.mtime != initial.mtime
+            || old.permissions != initial.permissions
         {
-            return Err("Цель изменилась или превышает предел отката 32 МиБ".into());
+            return Err("Целевой файл изменился".into());
         }
-        single_link(s, &dir, name).await?;
-        let handle = s
+        single_link(s, &dir, &receipt.held).await?;
+        let h = s
             .open(
                 &held,
                 OpenFlags::READ | OpenFlags::WRITE,
@@ -192,45 +394,22 @@ pub(super) async fn publish(
             )
             .await?
             .handle;
-        destination = Some(handle);
-        let h = destination.as_ref().unwrap();
-        let actual = s.fstat(h).await?.attrs;
-        if !actual.is_regular()
-            || actual.uid != old.uid
-            || actual.gid != old.gid
-            || actual.size != old.size
-            || actual.mtime != old.mtime
-        {
+        let actual = s.fstat(&h).await?.attrs;
+        receipt.identity(&actual)?;
+        if actual.size != initial.size || actual.mtime != initial.mtime {
             return Err("Целевой файл изменился".into());
         }
-        original = contents(s, h, old.size.unwrap()).await?;
-        let nonce = crypto::random::<{ crypto::NONCE }>()?;
-        let ciphertext = crypto::encrypt(&key[..], &nonce, id.as_bytes(), &original)?;
-        let backup = s
-            .open(
-                &undo,
-                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                FileAttributes {
-                    permissions: Some(0o600),
-                    ..Default::default()
-                },
-            )
-            .await?
-            .handle;
-        undo_created = true;
-        let mut envelope = nonce.to_vec();
-        envelope.extend(ciphertext);
-        write_bytes(s, &backup, &envelope).await?;
-        sync_file(s, &backup).await?;
-        s.close(backup).await?;
-        // Never set the mode from a snapshot. On Unix an unprivileged data
-        // write drops set-id bits in the kernel. Probe with unchanged data.
-        if actual.permissions.ok_or("Нет сведений о правах")? & 0o7000 != 0 {
-            if actual.permissions.unwrap() & 0o1000 != 0 || original.is_empty() {
+        let original = contents(s, &h, receipt.size).await?;
+        journal.save("original", &original)?;
+        receipt.phase = Phase::Writing;
+        journal.record(&receipt)?;
+        job.check()?;
+        if receipt.mode & 0o7000 != 0 {
+            if receipt.mode & 0o1000 != 0 || original.is_empty() {
                 return Err("Нельзя безопасно снять специальные биты".into());
             }
-            s.write(h, 0, vec![original[0]]).await?;
-            if s.fstat(h)
+            s.write(&h, 0, vec![original[0]]).await?;
+            if s.fstat(&h)
                 .await?
                 .attrs
                 .permissions
@@ -239,42 +418,178 @@ pub(super) async fn publish(
                 return Err("Сервер сохранил специальные биты".into());
             }
         }
-        changed = true;
-        let mut pos = 0;
-        while pos < size {
-            let data = block(s, &incoming, pos, size - pos).await?;
-            s.write(h, pos, data.to_vec()).await?;
-            pos += data.len() as u64;
-        }
-        finish_size(s, h, size).await?;
-        s.rename(&held, &target).await?;
-        captured = false;
-        Ok(())
-    }
-    .await;
-    let recovery: Result<()> = async {
-        if result.is_err() && captured {
-            if changed {
-                let h = destination.as_ref().ok_or("Нет дескриптора отката")?;
-                write_bytes(s, h, &original).await?;
-                finish_size(s, h, original.len() as u64).await?;
+        let digest = match source {
+            Source::Staged(input, digest) => {
+                let actual = s.fstat(input).await?.attrs;
+                if !actual.is_regular()
+                    || actual.size != Some(size)
+                    || actual.uid != Some(receipt.uid)
+                {
+                    return Err("Размер источника изменился".into());
+                }
+                copy_staged(s, input, &h, size, job, &target).await?;
+                digest
             }
-            s.rename(&held, &target).await?;
-        }
-        if let Some(h) = destination {
-            s.close(h).await?;
-        }
-        s.close(incoming).await?;
-        if undo_created {
-            s.remove(&undo).await?;
-        }
-        s.rmdir(&dir).await?;
-        forget_key(&id)?;
+            Source::Local(mut file) => {
+                let mut pos = 0;
+                let mut hash = Sha256::new();
+                let mut buf = Zeroizing::new(vec![0; BLOCK]);
+                let start = std::time::Instant::now();
+                let mut last_update = start;
+                loop {
+                    job.check()?;
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if n as u64 > size - pos {
+                        return Err("Размер источника изменился".into());
+                    }
+                    hash.update(&buf[..n]);
+                    s.write(&h, pos, buf[..n].to_vec()).await?;
+                    pos += n as u64;
+                    if pos == n as u64 || pos == size || last_update.elapsed().as_millis() > 150 {
+                        last_update = std::time::Instant::now();
+                        (job.notify)(Update::Progress {
+                            path: target.clone(),
+                            done: pos,
+                            total: size,
+                            speed: (pos as f64 / start.elapsed().as_secs_f64().max(0.001)) as u64,
+                        })?;
+                    }
+                }
+                if pos != size {
+                    return Err("Размер источника изменился".into());
+                }
+                hash.finalize().into()
+            }
+        };
+        finish_size(s, &h, size).await?;
+        receipt.identity(&s.fstat(&h).await?.attrs)?;
+        s.close(h).await?;
+        job.check()?;
+        receipt.phase = Phase::Publishing { digest, size };
+        journal.record(&receipt)?;
+        job.check()?;
+        s.rename(&held, &target).await?;
         Ok(())
     }
     .await;
-    if let Err(e) = recovery {
-        return Err(format!("Требуется проверка {dir}; ключ отката {SERVICE}/{id}: {e}").into());
+    if let Err(cause) = result {
+        // Use the durable record, also when a reply or directory sync was lost.
+        if let Err(e) = rollback(s, &dir, &journal).await {
+            let id = &journal.id;
+            let e = format!("{cause}. {e}");
+            return Err(
+                format!("Требуется проверка {dir}; ключ отката {SERVICE}/{id}: {e}").into(),
+            );
+        }
+        journal.retire()?;
+        return Err(cause);
     }
-    result
+    s.rmdir(&dir).await?;
+    journal.retire()
+}
+
+async fn verify_public(
+    s: &RawSftpSession,
+    path: &str,
+    receipt: &Receipt,
+    size: u64,
+    digest: &[u8; 32],
+) -> Result<()> {
+    let a = s.lstat(path).await?.attrs;
+    receipt.identity(&a)?;
+    if a.size != Some(size) {
+        return Err("Published file size changed".into());
+    }
+    let h = s
+        .open(path, OpenFlags::READ, FileAttributes::default())
+        .await?
+        .handle;
+    let mut hash = Sha256::new();
+    let mut pos = 0;
+    while pos < size {
+        let data = block(s, &h, pos, size - pos).await?;
+        pos += data.len() as u64;
+        hash.update(&data[..]);
+    }
+    s.close(h).await?;
+    if <[u8; 32]>::from(hash.finalize()) != *digest {
+        return Err("Published file differs from the recovery record".into());
+    }
+    Ok(())
+}
+
+async fn rollback(s: &RawSftpSession, dir: &str, journal: &Journal) -> Result<()> {
+    let mut receipt: Receipt = serde_json::from_slice(&journal.read("receipt", 65536)?)?;
+    private_dir(&s.lstat(dir).await?.attrs, receipt.uid)?;
+    let target = child_path(&receipt.parent, &receipt.name);
+    let held = child_path(dir, &receipt.held);
+    if attrs(s, &held).await?.is_some() {
+        if attrs(s, &target).await?.is_some() {
+            return Err(
+                "Preserve the newly occupied destination separately before retrying".into(),
+            );
+        }
+        if !matches!(receipt.phase, Phase::Capturing) {
+            let original = journal.read("original", MAX_ORIGINAL)?;
+            if original.len() as u64 != receipt.size {
+                return Err("Invalid recovery length".into());
+            }
+            let old = s.lstat(&held).await?.attrs;
+            receipt.identity(&old)?;
+            single_link(s, dir, &receipt.held).await?;
+            let h = s
+                .open(
+                    &held,
+                    OpenFlags::READ | OpenFlags::WRITE,
+                    FileAttributes::default(),
+                )
+                .await?
+                .handle;
+            let actual = s.fstat(&h).await?.attrs;
+            receipt.identity(&actual)?;
+            let intact = actual.size == Some(receipt.size)
+                && contents(s, &h, receipt.size).await?[..] == original[..];
+            if !intact {
+                if actual.permissions.is_none_or(|p| p & 0o7000 != 0) {
+                    return Err("Unsafe special permission bits during recovery".into());
+                }
+                write_bytes(s, &h, &original).await?;
+                finish_size(s, &h, receipt.size).await?;
+            }
+            s.close(h).await?;
+            receipt.phase = Phase::Publishing {
+                size: receipt.size,
+                digest: Sha256::digest(&*original).into(),
+            };
+            journal.record(&receipt)?;
+        }
+        // OpenSSH v3 ordinary rename is exclusive, including on a racing create.
+        s.rename(&held, &target).await?;
+    } else {
+        match &receipt.phase {
+            Phase::Publishing { size, digest } => {
+                verify_public(s, &target, &receipt, *size, digest).await?
+            }
+            Phase::Capturing if attrs(s, &target).await?.is_some() => (),
+            _ => return Err("Missing captured file. Recovery material retained".into()),
+        }
+    }
+    s.rmdir(dir).await?;
+    Ok(())
+}
+
+pub(super) async fn recover(server: &Remote, parent: &str, folder: &str, job: &Job) -> Result<()> {
+    let id = folder
+        .strip_prefix(PREFIX)
+        .ok_or("Select a Fernruf recovery directory")?;
+    let journal = Journal::open(job, id)?;
+    let receipt: Receipt = serde_json::from_slice(&journal.read("receipt", 65536)?)?;
+    if receipt.host != job.host || receipt.parent != parent {
+        return Err("Recovery belongs to a different host or directory".into());
+    }
+    rollback(&server.wire, &child_path(parent, folder), &journal).await?;
+    journal.retire()
 }

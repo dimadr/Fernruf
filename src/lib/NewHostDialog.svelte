@@ -61,12 +61,13 @@
       preview = '';
       return;
     }
+    let active = true;
     const timer = window.setTimeout(() => {
       void invoke<string>('ssh_host_preview', { entry })
-        .then(block => { preview = block; })
-        .catch(() => { preview = ''; });
+        .then(block => { if (active) preview = block; })
+        .catch(() => { if (active) preview = ''; });
     }, 150);
-    return () => window.clearTimeout(timer);
+    return () => { active = false; window.clearTimeout(timer); };
   });
 
   onMount(() => {

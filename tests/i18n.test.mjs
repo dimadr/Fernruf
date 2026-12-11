@@ -6,13 +6,24 @@ import { matchBackend } from '../src/lib/i18n/backend.ts';
 import { lockTimeouts, timeoutForm } from '../src/lib/app-lock.ts';
 
 const sources = new URL('../src-tauri/src/', import.meta.url);
-const files = readdirSync(sources).filter(name => name.endsWith('.rs'));
+const files = readdirSync(sources, { recursive: true })
+  .filter(name => name.endsWith('.rs') && name.split('/').at(-1) !== 'tests.rs');
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // String literals of the backend outside its tests.
 const literals = files.flatMap(name => {
   const lines = readFileSync(new URL(name, sources), 'utf8').split('\n');
-  const tests = lines.findIndex(line => /^\s*#\[cfg\((all\()?test/.test(line));
-  return lines.slice(0, tests < 0 ? lines.length : tests)
+  // Test-only blocks use a top-level cfg and an unindented closing brace.
+  let inTestItem = false;
+  return lines.filter((line, index) => {
+    if (inTestItem) {
+      if (line === '}') inTestItem = false;
+      return false;
+    }
+    if (!/^#\[cfg\((all\()?test/.test(line)) return true;
+    const declaration = lines.slice(index + 1).find(line => !line.startsWith('#['));
+    inTestItem = declaration?.endsWith('{') ?? false;
+    return false;
+  })
     .filter(line => !/^\s*\/\//.test(line))
     .flatMap(line => [...line.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(match => [name, match[1]]));
 });
@@ -41,7 +52,7 @@ test('all translations of a message use the same placeholders', () => {
 test('translations never embed a workstation path or an account', () => {
   for (const [key, values] of Object.entries(messages)) {
     for (const value of values) {
-      assert.ok(!/\/Users\/|\/home\/[a-z]|@[a-z0-9.-]+\.[a-z]{2,}/i.test(value), `${key}: ${value}`);
+      assert.ok(!/\/Users\/|\/home\/[a-z]|@[a-z0-9.-]+\.[a-z]{2,}/i.test(value.replaceAll('hardlink@openssh.com', '')), `${key}: ${value}`);
     }
   }
 });
@@ -75,12 +86,13 @@ test('backend messages with parameters are recognised and keep their values', ()
   assert.deepEqual(matchBackend('  No active terminal '), { key: 'backend.noTerminal', params: {} });
   assert.deepEqual(matchBackend('Неверный PIN. Следующая попытка через 5 с'),
     { key: 'backend.pinRetry', params: { detail: '5', detail2: undefined } });
-  assert.deepEqual(matchBackend('/Users/a/.ssh/config: символическая ссылка'),
-    { key: 'backend.bEntrySymlink', params: { detail: '/Users/a/.ssh/config', detail2: undefined } });
-  // The more specific rollback report wins over the plain write failure.
-  const two = matchBackend('Нет прав. Откат неполный: /tmp/x');
-  assert.equal(two.key, 'backend.bRollbackIncomplete');
-  assert.deepEqual([two.params.detail, two.params.detail2], ['Нет прав', '/tmp/x']);
+  assert.deepEqual(matchBackend('Требуется подтверждение перезаписи: /tmp/config'),
+    { key: 'backend.bOverwriteRequired', params: { detail: '/tmp/config', detail2: undefined } });
+  assert.deepEqual(matchBackend('Нет прав. Изменения откатаны'),
+    { key: 'backend.bRolledBack', params: { detail: 'Нет прав', detail2: undefined } });
+  const recovery = matchBackend('Требуется проверка /tmp/sftp; ключ отката service/id: lost connection');
+  assert.equal(recovery.key, 'backend.sftpUndoRequired');
+  assert.deepEqual(recovery.params, { detail: '/tmp/sftp', detail2: 'service', detail3: 'id', detail4: 'lost connection' });
   assert.deepEqual(matchBackend('Touch ID недоступен'), { key: 'backend.touchMissing', params: {} });
   assert.deepEqual(matchBackend('Touch ID недоступен: LAError -128'),
     { key: 'backend.touchUnavailable', params: { detail: 'LAError -128', detail2: undefined } });

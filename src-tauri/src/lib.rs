@@ -87,6 +87,7 @@ pub fn run() {
     builder
         .setup(|app| {
             let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
+            app.manage(applock::AppLock::new(data_dir.as_deref())?);
             app.manage(history::History::new(data_dir.clone()));
             #[cfg(unix)]
             app.manage(sync::Service::at(data_dir));
@@ -94,7 +95,6 @@ pub fn run() {
             app.manage(backup::Backup::default());
             #[cfg(unix)]
             app.manage(host_setup::Confirmations::default());
-            app.manage(applock::AppLock::new());
             check_pending_restore(app.handle());
             applock::spawn_watcher(app.handle().clone());
             if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), app.path().app_data_dir()) {
@@ -178,6 +178,8 @@ pub fn run() {
             sync::sync_resolve_conflict,
             #[cfg(unix)]
             backup::backup_export,
+            #[cfg(unix)]
+            backup::transaction::backup_reconcile,
             #[cfg(unix)]
             backup::backup_preview,
             #[cfg(unix)]

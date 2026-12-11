@@ -77,7 +77,7 @@ export function failure(error: unknown): string {
     if (cause) return sshErrorText(cause, detail ?? '', kind => t(('sshError.' + kind) as MessageKey));
     const key = ('newhost.error.' + code) as MessageKey;
     const known = key in messages;
-    return known ? t(key, { detail: detail ?? '' }) : t('newhost.error.internal', { detail: detail ?? code });
+    return known ? t(key, { detail: backend(detail ?? '') }) : t('newhost.error.internal', { detail: backend(detail ?? code) });
   }
   return backend(String(error));
 }

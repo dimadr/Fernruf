@@ -178,7 +178,7 @@ impl Journal {
         match self.state {
             State::Conflict => {
                 return Err(error(format!(
-                    "Restore conflict ({}): {}",
+                    "Restore conflict ({}): {}. Open Settings → Backup → Recover SSH files.",
                     self.id,
                     self.reason.as_deref().unwrap_or("manual recovery required")
                 )));
@@ -227,6 +227,108 @@ impl Journal {
         self.save(root, key)?;
         self.cleanup(root, key)
     }
+}
+// Explicit reconciliation. A conflict never enables SSH by itself. Keep both
+// the encrypted journal and the private inodes for inspection, even on success.
+fn reconcile(home: &Dir, root: &Dir, key: &Key) -> Result<()> {
+    let journal = Journal::load(root, key)?;
+    require(
+        journal.state == State::Conflict,
+        "Restore is not in conflict",
+    )?;
+    let stage = root.dir(&journal.id)?;
+    stage.private()?;
+    let live_stamp = |entry: &Entry| -> Result<Option<Stamp>> {
+        let Some((parent, name)) = optional(home.parent(&entry.path, false))? else {
+            require(
+                entry.parent.is_none(),
+                "Restore destination directory is missing",
+            )?;
+            return Ok(None);
+        };
+        require(
+            entry.parent.is_none_or(|id| parent.id().ok() == Some(id)),
+            "Restore destination directory changed",
+        )?;
+        stamp(&parent, &name)
+    };
+    let complete = |incoming: bool| -> Result<bool> {
+        for entry in &journal.files {
+            let expected = if incoming {
+                &entry.incoming
+            } else {
+                &entry.original
+            };
+            if incoming && expected.is_none() || !matches(expected, &live_stamp(entry)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    if !complete(true)? {
+        for (i, entry) in journal.files.iter().enumerate().rev() {
+            let live = live_stamp(entry)?;
+            if matches(&entry.original, &live) {
+                continue;
+            }
+            let (parent, name) = target(home, entry)?;
+            let slot = stage_file(i);
+            let held = stamp(&stage, &slot)?;
+            if !matches(&entry.original, &held)
+                || live.is_some() && !matches(&entry.incoming, &live)
+            {
+                return Err(error(format!(
+                    "SSH remains blocked. Preserve external edits at {} separately. Restore the recorded original inode or leave its name free if the original is in {}/{}/{}. Then retry in Settings.",
+                    entry.path, ROOT, journal.id, slot
+                )));
+            }
+            if live.is_none() {
+                stage.publish(&slot, &parent, &name, false)?;
+            } else {
+                journal.rollback_one(home, &stage, i)?;
+            }
+        }
+        require(complete(false)?, "Original SSH files could not be verified")?;
+    }
+    root.publish(HEAD, root, &format!("resolved-{}", journal.id), false)
+}
+
+#[tauri::command]
+pub(crate) async fn backup_reconcile(app: tauri::AppHandle) -> std::result::Result<(), String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let lock = app.state::<crate::applock::AppLock>();
+        let epoch = lock.with_unlocked_epoch(Ok)?;
+        let path = super::home()?;
+        let home = Dir::home(&path).map_err(|e| e.to_string())?;
+        let Some(root) = optional(home.dir(ROOT)).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        root.private()
+            .and_then(|_| root.lock(true))
+            .map_err(|e| e.to_string())?;
+        if optional(root.file(HEAD))
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let key = journal::key(false).map_err(|e| e.to_string())?;
+        let mut journal = Journal::load(&root, &key).map_err(|e| e.to_string())?;
+        lock.with_unlocked_epoch(|current| {
+            if current != epoch {
+                return Err("Приложение заблокировано".into());
+            }
+            if journal.state == State::Conflict {
+                reconcile(&home, &root, &key)
+            } else {
+                journal.recover(&home, &root, &key)
+            }
+            .map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 fn recover_locked(home: &Dir, root: &Dir) -> Result<()> {
     if optional(root.file(HEAD))?.is_some() {
@@ -402,6 +504,10 @@ pub(super) fn restore(
                 j.save(&root, &key)?;
                 let slot = stage_file(i);
                 stage.publish(&slot, &dir, &name, exchange)?;
+                #[cfg(test)]
+                if i == 1 {
+                    crash_tests::cut("published");
+                }
                 let e = &j.files[i];
                 let (live, held) = inspect(&home, &stage, e, i)?;
                 if !matches(&e.original, &held) && exchange && matches(&e.incoming, &live) {
@@ -445,7 +551,99 @@ pub(super) fn restore(
                 Err(error(format!("{cause}. Изменения откатаны")))
             };
         }
+        #[cfg(test)]
+        crash_tests::cut("committed");
         j.cleanup(&root, &key)
     })()
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+    use std::{fs, os::unix::process::ExitStatusExt, process::Command};
+
+    pub(super) fn cut(point: &str) {
+        if std::env::var("FERNRUF_TEST_RESTORE_CUT").as_deref() == Ok(point) {
+            unsafe {
+                nix::libc::raise(nix::libc::SIGKILL);
+            }
+            panic!("SIGKILL failed");
+        }
+    }
+
+    fn scenario(name: &str, point: &str, conflict: bool) {
+        if let Some(path) = std::env::var_os("FERNRUF_TEST_RESTORE_CHILD") {
+            let path = Path::new(&path);
+            if std::env::var_os("FERNRUF_TEST_RESTORE_CUT").is_some() {
+                let files =
+                    ["a", "b"].map(|n| Input::new(format!(".ssh/{n}"), b"new", 0o600, true));
+                restore(path, &files, None, |_| false).unwrap();
+                panic!("process reached end without crash");
+            }
+            let home = Dir::home(path).unwrap();
+            let root = store(&home).unwrap();
+            root.lock(true).unwrap();
+            if conflict {
+                fs::write(path.join("editor"), b"external").unwrap();
+                fs::rename(path.join("editor"), path.join(".ssh/b")).unwrap();
+                assert!(recover_locked(&home, &root).is_err());
+                let key = journal::key(false).unwrap();
+                assert!(reconcile(&home, &root, &key).is_err());
+                assert!(root.file(HEAD).is_ok());
+                assert_eq!(fs::read(path.join(".ssh/b")).unwrap(), b"external");
+                fs::rename(path.join(".ssh/b"), path.join("saved-external")).unwrap();
+                reconcile(&home, &root, &key).unwrap();
+                assert_eq!(fs::read(path.join("saved-external")).unwrap(), b"external");
+            } else {
+                recover_locked(&home, &root).unwrap();
+            }
+            assert!(optional(root.file(HEAD)).unwrap().is_none());
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("fernruf-crash-{}", Uuid::new_v4()));
+        fs::create_dir_all(path.join(".ssh")).unwrap();
+        for n in ["a", "b"] {
+            fs::write(path.join(".ssh").join(n), b"old").unwrap();
+        }
+        let child = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                &format!("backup::transaction::crash_tests::{name}"),
+            ])
+            .env("FERNRUF_TEST_RESTORE_CHILD", &path);
+            cmd
+        };
+        let killed = child()
+            .env("FERNRUF_TEST_RESTORE_CUT", point)
+            .output()
+            .unwrap();
+        assert_eq!(
+            killed.status.signal(),
+            Some(nix::libc::SIGKILL),
+            "{killed:?}"
+        );
+        let restarted = child().output().unwrap();
+        assert!(restarted.status.success(), "{restarted:?}");
+        for n in ["a", "b"] {
+            assert_eq!(
+                fs::read(path.join(".ssh").join(n)).unwrap(),
+                if point == "committed" { b"new" } else { b"old" }
+            );
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn killed_after_exchange() {
+        scenario("killed_after_exchange", "published", false);
+    }
+    #[test]
+    fn killed_after_commit() {
+        scenario("killed_after_commit", "committed", false);
+    }
+    #[test]
+    fn conflicting_editor_after_crash() {
+        scenario("conflicting_editor_after_crash", "published", true);
+    }
 }
