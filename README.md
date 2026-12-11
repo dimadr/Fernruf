@@ -13,7 +13,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.5** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. Public download is pending. Windows and Linux are planned.
 
 ## Why Fernruf?
 
@@ -24,7 +24,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.8.0
+## Features
 
 | Component | Capabilities |
 | --- | --- |
@@ -47,7 +47,15 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key, a new Ed25519 key from the system `ssh-keygen` or password authentication; config preview, backup before appending and a connection test |
 | Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
 
-Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Terminal splitting and workspaces are planned for 0.8.
+Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files.
+
+### Changes in 0.8.5
+
+- Recovery for interrupted historical SSH restores and SFTP uploads.
+- Safer SSH configuration publication and retention of the ten latest Fernruf-created configuration backups.
+- App Lock retry delays persist across restarts.
+- Workspace, synchronization and translation fixes; updated dependencies.
+- Minimum macOS 13.0; Apple Silicon build verified. See the [changelog](CHANGELOG.md).
 
 ### Changes in 0.8.3
 
@@ -82,7 +90,7 @@ Synchronization is disabled by default. Choose a configured SSH alias for the SF
 
 App Lock is optional and stored only on this Mac. The Keychain holds a random salt and an Argon2id verifier, never the PIN itself; Touch ID is evaluated through macOS LocalAuthentication. The Rust backend owns the lock state and rejects sensitive commands while locked, including terminal input, new SFTP operations, key unlocking, synchronization and backup. Locking clears cached synchronization and backup secrets, clears terminal buffers, and stops Fernruf’s terminal processes and their SSH port forwards. Workspaces and layouts remain available for manual terminal launch after unlocking. SFTP transfers already in progress continue. If Keychain cannot be read, App Lock stays locked and offers a retry. The PIN verifier is excluded from synchronization and from `.fernbackup` archives. A forgotten PIN cannot be recovered from the application; remove the `com.dimadr.sshmanager.applock` item in Keychain Access to disable the lock.
 
-Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. The application is still under development and has not completed its final independent audit.
+Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. Targeted regression checks have passed; full regression and cross-version macOS testing have not been completed.
 
 ## How Fernruf fits among SSH tools
 
@@ -123,7 +131,9 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The macOS package requires macOS 13 or later on Apple Silicon. Local packages contain an ad-hoc signed APP by default. Developer ID signing, notarization and installation validation are pending. Linux packaging is planned for 0.9.
+The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.5 DMG has been built and verified; public distribution is pending. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
+
+**SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
 
 To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
 
@@ -177,5 +187,9 @@ Offline backup/import is a separate, explicit operation; it does not change the 
 The project is intended to be free and open source. The package metadata currently declares MIT, but a standalone license text has not yet been committed. The maintainer will finalize the distribution terms before the public release.
 
 Fernruf is pre-release software. Keep independent backups and evaluate it before using it with critical infrastructure.
+
+Third-party dependency license inventory: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+
+Project website: [Fernruf](https://dimadr.github.io/fernruf-site/).
 
 Maintainer: [dimadr](https://github.com/dimadr).
