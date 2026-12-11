@@ -164,6 +164,13 @@ fn start(
 fn spawn_piped(mut command: Command) -> io::Result<Child> {
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    {
+        // The GUI owns no console; without CREATE_NO_WINDOW every helper
+        // process (ssh.exe and friends) would allocate its own console and
+        // flash a window in front of the app.
+        command.creation_flags(0x0800_0000);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

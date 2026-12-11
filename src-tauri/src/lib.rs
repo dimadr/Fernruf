@@ -74,7 +74,6 @@ pub fn run() {
             #[cfg(unix)]
             app.manage(sync::Service::at(data_dir));
             app.manage(backup::Backup::default());
-            #[cfg(unix)]
             app.manage(host_setup::Confirmations::default());
             app.manage(applock::AppLock::new());
             applock::spawn_watcher(app.handle().clone());
