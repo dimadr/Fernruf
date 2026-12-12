@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.6 RC · 2026-12-12
+
+- SFTP now checks the identity of the destination before replacing it during a rename on supported OpenSSH servers. Interrupted transfers retain recovery information.
+- Backup distinguishes committed imports from pending cleanup and reports unconfirmed writes. Changing the archive clears the preview, selected files and overwrite approvals.
+- Sync separates recovery records by effective SSH destination and invalidates stale passphrase operations.
+- Updated App Lock, SSH confirmation handling and child process cleanup. Exited terminals release their session slots.
+- macOS packaging checks the APP against its build receipt and source files.
+
+### Native checks still pending on macOS
+
+- AST-01 — Restore from the main WebView, denial in a second window and denial under App Lock.
+- AST-10 — Switch archives by typing, pasting and using the file picker. Verify consent reset and retry without a second import.
+- R-02 — Reload the WebView between TOFU steps and quit while the key generator is running.
+
 ## 0.8.5 · 2026-12-11
 
 - Added recovery for interrupted SSH restores and SFTP uploads. SFTP maintains the destination inode and its access controls. During replacement the destination name is temporarily unavailable.

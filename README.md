@@ -12,12 +12,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.5-477a68)
+![Version](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. The release candidate is available for download. Windows and Linux are planned.
+> **v0.8.6 RC** — Apple Silicon (ARM64), macOS 13 or later. [Changes and pending native checks](CHANGELOG.md).
 
 ## Screenshot
 

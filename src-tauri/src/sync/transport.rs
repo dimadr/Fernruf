@@ -699,6 +699,15 @@ impl Transport {
 
     // Only the device which durably recorded this random marker can recover
     // its previous operation. Its local process lock is held throughout recovery.
+    pub async fn owns_recovery(&self, path: &str, token: &str) -> Result<bool, String> {
+        let lock = RemoteLock::new(path, token)?;
+        Ok(matches!(
+            self.owner(&lock).await?,
+            LockOwner::Current | LockOwner::Legacy
+        ) || self.owner_file(&lock.acquire_stage, &lock.owner).await?
+            || self.retired_marker(&lock).await?)
+    }
+
     pub async fn recover_lock(&mut self, path: &str, token: &str) -> Result<(), String> {
         self.release_lock(path, token).await
     }

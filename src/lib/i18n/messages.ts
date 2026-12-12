@@ -291,6 +291,7 @@ export const messages = {
   'settings.keepWorkspaces': ['Сохранить текущую компоновку', 'Keep current layout', 'Aktuelles Layout behalten', '保留当前布局'],
   'settings.noConflicts': ['Конфликтов нет.', 'No conflicts.', 'Keine Konflikte.', '没有冲突。'],
   'settings.recoverSsh': ['Восстановить файлы SSH', 'Recover SSH files', 'SSH-Dateien wiederherstellen', '恢复 SSH 文件'],
+  'settings.cleanupPending': ['Файлы записаны. Завершите восстановление SSH после закрытия редакторов.', 'Files committed. Complete SSH recovery after closing editors.', 'Dateien gespeichert. Nach dem Schließen der Editoren die SSH-Wiederherstellung abschließen.'],
   'settings.recoveryDone': ['Восстановление завершено. SSH доступен.', 'Recovery complete. SSH is available.', 'Wiederherstellung abgeschlossen. SSH ist verfügbar.', '恢复完成。SSH 已可用。'],
   'settings.backup': ['Резервная копия', 'Backup', 'Sicherung', '备份'],
   'settings.backupHint': ['Зашифрованный файл .fernbackup с профилями, настройками и рабочими пространствами.', 'An encrypted .fernbackup file with profiles, settings and workspaces.', 'Eine verschlüsselte .fernbackup-Datei mit Profilen, Einstellungen und Arbeitsbereichen.', '包含配置文件、设置和工作区的加密 .fernbackup 文件。'],

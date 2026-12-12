@@ -14,7 +14,7 @@
   const byteUnits = $derived(t('unit.bytes').split('|'));
   const other = (side: Side): Side => side === 'local' ? 'remote' : 'local';
 
-  type Listing = { path: string; entries: Entry[] };
+  type Listing = { path: string; entries: Entry[]; warning?: string | null };
   type Pane = Listing & {
     address: string; selection: string[]; sort: Sort; desc: boolean; hidden: boolean; error: string;
   };
@@ -90,7 +90,7 @@
     try {
       const result = await run(side, path, { type: 'list' });
       if (disposed || !result) return;
-      Object.assign(panel, result, { address: result.path, selection: [], error: '' });
+      Object.assign(panel, result, { address: result.path, selection: [], error: result.warning ?? '' });
     } catch (e) {
       if (!disposed) {
         panel.error = String(e);

@@ -158,6 +158,7 @@ pub(super) enum Verified {
 }
 
 pub(super) struct Pending {
+    document: ssh_runner::Document,
     candidate: Candidate,
     issued: Instant,
     epoch: u64,
@@ -175,6 +176,7 @@ impl Confirmations {
     pub(super) fn report(
         &self,
         checked: Verified,
+        document: &ssh_runner::Document,
         epoch: u64,
         now: Instant,
     ) -> Result<TestReport, Failure> {
@@ -183,8 +185,9 @@ impl Confirmations {
             Verified::Unknown(candidate) => candidate,
         };
         let mut pending = self.0.lock().map_err(|_| stale())?;
+        document.check().map_err(|_| stale())?;
         pending.retain(|_, entry| {
-            entry.epoch == epoch
+            entry.document.check().is_ok() && entry.epoch == epoch
                 && now.saturating_duration_since(entry.issued) < TTL
                 && entry.candidate.route.alias != candidate.route.alias
         });
@@ -202,6 +205,7 @@ impl Confirmations {
         pending.insert(
             token,
             Pending {
+                document: document.clone(),
                 candidate,
                 issued: now,
                 epoch,
@@ -230,7 +234,22 @@ impl Confirmations {
         Ok(entry)
     }
 
-    pub(super) fn commit(
+    pub(super) fn accept(
+        &self,
+        home: &Path,
+        pending: Pending,
+        checked: Checked,
+        lock: &crate::applock::AppLock,
+        doc: &ssh_runner::Document,
+    ) -> Result<PathBuf, Failure> {
+        self.commit_checked(home, pending, checked, || {
+            doc.check().map_err(|_| stale())?;
+            super::unlocked(lock, |epoch| Ok((epoch, Instant::now())))
+        })
+    }
+
+    #[cfg(test)]
+    fn commit(
         &self,
         home: &Path,
         pending: Pending,
@@ -238,23 +257,37 @@ impl Confirmations {
         epoch: u64,
         now: Instant,
     ) -> Result<PathBuf, Failure> {
-        // Keep a newly issued confirmation from racing the write, and check
-        // time and lock generation again after the network round trip.
-        let entries = self.0.lock().map_err(|_| stale())?;
-        pending.check(epoch, now)?;
-        if entries.values().any(|entry| {
-            entry.epoch == epoch
-                && now.saturating_duration_since(entry.issued) < TTL
-                && entry.candidate.route.alias == pending.candidate.route.alias
-        }) {
-            return Err(stale());
-        }
-        append(home, &checked)
+        self.commit_checked(home, pending, checked, || Ok((epoch, now)))
+    }
+
+    fn commit_checked(
+        &self,
+        home: &Path,
+        pending: Pending,
+        checked: Checked,
+        epoch: impl Fn() -> Result<(u64, Instant), Failure>,
+    ) -> Result<PathBuf, Failure> {
+        let validate = || {
+            let (current, now) = epoch()?;
+            pending.check(current, now)?;
+            let entries = self.0.lock().map_err(|_| stale())?;
+            if entries.values().any(|e| {
+                e.epoch == current
+                    && now.saturating_duration_since(e.issued) < TTL
+                    && e.candidate.route.alias == pending.candidate.route.alias
+            }) {
+                return Err(stale());
+            }
+            Ok(())
+        };
+        validate()?;
+        append_checked(home, &checked, validate)
     }
 }
 
 impl Pending {
     fn check(&self, epoch: u64, now: Instant) -> Result<(), Failure> {
+        self.document.check().map_err(|_| stale())?;
         if self.epoch != epoch || now.saturating_duration_since(self.issued) >= TTL {
             return Err(stale());
         }
@@ -262,17 +295,17 @@ impl Pending {
     }
 }
 
-#[derive(Default)]
 pub(super) struct OpenSsh {
+    pub(super) document: ssh_runner::Document,
     // The test fixture supplies its own OpenSSH config. The app uses system defaults.
-    config: Option<PathBuf>,
-}
-
-fn run(command: Command) -> Result<Output, String> {
-    tauri::async_runtime::block_on(ssh_runner::bounded(command, SSH_TIMEOUT))
+    pub(super) config: Option<PathBuf>,
 }
 
 impl OpenSsh {
+    fn run(&self, command: Command) -> Result<Output, String> {
+        tauri::async_runtime::block_on(ssh_runner::bounded_in(&self.document, command, SSH_TIMEOUT))
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new("/usr/bin/ssh");
         command.env("LC_ALL", "C");
@@ -289,11 +322,13 @@ impl OpenSsh {
     ) -> Result<String, Failure> {
         let mut command = self.command();
         command.args(["-G"]).args(options).arg("--").arg(alias);
-        Self::read_effective(command)
+        self.read_effective(command)
     }
 
-    fn read_effective(command: Command) -> Result<String, Failure> {
-        let output = run(command).map_err(|detail| ssh_failure(detail.clone(), &detail))?;
+    fn read_effective(&self, command: Command) -> Result<String, Failure> {
+        let output = self
+            .run(command)
+            .map_err(|detail| ssh_failure(detail.clone(), &detail))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(ssh_failure(first_message(&stderr).unwrap_or_default(), &stderr));
@@ -482,9 +517,9 @@ impl OpenSsh {
         }
         let paths = trust.as_ref().map(|(_, paths)| paths.as_str());
         let probe =
-            Self::read_effective(self.probe(&route.alias, None, paths, authenticate, true, None))?;
+            self.read_effective(self.probe(&route.alias, None, paths, authenticate, true, None))?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, None, paths, authenticate, false, trace))
+        self.run(self.probe(&route.alias, None, paths, authenticate, false, trace))
             .map_err(|detail| ssh_failure(detail.clone(), &detail))
     }
 
@@ -565,7 +600,7 @@ impl OpenSsh {
         if !route.accepts_destination(&destination) {
             return Err(unverified("UserKnownHostsFile"));
         }
-        if existing_host(&destination, &name)? {
+        if existing_host(self, &destination, &name)? {
             return Ok(Verified::Report(TestReport::status("changed", None)));
         }
         let key = self.observe(&route)?;
@@ -586,9 +621,10 @@ impl OpenSsh {
         let path = temporary.0.join("known_hosts");
         // OpenSSH can record the negotiated final key here. This is a private,
         // disposable trust store, with authentication and forwarding disabled.
-        let probe = Self::read_effective(self.probe(&route.alias, Some(&path), None, false, true, None))?;
+        let probe =
+            self.read_effective(self.probe(&route.alias, Some(&path), None, false, true, None))?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, Some(&path), None, false, false, None))
+        self.run(self.probe(&route.alias, Some(&path), None, false, false, None))
             .map_err(|detail| ssh_failure(detail.clone(), &detail))?;
         let recorded = super::read_small(&path).map_err(|_| unverified(route.lookup()))?;
         let line = recorded.trim();
@@ -609,12 +645,12 @@ impl OpenSsh {
         }
         let mut lookup = Command::new("/usr/bin/ssh-keygen");
         lookup.args(["-F", &route.lookup(), "-f"]).arg(&path);
-        if !run(lookup).map_err(unverified)?.status.success() {
+        if !self.run(lookup).map_err(unverified)?.status.success() {
             return Err(unverified(route.lookup()));
         }
         let mut print = Command::new("/usr/bin/ssh-keygen");
         print.args(["-E", "sha256", "-l", "-f"]).arg(&path);
-        let output = run(print).map_err(unverified)?;
+        let output = self.run(print).map_err(unverified)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let fingerprint = text
             .split_whitespace()
@@ -804,7 +840,7 @@ fn read_destination(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
     }
 }
 
-fn existing_host(path: &Path, lookup: &str) -> Result<bool, Failure> {
+fn existing_host(ssh: &OpenSsh, path: &Path, lookup: &str) -> Result<bool, Failure> {
     if read_destination(path)?.is_none() {
         return Ok(false);
     }
@@ -813,7 +849,7 @@ fn existing_host(path: &Path, lookup: &str) -> Result<bool, Failure> {
         .args(["-F", lookup, "-f"])
         .arg(path)
         .env("LC_ALL", "C");
-    let output = run(command).map_err(known_hosts_error)?;
+    let output = ssh.run(command).map_err(known_hosts_error)?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) if output.stderr.is_empty() => Ok(false),
@@ -825,7 +861,21 @@ fn known_hosts_error(error: impl std::fmt::Display) -> Failure {
     Failure::new("known_hosts", error.to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILE_GATE: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 fn append(home: &Path, checked: &Checked) -> Result<PathBuf, Failure> {
+    append_checked(home, checked, || Ok(()))
+}
+
+fn append_checked(
+    home: &Path,
+    checked: &Checked,
+    validate: impl Fn() -> Result<(), Failure>,
+) -> Result<PathBuf, Failure> {
     let path = ssh_dir(home, true)?.join("known_hosts");
     if path != checked.candidate.destination {
         return Err(stale());
@@ -844,13 +894,37 @@ fn append(home: &Path, checked: &Checked) -> Result<PathBuf, Failure> {
         "\n"
     };
     let addition = format!("{separator}{}\n", checked.candidate.key.line);
+    #[cfg(test)]
+    if let Some(gate) = FILE_GATE.take() {
+        gate.wait();
+        gate.wait();
+    }
+    if actual.len().saturating_add(addition.len()) as u64 > MAX_KNOWN_HOSTS {
+        return Err(known_hosts_error("known_hosts exceeds the size limit"));
+    }
     file.seek(SeekFrom::End(0)).map_err(known_hosts_error)?;
-    if let Err(error) = file
+    // Only the nonblocking file lock spans IO. Recheck after any delay,
+    // including the flush, while this writer still owns the file.
+    validate()?;
+    let result = file
         .write_all(addition.as_bytes())
         .and_then(|_| file.sync_all())
-    {
-        let _ = file.set_len(actual.len() as u64);
-        return Err(known_hosts_error(error));
+        .map_err(known_hosts_error)
+        .and_then(|_| validate());
+    if let Err(error) = result {
+        file.rewind().map_err(known_hosts_error)?;
+        let observed = read_contents(&mut file).map_err(known_hosts_error)?;
+        if let Some(tail) = observed.strip_prefix(&actual[..]) {
+            if addition.as_bytes().starts_with(tail) {
+                file.set_len(actual.len() as u64)
+                    .and_then(|_| file.sync_all())
+                    .map_err(known_hosts_error)?;
+                return Err(error);
+            }
+        }
+        return Err(known_hosts_error(
+            "Concurrent change to known_hosts during rollback",
+        ));
     }
     Ok(path)
 }

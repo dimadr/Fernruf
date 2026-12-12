@@ -12,12 +12,12 @@ macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 
 [English](README.md) · [Русский](README.ru.md) · [安全性](SECURITY.md) · [加密同步](SYNC.md) · [更新日志](CHANGELOG.md) · [发行版本](https://github.com/dimadr/Fernruf/releases)
 
-![版本](https://img.shields.io/badge/version-0.8.5-477a68)
+![版本](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
 ![状态](https://img.shields.io/badge/status-pre--release-777777)
 ![平台](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.5** — 支持 Apple Silicon (ARM64) 和 macOS 13 或更高版本。macOS 构建版本已通过针对性回归测试和构建产物验证。候选发行版现已开放下载。Windows 和 Linux 支持正在规划中。
+> **v0.8.6 RC** — 支持 Apple Silicon (ARM64) 和 macOS 13 或更高版本。[变更和待完成的原生验证](CHANGELOG.md)。
 
 ## 界面截图
 

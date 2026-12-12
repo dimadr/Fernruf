@@ -524,24 +524,17 @@ impl AppLock {
 
     pub fn disable(&self, current_pin: &str, now: Instant) -> Result<LockStatus, String> {
         let _operation = self.credential_operation()?;
-        let (record, epoch) = self.verified_pin(current_pin, now)?;
+        let (_, epoch) = self.verified_pin(current_pin, now)?;
         self.check_epoch(epoch)?;
+        // A verified, epoch-checked request owns this mutation under credentials_gate.
+        // Deletion is the single durable commit. Locks arriving during the call
+        // revoke the old epoch but must never trigger a fallible compensating create.
         self.store.delete()?;
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.lock_epoch == epoch {
-                inner.credentials = Ok(None);
-                inner.mark_unlocked(now);
-                return Ok(inner.status(now, inner.biometric_available));
-            }
-        }
-        // A lock arrived while the authorized deletion was in flight. Restore
-        // the challenge and leave the current epoch locked.
-        self.store.create(&record)?;
         let mut inner = self.inner.lock().unwrap();
-        inner.credentials = Ok(Some(record));
+        inner.credentials = Ok(None);
         inner.retry_after = None;
-        Err("Приложение заблокировано".into())
+        inner.mark_unlocked(now);
+        Ok(inner.status(now, inner.biometric_available))
     }
 
     fn enter_lock(
@@ -866,7 +859,7 @@ pub async fn applock_lock(app: AppHandle) -> Result<LockStatus, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct MemoryStore(Mutex<Option<Record>>);
@@ -900,7 +893,16 @@ mod tests {
         }
     }
 
-    fn app() -> AppLock {
+    pub(crate) fn lock(app: &AppLock, source: usize) {
+        let at = Instant::now() + Duration::from_secs(1800);
+        app.enter_lock(
+            [LockSource::Manual, LockSource::System, LockSource::Idle][source],
+            at,
+            || {},
+        )
+        .unwrap();
+    }
+    pub(crate) fn app() -> AppLock {
         AppLock::from_parts(
             Box::new(MemoryStore(Mutex::new(None))),
             Arc::new(NoBiometrics),
@@ -1177,6 +1179,59 @@ mod tests {
     fn retry_delay_grows_and_stays_bounded() {
         let delays: Vec<_> = (1..=12).map(|n| retry_delay(n).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 15, 30, 60, 120, 300, 300, 300, 300]);
+    }
+
+    #[test]
+    fn astra_pin_disable_commit() {
+        use std::sync::Barrier;
+        struct Delayed(Arc<Mutex<StoreState>>, Arc<Barrier>);
+        impl RecordStore for Delayed {
+            fn load(&self) -> Result<Option<Record>, String> {
+                FaultyStore(self.0.clone()).load()
+            }
+            fn save(&self, r: &Record) -> Result<(), String> {
+                FaultyStore(self.0.clone()).save(r)
+            }
+            fn create(&self, _: &Record) -> Result<(), String> {
+                Err("recreate refused".into())
+            }
+            fn delete(&self) -> Result<(), String> {
+                self.1.wait();
+                self.1.wait();
+                FaultyStore(self.0.clone()).delete()
+            }
+        }
+        for fail in [true, false] {
+            let now = Instant::now();
+            let shared = Arc::new(Mutex::new(StoreState {
+                record: Some(new_record("123456", 60, false).unwrap()),
+                ..Default::default()
+            }));
+            let barrier = Arc::new(Barrier::new(2));
+            let restart = || {
+                AppLock::from_parts(
+                    Box::new(FaultyStore(shared.clone())),
+                    Arc::new(NoBiometrics),
+                )
+            };
+            let lock = AppLock::from_parts(
+                Box::new(Delayed(shared.clone(), barrier.clone())),
+                Arc::new(NoBiometrics),
+            );
+            lock.unlock("123456", now).unwrap();
+            std::thread::scope(|s| {
+                let w = s.spawn(|| lock.disable("123456", now));
+                barrier.wait();
+                lock.enter_lock(LockSource::System, now, || {}).unwrap();
+                assert!(restart().status(now).locked);
+                shared.lock().unwrap().fail_write = fail;
+                barrier.wait();
+                let result = w.join().unwrap();
+                assert_eq!(result.is_err(), fail);
+                assert_eq!(restart().status(now).locked, fail);
+                assert_eq!(lock.status(now).locked, fail);
+            });
+        }
     }
 
     #[test]

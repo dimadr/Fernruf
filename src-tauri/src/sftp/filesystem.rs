@@ -8,7 +8,7 @@ use nix::{
 };
 use russh_sftp::{
     client::{RawSftpSession, error::Error},
-    protocol::{FileAttributes, Packet, StatusCode},
+    protocol::{FileAttributes, StatusCode},
 };
 use serde::Serialize;
 use std::{
@@ -68,9 +68,9 @@ impl Entry {
 
 #[derive(Clone)]
 pub struct Remote {
+    pub checked_rename: bool,
     pub copy_data: bool,
     pub wire: Arc<RawSftpSession>,
-    pub replace: bool,
 }
 
 #[derive(Clone)]
@@ -313,38 +313,18 @@ impl Directory {
         }
         Ok(())
     }
-    pub async fn rename(&self, from: &str, to: &str, replace: bool) -> Result<()> {
+    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
         check_name(from)?;
         check_name(to)?;
         match self {
             Self::Local { fd, .. } => {
-                let dir = fd.as_raw_fd();
-                if replace {
-                    fcntl::renameat(Some(dir), from, Some(dir), to)?;
-                } else {
-                    crate::local::rename_exclusive(dir, from.as_ref(), to.as_ref())?;
-                }
+                crate::local::rename_exclusive(fd.as_raw_fd(), from.as_ref(), to.as_ref())?
             }
             Self::Remote { path, server } => {
-                let from = child_path(path, from);
-                let to = child_path(path, to);
-                if replace {
-                    if !server.replace {
-                        return Err("Сервер не поддерживает атомарную замену".into());
-                    }
-                    let data = russh_sftp::ser::to_bytes(&(from, to))?;
-                    match server
-                        .wire
-                        .extended("posix-rename@openssh.com", data.to_vec())
-                        .await?
-                    {
-                        Packet::Status(s) if s.status_code == StatusCode::Ok => {}
-                        Packet::Status(s) => return Err(Error::Status(s).into()),
-                        _ => return Err("Некорректный ответ на переименование".into()),
-                    }
-                } else {
-                    server.wire.rename(from, to).await?;
-                }
+                server
+                    .wire
+                    .rename(child_path(path, from), child_path(path, to))
+                    .await?;
             }
         }
         Ok(())

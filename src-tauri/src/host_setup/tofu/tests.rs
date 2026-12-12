@@ -119,6 +119,7 @@ impl Lab {
         let alternate = Server::new(dir, "alternate", &authorized);
         let jump = Server::new(dir, "jump", &authorized);
         let ssh = OpenSsh {
+            document: ssh_runner::document().unwrap(),
             config: Some(dir.join("ssh-config")),
         };
         let user = Process::new("/usr/bin/id").arg("-un").output().unwrap();
@@ -165,7 +166,7 @@ impl Lab {
 
 fn issue(store: &Confirmations, candidate: Candidate, epoch: u64, now: Instant) -> Uuid {
     store
-        .report(Verified::Unknown(candidate), epoch, now)
+        .report(Verified::Unknown(candidate), &ssh_runner::document().unwrap(), epoch, now)
         .unwrap()
         .confirmation
         .unwrap()
@@ -187,6 +188,7 @@ fn issue(store: &Confirmations, candidate: Candidate, epoch: u64, now: Instant) 
         )
         .unwrap();
         let ssh = OpenSsh {
+            document: ssh_runner::document().unwrap(),
             config: Some(config),
         };
         let failure = ssh.verify(&home.0, "closed").unwrap_err();
@@ -538,4 +540,165 @@ fn different_key_is_refused_when_the_effective_route_is_unchanged() {
     );
     assert!(lab.ssh.recheck(&lab.home.0, &pending).is_err());
     assert_eq!(fs::read(lab.store()).unwrap(), baseline);
+}
+
+#[test]
+fn astra_tofu_io_gate() {
+    use crate::applock::tests;
+    use std::sync::{Arc, Barrier, mpsc};
+    for source in 0..3 {
+        let home = Capture::new().unwrap();
+        let path = home.0.join(".ssh/known_hosts");
+        fs::create_dir(home.0.join(".ssh")).unwrap();
+        fs::write(&path, b"# original").unwrap();
+        let store = Confirmations::default();
+        let app = tests::app();
+        let now = Instant::now();
+        app.setup("123456", 60, false, now).unwrap();
+        let token = issue(&store, candidate(&home.0), 0, now);
+        let pending = store.take(ConfirmationInput { token }, 0, now).unwrap();
+        let checked = || Checked {
+            candidate: candidate(&home.0),
+            original: Some(b"# original".to_vec()),
+        };
+        let gate = Arc::new(Barrier::new(2));
+        let doc = crate::ssh_runner::document().unwrap();
+        std::thread::scope(|s| {
+            let io = s.spawn(|| {
+                FILE_GATE.set(Some(gate.clone()));
+                store.accept(&home.0, pending, checked(), &app, &doc)
+            });
+            gate.wait();
+            assert!(append(&home.0, &checked()).is_err());
+            let (tx, rx) = mpsc::channel();
+            let app_ref = &app;
+            s.spawn(move || {
+                tests::lock(app_ref, source);
+                tx.send(()).unwrap();
+            });
+            let revoked = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            gate.wait();
+            assert!(revoked, "lock waited for IO");
+            assert!(io.join().unwrap().is_err());
+        });
+        assert_eq!(fs::read(path).unwrap(), b"# original");
+    }
+}
+
+#[test]
+fn astra_tofu_document() {
+    let (doc, reload) = ssh_runner::isolated_document();
+    let ssh = OpenSsh {
+        config: Some("/dev/null".into()),
+        document: doc.clone(),
+    };
+    let probe = || {
+        let mut c = Command::new("/usr/bin/ssh");
+        c.args(["-F", "/dev/null", "-G", "fixture.invalid"]);
+        c
+    };
+    assert!(ssh.run(probe()).unwrap().status.success());
+    let previous = Confirmations::default();
+    let fixture = Capture::new().unwrap();
+    let outstanding = previous.report(Verified::Unknown(candidate(&fixture.0)), &doc, 0, Instant::now())
+        .unwrap().confirmation.unwrap().token;
+    reload(false);
+    assert!(previous.take(ConfirmationInput { token: outstanding }, 0, Instant::now()).is_err());
+    assert!(ssh.run(probe()).is_err());
+    let home = Capture::new().unwrap();
+    let store = Confirmations::default();
+    let now = Instant::now();
+    let token = issue(&store, candidate(&home.0), 0, now);
+    let pending = store.take(ConfirmationInput { token }, 0, now).unwrap();
+    let checked = Checked {
+        candidate: candidate(&home.0),
+        original: None,
+    };
+    assert!(
+        store
+            .accept(
+                &home.0,
+                pending,
+                checked,
+                &crate::applock::tests::app(),
+                &doc
+            )
+            .is_err()
+    );
+    assert!(!home.0.join(".ssh/known_hosts").exists());
+    assert!(ssh_runner::document().unwrap().check().is_ok());
+}
+
+// Native example only. OpenSSH expands the empty fixture configuration offline.
+#[allow(dead_code)]
+pub(crate) fn webview_tofu(home: PathBuf) -> impl FnOnce() + Send {
+    let doc = ssh_runner::document().unwrap();
+    let ssh = OpenSsh {
+        config: Some("/dev/null".into()),
+        document: doc.clone(),
+    };
+    let probe = || {
+        let mut cmd = ssh.command();
+        cmd.args(["-G", "fixture.invalid"]);
+        cmd
+    };
+    assert!(ssh.run(probe()).unwrap().status.success());
+    let store = Confirmations::default();
+    let token = store
+        .report(Verified::Unknown(candidate(&home)), &doc, 0, Instant::now())
+        .unwrap()
+        .confirmation
+        .unwrap()
+        .token;
+    move || {
+        assert!(doc.check().is_err());
+        assert!(
+            store
+                .take(ConfirmationInput { token }, 0, Instant::now())
+                .is_err()
+        );
+        let mut cmd = ssh.command();
+        cmd.args(["-G", "fixture.invalid"]);
+        assert!(ssh.run(cmd).is_err());
+        assert!(!home.join(".ssh/known_hosts").exists());
+        let next = OpenSsh {
+            config: Some("/dev/null".into()),
+            document: ssh_runner::document().unwrap(),
+        };
+        let mut cmd = next.command();
+        cmd.args(["-G", "fixture.invalid"]);
+        assert!(next.run(cmd).unwrap().status.success());
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn webview_generator(home: &Path) {
+    let doc = ssh_runner::document().unwrap();
+    let _slot = ssh_runner::claim(&doc).unwrap();
+    // exec preserves the recorded PID. No answers, so keygen blocks in its PTY.
+    let result = super::super::answer_prompts(
+        &doc,
+        "/bin/sh",
+        &[
+            "-c",
+            r#"echo $$ > "$1/pid"; exec /usr/bin/ssh-keygen -q -t ed25519 -f "$1/disposable""#,
+            "fixture",
+            home.to_str().unwrap(),
+        ],
+        "",
+        0,
+    );
+    assert!(doc.check().is_err() && result.is_err());
+    let pid: i32 = fs::read_to_string(home.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    assert_eq!(unsafe { nix::libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(nix::libc::ESRCH)
+    );
+    fs::write(home.join("reaped"), b"ESRCH").unwrap();
 }

@@ -15,3 +15,14 @@ test('every plugin API the page uses is allowed by the capability', () => {
   }
   if (/ssh_host_remove/.test(page)) assert.match(acl, /ssh_host_remove/);
 });
+
+test('astra_acl_main_exact', () => {
+  const cap = JSON.parse(read('../src-tauri/capabilities/default.json'));
+  assert.deepEqual(cap.webviews, ['main']);
+  assert.ok(!cap.remote && !cap.windows);
+  assert.ok(cap.permissions.includes('ssh-manager-commands'));
+  const body = read('../src-tauri/src/lib.rs').split('tauri::generate_handler![')[1].split('])')[0];
+  const registered = body.replace(/^ *#.*$/gm, '').split(',').map(s=>s.trim().split('::').at(-1)).filter(Boolean);
+  const allow = read('../src-tauri/permissions/ssh-manager.toml').split('commands.allow = [')[1].split(']')[0];
+  assert.deepEqual(Array.from(allow.matchAll(/"([^"]+)"/g), m=>m[1]).sort(), registered.sort());
+});

@@ -84,7 +84,7 @@ pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     #[cfg(unix)]
     let builder = builder.manage(sftp::Manager::default());
-    builder
+    commands(builder)
         .setup(|app| {
             let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
             app.manage(applock::AppLock::new(data_dir.as_deref())?);
@@ -124,6 +124,33 @@ pub fn run() {
                 }
             }
         })
+        .build(app_context())
+        .expect("Application error")
+        .run(lifecycle::run_event);
+}
+
+#[cfg(test)]
+mod astra_fault {
+    thread_local! { static POINT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+    pub fn arm(at: &'static str) {
+        POINT.set(at);
+    }
+    pub fn check(at: &str) -> std::io::Result<()> {
+        if POINT.get() == at {
+            POINT.set("");
+            Err(std::io::Error::from_raw_os_error(nix::libc::EIO))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+fn commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder
         .invoke_handler(tauri::generate_handler![
             applock::applock_status,
             applock::applock_touch,
@@ -183,6 +210,8 @@ pub fn run() {
             #[cfg(unix)]
             backup::backup_preview,
             #[cfg(unix)]
+            backup::backup_discard_preview,
+            #[cfg(unix)]
             backup::backup_import,
             terminal::terminal_generation,
             terminal::terminal_ack,
@@ -192,7 +221,4 @@ pub fn run() {
             terminal::terminal_resize,
             terminal::terminal_close
         ])
-        .build(tauri::generate_context!())
-        .expect("Application error")
-        .run(lifecycle::run_event);
 }

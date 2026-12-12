@@ -180,6 +180,10 @@ impl Dir {
     }
     // Only private transaction names are ever unlinked.
     pub fn discard(&self, n: &str, dir: bool) -> Result<()> {
+        #[cfg(test)]
+        if dir && n.starts_with(".fernruf-config-recovery-") {
+            crate::astra_fault::check("rmdir")?;
+        }
         optional(status(unsafe {
             libc::unlinkat(
                 self.0.as_raw_fd(),
@@ -187,6 +191,10 @@ impl Dir {
                 if dir { libc::AT_REMOVEDIR } else { 0 },
             )
         }))?;
+        #[cfg(test)]
+        if n == "config" {
+            crate::astra_fault::check("unlink_sync")?;
+        }
         self.sync()
     }
     pub fn replace_private(&self, from: &str, to: &str) -> Result<()> {

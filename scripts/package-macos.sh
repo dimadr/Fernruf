@@ -20,9 +20,7 @@ if [[ ! -d "$APP" ]]; then
   exit 1
 fi
 
-# Ad-hoc signing is the local fallback when no Developer ID identity is installed.
-codesign --force --deep --sign "$IDENTITY" "$APP"
-codesign --verify --deep --strict --verbose=2 "$APP"
+node "$ROOT/scripts/app-receipt.mjs" "$APP"
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/fernruf-dmg.XXXXXX")
 MOUNT=""
@@ -35,6 +33,9 @@ cleanup() {
 trap cleanup EXIT
 
 ditto "$APP" "$STAGE/Fernruf.app"
+node "$ROOT/scripts/app-receipt.mjs" "$STAGE/Fernruf.app" "$APP.receipt"
+codesign --force --deep --sign "$IDENTITY" "$STAGE/Fernruf.app"
+codesign --verify --deep --strict --verbose=2 "$STAGE/Fernruf.app"
 ln -s /Applications "$STAGE/Applications"
 mkdir -p "$DMG_DIR"
 hdiutil create -volname Fernruf -srcfolder "$STAGE" -ov -format UDZO "$DMG"

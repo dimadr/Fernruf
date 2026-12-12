@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
+import { inputHash, recordBuild } from './app-receipt.mjs';
 import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,14 @@ if (args[0] === 'build' && !args.includes('--debug')) {
   }
 }
 
+const app = resolve(env.CARGO_TARGET_DIR || 'src-tauri/target','release/bundle/macos/Fernruf.app');
+const receipt = process.platform === 'darwin' && args[0]==='build' && !args.includes('--debug') &&
+  !args.includes('--no-bundle') && !args.includes('--target') && !args.includes('--target-dir');
+const source = receipt && inputHash();
+const previous = source && statSync(app,{throwIfNoEntry:false})?.ctimeMs;
 const result = spawnSync(process.execPath, [cli, ...args], { env, stdio: 'inherit' });
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;
+if(source && result.status===0 && statSync(app,{throwIfNoEntry:false})?.ctimeMs > (previous ?? 0)) {
+  recordBuild(app,source);
+}

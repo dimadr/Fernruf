@@ -29,7 +29,10 @@ fn keep_key(id: &str, key: &[u8]) -> Result<()> {
 }
 #[cfg(all(target_os = "macos", not(test)))]
 fn forget_key(id: &str) -> Result<()> {
-    security_framework::passwords::delete_generic_password(SERVICE, id)?;
+    match security_framework::passwords::delete_generic_password(SERVICE, id) {
+        Err(e) if e.code() == -25300 => (),
+        r => r?,
+    }
     Ok(())
 }
 #[cfg(test)]
@@ -40,11 +43,20 @@ fn keys() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<u8>
 }
 #[cfg(test)]
 fn keep_key(id: &str, key: &[u8]) -> Result<()> {
+    if let Some(dir) = std::env::var_os("ASTRA_KEY_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join(id), key)?;
+        return Ok(());
+    }
     keys().lock().unwrap().insert(id.into(), key.into());
     Ok(())
 }
 #[cfg(test)]
 fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(dir) = std::env::var_os("ASTRA_KEY_DIR") {
+        return Ok(Zeroizing::new(std::fs::read(
+            std::path::Path::new(&dir).join(id),
+        )?));
+    }
     Ok(Zeroizing::new(
         keys()
             .lock()
@@ -67,6 +79,14 @@ fn load_key(_: &str) -> Result<Zeroizing<Vec<u8>>> {
 
 #[cfg(test)]
 fn forget_key(id: &str) -> Result<()> {
+    crate::astra_fault::check("forget")?;
+    if let Some(dir) = std::env::var_os("ASTRA_KEY_DIR") {
+        match std::fs::remove_file(std::path::Path::new(&dir).join(id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            r => r?,
+        }
+        return Ok(());
+    }
     keys().lock().unwrap().remove(id);
     Ok(())
 }
@@ -251,11 +271,11 @@ impl Journal {
         self.save("receipt", &serde_json::to_vec(receipt)?)
     }
     fn retire(self) -> Result<()> {
-        for name in ["next", "original", "receipt"] {
-            self.dir.discard(name, false)?;
-        }
-        self.root.discard(&self.id, true)?;
-        forget_key(&self.id)
+        // The atomic private rename records a verified outcome before key deletion.
+        // On restart the tombstone alone suffices to finish, even if the key is gone.
+        let done = format!("completed-{}", self.id);
+        self.root.publish(&self.id, &self.root, &done, false)?;
+        finish_local(&self.root, &self.dir, &done, &self.id)
     }
 }
 
@@ -264,7 +284,7 @@ pub(super) enum Source<'a> {
     Staged(&'a SftpHandle, [u8; 32]),
 }
 
-async fn attrs(s: &RawSftpSession, path: &str) -> Result<Option<FileAttributes>> {
+pub(super) async fn attrs(s: &RawSftpSession, path: &str) -> Result<Option<FileAttributes>> {
     match s.lstat(path).await {
         Ok(reply) => Ok(Some(reply.attrs)),
         Err(Error::Status(e)) if e.status_code == StatusCode::NoSuchFile => Ok(None),
@@ -488,6 +508,11 @@ pub(super) async fn publish(
         return Err(cause);
     }
     s.rmdir(&dir).await?;
+    #[cfg(test)]
+    {
+        super::tests::cut("remote-clean");
+        crate::astra_fault::check("rmdir-reply")?;
+    }
     journal.retire()
 }
 
@@ -592,4 +617,80 @@ pub(super) async fn recover(server: &Remote, parent: &str, folder: &str, job: &J
     }
     rollback(&server.wire, &child_path(parent, folder), &journal).await?;
     journal.retire()
+}
+
+fn finish_local(root: &Dir, dir: &Dir, slot: &str, id: &str) -> Result<()> {
+    forget_key(id)?;
+    for name in ["next", "original", "receipt"] {
+        dir.discard(name, false)?;
+    }
+    root.discard(slot, true)?;
+    Ok(())
+}
+
+// Reconcile even if rmdir succeeded but the server acknowledgement never arrived.
+// No server writes. A missing directory by itself is never proof of publication.
+pub(super) async fn finalize(server: &Remote, parent: &str, job: &Job) -> Result<()> {
+    let path = job.data_dir.join(LOCAL);
+    let entries = match std::fs::read_dir(&path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let root = Journal::root(job)?;
+    let mut pending = false;
+    for entry in entries {
+        job.check()?;
+        let name = entry?.file_name();
+        let Some(slot) = name.to_str() else { continue };
+        let id = slot.strip_prefix("completed-").unwrap_or(slot);
+        if !uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id) {
+            continue;
+        }
+        let result: Result<()> = async {
+            if id != slot {
+                let dir = root.dir(slot)?;
+                dir.private()?;
+                dir.lock(true)?;
+                // Never retire a key if a live receipt of that ID still exists.
+                match root.dir(id) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err("Conflicting SFTP receipts".into()),
+                }
+                return finish_local(&root, &dir, slot, id);
+            }
+            let journal = Journal::open(job, id)?;
+            let receipt: Receipt = serde_json::from_slice(&journal.read("receipt", 65536)?)?;
+            if receipt.host != job.host || receipt.parent != parent {
+                return Ok(());
+            }
+            let wire = &server.wire;
+            if attrs(wire, &child_path(parent, &format!("{PREFIX}{id}")))
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let Phase::Publishing { size, ref digest } = receipt.phase else {
+                return Err("Missing transaction directory".into());
+            };
+            verify_public(
+                wire,
+                &child_path(parent, &receipt.name),
+                &receipt,
+                size,
+                digest,
+            )
+            .await?;
+            journal.retire()
+        }
+        .await;
+        if result.is_err() {
+            pending = true;
+        }
+    }
+    if pending {
+        return Err("SFTP recovery pending. Check the destination and Keychain.".into());
+    }
+    Ok(())
 }

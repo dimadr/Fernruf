@@ -11,10 +11,6 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -26,6 +22,9 @@ mod tofu;
 pub(crate) use tofu::Confirmations;
 #[cfg(test)]
 pub(crate) use tofu::tests::assert_lock_revocation;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use tofu::tests::{webview_generator, webview_tofu};
 
 /// A refusal the interface can translate. `detail` names the file or carries the OpenSSH message.
 #[derive(Debug, Serialize)]
@@ -208,7 +207,13 @@ fn agent_available() -> bool {
 
 /// Runs a program on a PTY and answers its passphrase prompts. The secret only ever
 /// travels through the PTY: not through arguments, environment, files or logs.
-fn answer_prompts(program: &str, args: &[&str], secret: &str, prompts: usize) -> Result<bool, Failure> {
+fn answer_prompts(
+    doc: &ssh_runner::Document,
+    program: &str,
+    args: &[&str],
+    secret: &str,
+    prompts: usize,
+) -> Result<bool, Failure> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -221,11 +226,6 @@ fn answer_prompts(program: &str, args: &[&str], secret: &str, prompts: usize) ->
     for arg in args {
         command.arg(arg);
     }
-    let mut child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|error| Failure::new("start", error.to_string()))?;
-    drop(pair.slave);
     let mut reader = pair
         .master
         .try_clone_reader()
@@ -235,44 +235,75 @@ fn answer_prompts(program: &str, args: &[&str], secret: &str, prompts: usize) ->
         .take_writer()
         .map_err(|error| Failure::new("pty", error.to_string()))?;
 
-    // A program that never finishes is killed when the limit passes.
-    let done = Arc::new(AtomicBool::new(false));
-    let (pid, armed) = (child.process_id(), done.clone());
-    let _ = thread::Builder::new()
-        .name("ssh-prompt-watchdog".into())
-        .spawn(move || {
-            thread::sleep(PROMPT_LIMIT);
-            if !armed.load(Ordering::Acquire) {
-                kill_owned(pid);
-            }
-        });
-
-    let mut seen: Vec<u8> = Vec::new();
-    let mut buffer = [0u8; 512];
-    let mut answered = 0;
-    let status = loop {
-        match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break child.wait(),
-            Ok(n) => {
-                // `read_passphrase` turns the echo off before asking, so the secret is never echoed back.
-                seen.extend_from_slice(&buffer[..n]);
-                if answered < prompts && seen.ends_with(b": ") {
-                    let line = format!("{secret}\n");
-                    let _ = writer.write_all(line.as_bytes());
-                    let _ = writer.flush();
-                    answered += 1;
+    doc.check().map_err(|e| Failure::new("closed", e))?;
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|error| Failure::new("start", error.to_string()))?;
+    drop(pair.slave);
+    // The supervisor owns an unreaped child. No delayed kill can race PID reuse.
+    let deadline = Instant::now() + PROMPT_LIMIT;
+    thread::scope(|scope| {
+        let io = scope.spawn(move || -> io::Result<()> {
+            let mut last = None;
+            let mut buffer = [0u8; 512];
+            let mut answered = 0;
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => break,
+                    Err(e) => return Err(e),
+                    Ok(n) => {
+                        let prompt = buffer[..n].ends_with(b": ")
+                            || (last == Some(b':') && &buffer[..n] == b" ");
+                        last = Some(buffer[n - 1]);
+                        if answered < prompts && prompt {
+                            writer.write_all(secret.as_bytes())?;
+                            writer.write_all(b"\n")?;
+                            writer.flush()?;
+                            answered += 1;
+                        }
+                    }
                 }
             }
+            Ok(())
+        });
+        loop {
+            let status = child.try_wait();
+            if let Ok(Some(status)) = status {
+                io.join()
+                    .map_err(|_| Failure::new("pty", "reader stopped"))?
+                    .map_err(|e| Failure::new("pty", e.to_string()))?;
+                doc.check().map_err(|e| Failure::new("closed", e))?;
+                return Ok(status.exit_code() == 0);
+            }
+            if status.is_err() || doc.check().is_err() || Instant::now() >= deadline {
+                kill_owned(child.process_id());
+                child
+                    .wait()
+                    .map_err(|e| Failure::new("wait", e.to_string()))?;
+                return Err(Failure::new(
+                    "closed",
+                    "SSH operation cancelled or timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-    };
-    done.store(true, Ordering::Release);
-    seen.clear();
-    status
-        .map_err(|error| Failure::new("wait", error.to_string()))
-        .map(|status| status.exit_code() == 0)
+    })
 }
 
+#[cfg(test)]
 fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
+    generate_in(&ssh_runner::document().unwrap(), home, request)
+}
+
+fn generate_in(
+    doc: &ssh_runner::Document,
+    home: &Path,
+    request: &NewKey,
+) -> Result<GeneratedKey, Failure> {
+    let _owner = ssh_runner::claim(doc).map_err(|e| Failure::new("closed", e))?;
     let dir = ssh_dir(home, false)?;
     if !valid_key_name(&request.name) {
         return Err(Failure::new("key_name", request.name.clone()));
@@ -301,6 +332,7 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
         let private = staging.join("key");
         let staged_public = staging.join("key.pub");
         let created = answer_prompts(
+            doc,
             "/usr/bin/ssh-keygen",
             &["-q", "-t", "ed25519", "-f", &private.to_string_lossy(), "-C", &comment],
             &request.passphrase,
@@ -317,6 +349,7 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
                 Failure::new("keygen", error.to_string())
             }
         };
+        doc.check().map_err(|e| Failure::new("closed", e))?;
         fs::hard_link(&private, &path).map_err(publish_error)?;
         // A conflicting public file belongs to its creator. Keep the newly
         // generated private key, even if publishing the public counterpart fails.
@@ -330,7 +363,15 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
     let agent = request.add_to_agent
         && std::env::var_os("SSH_AUTH_SOCK").is_some()
-        && answer_prompts("/usr/bin/ssh-add", &[&path_text], &request.passphrase, 1).unwrap_or(false);
+        && answer_prompts(
+            doc,
+            "/usr/bin/ssh-add",
+            &[&path_text],
+            &request.passphrase,
+            1,
+        )
+        .unwrap_or(false);
+    doc.check().map_err(|e| Failure::new("closed", e))?;
     Ok(GeneratedKey {
         path: format!(".ssh/{}", request.name),
         public_key,
@@ -721,8 +762,13 @@ fn exchange_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> 
     private.publish("config", &root, "config", true).map_err(io_error)?;
     let idle = private.quiesce("config", "writer");
     if idle.is_ok() && read_config(&retained)? == *original {
-        private.discard("config", false).map_err(io_error)?;
-        root.discard(&slot, true).map_err(io_error)?;
+        // The exchanged inode is verified. From here on only housekeeping can fail.
+        if let Err(e) = private
+            .discard("config", false)
+            .and_then(|_| root.discard(&slot, true))
+        {
+            eprintln!("Fernruf config committed, deferred cleanup of {slot}: {e}");
+        }
         return Ok(());
     }
     // A second race can exchange yet another editor's inode into the slot.
@@ -810,11 +856,8 @@ fn replace_config_checked(
         publish_config(config, &staging, original)
     })();
     let _ = fs::remove_file(staging);
-    if result.is_err() {
-        if let Some(copy) = &backup {
-            let _ = fs::remove_file(copy);
-        }
-    }
+    // A rename can succeed even when a following directory sync fails.
+    // Keep the snapshot on any ambiguous publication outcome.
     result?;
     // The configuration is already committed. A pruning failure must never
     // be reported as a failed write or remove the just-created recovery copy.
@@ -916,7 +959,8 @@ pub async fn ssh_keys(lock: State<'_, AppLock>) -> Result<Keys, Failure> {
 pub async fn ssh_key_generate(lock: State<'_, AppLock>, request: NewKey) -> Result<GeneratedKey, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || with_home(|home| generate(&home, &request)))
+    let doc = ssh_runner::document().map_err(|e|Failure::new("closed",e))?;
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| generate_in(&doc,&home, &request)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -972,27 +1016,32 @@ pub async fn ssh_host_test(
     verify_only: Option<bool>,
 ) -> Result<tofu::TestReport, Failure> {
     use tauri::Manager;
+    let document = ssh_runner::document().map_err(|e| Failure::new("closed", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         let lock = app.state::<AppLock>();
         let epoch = unlocked(&lock, Ok)?;
         let _access = restore_access()?;
-        let ssh = tofu::OpenSsh::default();
+        let ssh = tofu::OpenSsh {
+            document,
+            config: None,
+        };
         let checked = ssh.verify(&home()?, &alias)?;
         let report = unlocked(&lock, |current| {
-            if current != epoch {
+            if current != epoch || ssh.document.check().is_err() {
                 return Err(tofu::stale());
             }
-            app.state::<Confirmations>().report(checked, epoch, Instant::now())
+            app.state::<Confirmations>().report(checked, &ssh.document, epoch, Instant::now())
         })?;
         if report.status == "ok" && verify_only != Some(true) {
             let result = ssh.test_connection(&alias)?;
             return unlocked(&lock, |current| {
-                if current != epoch {
+                if current != epoch || ssh.document.check().is_err() {
                     return Err(tofu::stale());
                 }
                 Ok(result)
             });
         }
+        ssh.document.check().map_err(|_| tofu::stale())?;
         Ok(report)
     })
     .await
@@ -1005,14 +1054,20 @@ pub async fn ssh_host_accept(
     confirmation: tofu::ConfirmationInput,
 ) -> Result<String, Failure> {
     use tauri::Manager;
+    let doc = ssh_runner::document().map_err(|e| Failure::new("closed", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         let lock = app.state::<AppLock>();
         let confirmations = app.state::<Confirmations>();
         let pending = unlocked(&lock, |epoch| confirmations.take(confirmation, epoch, Instant::now()))?;
         let _access = restore_access()?;
         let original_home = home()?;
-        let checked = tofu::OpenSsh::default().recheck(&original_home, &pending)?;
-        unlocked(&lock, |epoch| confirmations.commit(&original_home, pending, checked, epoch, Instant::now()))
+        let checked = tofu::OpenSsh {
+            document: doc.clone(),
+            config: None,
+        }
+        .recheck(&original_home, &pending)?;
+        confirmations
+            .accept(&original_home, pending, checked, &lock, &doc)
             .map(|path| path.display().to_string())
     })
     .await
@@ -1247,6 +1302,69 @@ mod tests {
                 "config_changed"
             );
             assert_eq!(fs::read(&config).unwrap(), b"Host edited\n");
+        }
+    }
+
+    #[test]
+    fn astra_generator_shutdown() {
+        let f = Fixture::new();
+        let marker = f.0.join("generator");
+        let (doc, exit) = ssh_runner::isolated_document();
+        thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _permit = ssh_runner::claim(&doc).unwrap();
+                answer_prompts(
+                    &doc,
+                    "/bin/sh",
+                    &[
+                        "-c",
+                        "echo $$ > \"$1\"; exec /bin/sleep 30",
+                        "test",
+                        marker.to_str().unwrap(),
+                    ],
+                    "",
+                    0,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pid: i32 = loop {
+                if let Some(pid) = fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            };
+            exit(true);
+            tauri::async_runtime::block_on(ssh_runner::drain());
+            assert!(handle.join().unwrap().is_err());
+            assert!(Instant::now() < deadline);
+            assert_eq!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            );
+        });
+    }
+
+    #[test]
+    fn astra_config_post_commit() {
+        for point in ["unlink_sync", "rmdir"] {
+            let f = Fixture::new();
+            let dir = f.0.join(".ssh");
+            let path = dir.join("config");
+            fs::write(&path, b"before").unwrap();
+            let snapshot = read_config(&path).unwrap();
+            crate::astra_fault::arm(point);
+            let backup = replace_config(&dir, &path, &snapshot, b"published")
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"published");
+            assert!(replace_config(&dir, &path, &snapshot, b"stale").is_err());
+            assert_eq!(fs::read(backup).unwrap(), b"before");
+            assert_eq!(fs::read(path).unwrap(), b"published");
+            crate::astra_fault::check(point).unwrap();
         }
     }
 

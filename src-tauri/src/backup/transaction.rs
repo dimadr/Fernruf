@@ -315,17 +315,24 @@ pub(crate) async fn backup_reconcile(app: tauri::AppHandle) -> std::result::Resu
         }
         let key = journal::key(false).map_err(|e| e.to_string())?;
         let mut journal = Journal::load(&root, &key).map_err(|e| e.to_string())?;
-        lock.with_unlocked_epoch(|current| {
-            if current != epoch {
-                return Err("Приложение заблокировано".into());
-            }
-            if journal.state == State::Conflict {
-                reconcile(&home, &root, &key)
-            } else {
-                journal.recover(&home, &root, &key)
-            }
-            .map_err(|e| e.to_string())
-        })
+        // The exclusive directory lease owns completion once admitted. Never
+        // hold the App Lock mutex over hashing, journal writes or fsync.
+        let authorize = || {
+            lock.with_unlocked_epoch(|current| {
+                if current != epoch {
+                    return Err("Приложение заблокировано".into());
+                }
+                Ok(())
+            })
+        };
+        authorize()?;
+        if journal.state == State::Conflict {
+            reconcile(&home, &root, &key)
+        } else {
+            journal.recover(&home, &root, &key)
+        }
+        .map_err(|e| e.to_string())?;
+        authorize()
     })
     .await
     .map_err(|e| e.to_string())?
@@ -348,7 +355,9 @@ pub(crate) struct Access {
     _dir: Dir,
 }
 pub(crate) fn access() -> std::result::Result<Access, String> {
-    let home = super::home()?;
+    access_at(super::home()?)
+}
+pub(crate) fn access_at(home: std::path::PathBuf) -> std::result::Result<Access, String> {
     (|| -> Result<Access> {
         let home = Dir::home(&home)?;
         let root = store(&home)?;
@@ -381,8 +390,9 @@ pub(super) fn restore(
     files: &[Input<'_>],
     versions: Option<&TargetVersions>,
     mut stop: impl FnMut(usize) -> bool,
-) -> std::result::Result<(), String> {
-    (|| -> Result<()> {
+) -> std::result::Result<bool, String> {
+    // Ok(true) means committed with recovery still pending. Never replay the import.
+    (|| -> Result<bool> {
         let home = Dir::home(home)?;
         let root = store(&home)?;
         root.lock(true)?;
@@ -544,16 +554,23 @@ pub(super) fn restore(
             let mut disk = Journal::load(&root, &key)?;
             root.sync()?;
             let committed = disk.state == State::Committed;
+            if committed {
+                return Ok(disk.recover(&home, &root, &key).is_err());
+            }
             disk.recover(&home, &root, &key)?;
-            return if committed {
-                Ok(())
-            } else {
-                Err(error(format!("{cause}. Изменения откатаны")))
-            };
+            return Err(error(format!("{cause}. Изменения откатаны")));
         }
         #[cfg(test)]
         crash_tests::cut("committed");
-        j.cleanup(&root, &key)
+        let cleanup = (|| -> Result<()> {
+            #[cfg(test)]
+            crate::astra_fault::check("committed")?;
+            j.cleanup(&root, &key)
+        })();
+        if let Err(ref cause) = cleanup {
+            eprintln!("Fernruf: restore committed, cleanup pending: {cause}");
+        }
+        Ok(cleanup.is_err())
     })()
     .map_err(|e| e.to_string())
 }
@@ -646,4 +663,48 @@ mod crash_tests {
     fn conflicting_editor_after_crash() {
         scenario("conflicting_editor_after_crash", "published", true);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn terminal_restore_fixture(home: &Path) -> std::result::Result<bool, String> {
+    restore(
+        home,
+        &[Input::new(
+            ".ssh/config".into(),
+            b"Host isolated",
+            0o600,
+            true,
+        )],
+        None,
+        |_| false,
+    )
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // called only by the standalone WebView test binary
+pub(crate) fn ipc_fixture(home: &Path) -> Result<()> {
+    let home = Dir::home(home)?;
+    let root = store(&home)?;
+    let ssh = home.ensure(".ssh")?;
+    ssh.write("config", b"Host fixture.invalid", 0o600)?;
+    let stamp = capture(&ssh, "config")?.0;
+    let id = Uuid::new_v4().to_string();
+    root.mkdir(&id)?;
+    let file = Entry {
+        path: ".ssh/config".into(),
+        new_digest: stamp.digest,
+        original: None,
+        incoming: Some(stamp),
+        mode: 0o600,
+        parent: Some(ssh.id()?),
+    };
+    let journal = Journal {
+        id,
+        state: State::Conflict,
+        files: vec![file],
+        done: 1,
+        intent: false,
+        reason: Some("fixture".into()),
+    };
+    journal.save(&root, &journal::key(true)?)
 }

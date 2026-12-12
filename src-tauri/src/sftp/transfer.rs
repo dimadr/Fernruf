@@ -67,6 +67,12 @@ impl Job {
         {
             return Err("Цель изменилась или превышает предел отката 32 МиБ".into());
         }
+        self.confirm(target, name).await?;
+        Ok(Some(existing))
+    }
+
+    pub(super) async fn confirm(&mut self, target: &Directory, name: &str) -> Result<()> {
+        self.check()?;
         self.ticket += 1;
         (self.notify)(Update::Overwrite {
             path: child_path(target.path(), name),
@@ -78,7 +84,7 @@ impl Job {
         } {
             if ticket == self.ticket {
                 return if yes {
-                    Ok(Some(existing))
+                    Ok(())
                 } else {
                     Err("Перезапись отменена".into())
                 };
@@ -216,7 +222,7 @@ impl Job {
             #[cfg(not(target_os = "macos"))]
             return Err("Безопасная замена недоступна".into());
         } else {
-            dst.rename(&temp, name, false).await?;
+            dst.rename(&temp, name).await?;
         }
         self.partial = None;
         Ok(())
@@ -373,9 +379,18 @@ fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
     let private = root.dir(&slot)?;
     private.private()?;
     require_private_acl(&private.0)?;
+    record_local(&root, &private, name, &confirmed, &incoming)?;
+    #[cfg(test)]
+    super::tests::cut("before-incoming");
     root.publish(temp, &private, "incoming", false)?;
+    #[cfg(test)]
+    super::tests::cut("after-incoming");
     let operation = (|| -> Result<()> {
+        #[cfg(test)]
+        super::tests::cut("before-original");
         root.publish(name, &private, "original", false)?;
+        #[cfg(test)]
+        super::tests::cut("after-original");
         private.quiesce("original", "original-link")?;
         private.quiesce("incoming", "incoming-link")?;
         let original = private.file("original")?;
@@ -392,22 +407,179 @@ fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
         }
         replacement.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
         replacement.sync_all()?;
+        #[cfg(test)]
+        super::tests::cut("before-publish");
+        #[cfg(test)]
+        if matches!(
+            std::env::var("ASTRA_CUT").as_deref(),
+            Ok("before-undo" | "after-undo")
+        ) {
+            return Err("injected abort before publication".into());
+        }
         private.publish("incoming",&root,name,false)?;
+        #[cfg(test)] super::tests::cut("after-publish");
         Ok(())
     })();
     if let Err(e) = operation {
         if private.file("original").is_ok() {
+            #[cfg(test)] super::tests::cut("before-undo");
             if let Err(recovery) = private.publish("original",&root,name,false) {
                 return Err(format!("{e}. Исходный файл сохранён в {slot}/original: {recovery}").into());
             }
+            #[cfg(test)]
+            super::tests::cut("after-undo");
         }
         private.discard("incoming",false)?;
         private.discard("original-link",false)?;
         private.discard("incoming-link",false)?;
+        private.discard("recovery.json",false)?;
         root.discard(&slot,true)?;
         return Err(e);
     }
     private.discard("original",false)?;
+    private.discard("recovery.json",false)?;
     root.discard(&slot,true)?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+use crate::backup::transaction::Dir as LocalDir;
+
+#[cfg(target_os = "macos")]
+#[derive(Serialize, serde::Deserialize)]
+struct LocalPlan {
+    parent: (u64, u64),
+    name: String,
+    original: (u64, u64),
+    incoming: (u64, u64),
+}
+
+#[cfg(target_os = "macos")]
+fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(target_os = "macos")]
+fn record_local(
+    root: &LocalDir,
+    stage: &LocalDir,
+    name: &str,
+    old: &std::fs::Metadata,
+    new: &std::fs::Metadata,
+) -> Result<()> {
+    stage.lock(true)?;
+    let plan = LocalPlan {
+        parent: root.id()?,
+        name: name.into(),
+        original: identity(old),
+        incoming: identity(new),
+    };
+    stage.write("recovery.json", &serde_json::to_vec(&plan)?, 0o600)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn recover_local(
+    parent: &std::fs::File,
+    entries: &[Entry],
+) -> Result<(bool, Option<String>)> {
+    let root = LocalDir(parent.try_clone()?);
+    let mut warnings = Vec::new();
+    let mut changed = false;
+    for entry in entries {
+        let slot = &entry.name;
+        let Some(id) = slot.strip_prefix(".fernruf-sftp-") else {
+            continue;
+        };
+        if entry.kind != Kind::Directory
+            || !uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
+        {
+            continue;
+        }
+        let result = (|| -> Result<()> {
+            let stage = root.dir(slot)?;
+            stage.private()?;
+            require_private_acl(&stage.0)?;
+            stage.lock(true)?;
+            let plan: LocalPlan = serde_json::from_reader(stage.file("recovery.json")?.take(8192))?;
+            check_name(&plan.name)?;
+            if plan.parent != root.id()? {
+                return Err("Recovery parent changed".into());
+            }
+            let original = match stage.file("original") {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // No public entry is missing due to this operation.
+                    warnings.push(format!("{} — {slot} (interrupted preparation)", plan.name));
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if identity(&original.metadata()?) != plan.original {
+                return Err(format!("{}: displaced file changed", plan.name).into());
+            }
+            drop(original);
+            // Never replace another writer, including a writer racing this recovery.
+            if let Ok(file) = root.file(&plan.name) {
+                if identity(&file.metadata()?) == plan.incoming {
+                    stage.replace_private("recovery.json", "published.json")?;
+                    warnings.push(format!("{} — previous copy in {slot}/original", plan.name));
+                    return Ok(());
+                }
+            }
+            stage
+                .publish("original", &root, &plan.name, false)
+                .map_err(|e| format!("{} — original in {slot}/original: {e}", plan.name))?;
+            changed = true;
+            stage.replace_private("recovery.json", "restored.json")?;
+            warnings.push(format!("{} — restored, staging in {slot}", plan.name));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            warnings.push(format!("{slot}: {e}"));
+        }
+    }
+    Ok((changed, (!warnings.is_empty()).then(|| warnings.join("\n"))))
+}
+
+// Pin B before the prompt. After capture, compare the actual displaced inode
+// while the pin still prevents inode reuse. Both publication and undo are exclusive.
+#[cfg(target_os = "macos")]
+pub(super) fn rename_checked(
+    parent: &std::fs::File,
+    from: &str,
+    to: &str,
+    pin: std::fs::File,
+) -> Result<()> {
+    let root = LocalDir(parent.try_clone()?);
+    let old = pin.metadata()?;
+    let new = root.file(from)?.metadata()?;
+    let slot = format!(".fernruf-sftp-{}", uuid::Uuid::new_v4());
+    root.mkdir(&slot)?;
+    let stage = root.dir(&slot)?;
+    stage.private()?;
+    require_private_acl(&stage.0)?;
+    record_local(&root, &stage, to, &old, &new)?;
+    root.publish(to, &stage, "original", false)?;
+    let result = (|| -> Result<()> {
+        if identity(&stage.file("original")?.metadata()?) != identity(&old) {
+            return Err("Цель изменилась после подтверждения".into());
+        }
+        drop(pin);
+        stage.quiesce("original", "original-link")?;
+        root.publish(from, &root, to, false)?;
+        Ok(())
+    })();
+    if let Err(ref e) = result {
+        stage
+            .publish("original", &root, to, false)
+            .map_err(|undo| format!("{e}. {to} — {slot}/original: {undo}"))?;
+        stage.discard("original-link", false)?;
+    } else {
+        stage.discard("original", false)?;
+    }
+    stage.discard("recovery.json", false)?;
+    root.discard(&slot, true)?;
+    result
 }
