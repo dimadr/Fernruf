@@ -1,6 +1,6 @@
 # Fernruf
 
-**[Download Fernruf 0.8.5 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.5/Fernruf_0.8.5_aarch64.dmg)** · [Release notes and SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.5)
+**[Download Fernruf 0.8.6 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg)** · [Release notes and SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)
 
 macOS 13+ · Apple Silicon (ARM64) · Free · FSAL-1.0
 
@@ -56,6 +56,11 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
 
 Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files.
+
+### Changes in 0.8.6 RC
+
+- Safer SFTP rename on supported OpenSSH servers, improved interrupted transfer recovery, backup and synchronization reliability, App Lock and SSH process cleanup, and macOS packaging checks.
+- Three native macOS checks remain pending. See the [changelog](CHANGELOG.md).
 
 ### Changes in 0.8.5
 
@@ -139,7 +144,7 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.5 DMG has been built and verified; the release candidate is available for download. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
+The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.6 RC DMG is available for download. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
 
 **SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
 
