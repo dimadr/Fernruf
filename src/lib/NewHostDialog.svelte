@@ -19,7 +19,10 @@
   let busy = $state(false);
   let message = $state('');
   let error = $state('');
-  let publicKey = $state('');
+  let keyGeneration = 0;
+  let validatedKey = $state<{ scope: string; text: string }>();
+  const keyScope = $derived(JSON.stringify([draft.keyMode, draft.keyMode === 'new' ? draft.newKeyName : draft.key]));
+  const publicKey = $derived(validatedKey?.scope === keyScope ? validatedKey.text : '');
   let publicKeyField = $state<HTMLTextAreaElement>();
   let preview = $state('');
   let savedAlias = $state('');
@@ -40,11 +43,15 @@
 
   // Публичный ключ выбранного существующего ключа показывается сразу.
   $effect(() => {
-    if (draft.keyMode !== 'existing' || !draft.key) return;
-    const path = draft.key;
-    void invoke<string>('ssh_public_key', { path })
-      .then(key => { if (draft.key === path) publicKey = key; })
-      .catch(() => { publicKey = ''; });
+    const scope = keyScope;
+    const generation = ++keyGeneration;
+    validatedKey = undefined;
+    if (draft.keyMode === 'existing' && draft.key) {
+      void invoke<string>('ssh_public_key', { path: draft.key })
+        .then(text => { if (generation === keyGeneration && scope === keyScope) validatedKey = { scope, text }; })
+        .catch(() => { if (generation === keyGeneration && scope === keyScope) validatedKey = undefined; });
+    }
+    return () => { ++keyGeneration; };
   });
 
   // Атомарный живой предпросмотр записи: Rust собирает блок по тем же правилам, что и при сохранении.
@@ -54,12 +61,13 @@
       preview = '';
       return;
     }
+    let active = true;
     const timer = window.setTimeout(() => {
       void invoke<string>('ssh_host_preview', { entry })
-        .then(block => { preview = block; })
-        .catch(() => { preview = ''; });
+        .then(block => { if (active) preview = block; })
+        .catch(() => { if (active) preview = ''; });
     }, 150);
-    return () => window.clearTimeout(timer);
+    return () => { active = false; window.clearTimeout(timer); };
   });
 
   onMount(() => {
@@ -90,6 +98,7 @@
   }
 
   async function copy() {
+    if (!publicKey || busy) return;
     try {
       await navigator.clipboard.writeText(publicKey);
       message = t('app.copied');
@@ -165,6 +174,11 @@
       {/if}
     </label>
     <label class="choice"><input type="radio" value="new" bind:group={draft.keyMode} /> {t('newhost.keyNew')}</label>
+    <!-- Пароль вводит сам пользователь в терминале: в диалоге поля для него нет. -->
+    <label class="choice"><input type="radio" value="password" bind:group={draft.keyMode} /> {t('newhost.keyPassword')}</label>
+    {#if draft.keyMode === 'password'}
+      <p class="password">{t('newhost.passwordHint')}</p>
+    {/if}
 
     {#if draft.keyMode === 'new'}
       <div class="grid nested">
@@ -181,10 +195,14 @@
       </div>
       <p>{t('newhost.passphraseHint')}</p>
       <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
+        const generation = ++keyGeneration;
+        const scope = keyScope;
+        validatedKey = undefined;
         const made = await invoke<{ path: string; public_key: string; agent: boolean }>('ssh_key_generate', {
           request: { name: draft.newKeyName.trim(), comment: draft.comment.trim(), passphrase: draft.passphrase, add_to_agent: draft.addToAgent }
         });
-        publicKey = made.public_key;
+        if (scope !== keyScope || generation !== keyGeneration) return;
+        validatedKey = { scope, text: made.public_key };
         draft.passphrase = '';
         message = t('newhost.generated', { path: made.path }) + (made.agent ? t('newhost.generatedAgent') : '');
       })}>{t('newhost.generate')}</Button>
@@ -266,6 +284,7 @@
   .choice { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; flex-wrap: wrap; }
   .choice input { accent-color: var(--ring); }
   .nested { margin: 4px 0 4px 24px; }
+  .password { margin: 0 0 0 24px; color: var(--muted-foreground); font-size: 11px; overflow-wrap: anywhere; }
   .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; }
   .public { margin-top: 14px; display: grid; gap: 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }

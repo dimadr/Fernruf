@@ -14,7 +14,17 @@ export type TreeNode = { group: Group; children: TreeNode[]; servers: string[] }
 
 export const organisationKey = 'dashboard.organisation.v1';
 export const NAME_MAX = 128;
-export const GROUP_MAX = 256;
+export const SYNC_RECORD_MAX = 4096;
+export const GROUP_MAX = SYNC_RECORD_MAX;
+
+export function checkRecordCount(count: number) {
+  if (count > SYNC_RECORD_MAX) throw Error('sync_record_limit');
+}
+
+export function checkOrganisationSize(org: Organisation) {
+  const aliases = new Set([...Object.keys(org.members), ...org.favourites]);
+  checkRecordCount(org.groups.length + aliases.size + org.favourites.length);
+}
 export const aliasPattern = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/;
 export const validAlias = (value: unknown): value is string =>
   typeof value === 'string' && aliasPattern.test(value);
@@ -67,13 +77,21 @@ export function readOrganisation(raw: string | null): Organisation {
       ids.add(id);
       result.groups.push({ id, name: name.trim(), parentId: typeof parentId === 'string' && parentId ? parentId : null });
     }
-    if (result.groups.length > GROUP_MAX) result.groups.length = GROUP_MAX;
+    checkRecordCount(result.groups.length);
     // Родителя, которого нет, считаем корнем.
     for (const group of result.groups) if (group.parentId !== null && !ids.has(group.parentId)) group.parentId = null;
-    // Циклы разрываются в корне.
-    for (const group of result.groups) if (isDescendant(result.groups, group.id, group.parentId)) group.parentId = null;
-    // Ограничиваем глубину, чтобы дерево оставалось обозримым.
-    for (const group of result.groups) if (depthOf(result.groups, group.id) >= 16) group.parentId = null;
+    const byId = new Map(result.groups.map(g => [g.id, g]));
+    const checked = new Set<string>();
+    for (const group of result.groups) {
+      const path = new Set<string>();
+      let node: Group | undefined = group;
+      while (node && !checked.has(node.id)) {
+        if (path.has(node.id)) { node.parentId = null; break; }
+        path.add(node.id);
+        node = node.parentId ? byId.get(node.parentId) : undefined;
+      }
+      for (const id of path) checked.add(id);
+    }
   }
   if (source.members && typeof source.members === 'object' && !Array.isArray(source.members)) {
     for (const [alias, groupId] of Object.entries(source.members)) {
@@ -83,6 +101,7 @@ export function readOrganisation(raw: string | null): Organisation {
   if (Array.isArray(source.favourites)) {
     result.favourites = [...new Set(source.favourites.filter(validAlias))];
   }
+  checkOrganisationSize(result);
   return result;
 }
 

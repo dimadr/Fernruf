@@ -1,8 +1,8 @@
 [package]
 name = "ssh-manager"
-version = "0.8.2"
+version = "0.8.5"
 description = "Fernruf — local-first SSH client and server manager"
-authors = ["you"]
+authors = ["dimadr <dimadr@me.com>"]
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -30,6 +30,7 @@ argon2 = { version = "0.5", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 uuid = { version = "1", features = ["v4", "v5"] }
 zeroize = "1"
+sha2 = "0.11"
 tauri-plugin-dialog = "2"
 
 

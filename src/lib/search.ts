@@ -3,7 +3,7 @@
 
 import { groupPath, type Organisation } from './organisation.ts';
 
-export type HostDetails = { alias: string; hostname: string; port: number | null; user: string | null };
+export type HostDetails = { alias: string; hostname: string; port: number | null; user: string | null; password: boolean };
 
 const normalise = (value: string): string => value.normalize('NFC').toLocaleLowerCase();
 

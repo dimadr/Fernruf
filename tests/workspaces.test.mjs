@@ -139,3 +139,14 @@ test('invalid saved structures fall back or skip corrupt records and duplicate I
   assert.deepEqual(restored.items.map(item => item.tabs.order), [[2], []]);
   assert.deepEqual(mountedWorkspaceTabs(restored), []);
 });
+
+test('restoring a workspace shows only configured SSH aliases and keeps local terminals', () => {
+  let state = defaultWorkspaces();
+  for (const [host, kind] of [['old','ssh'], ['current','ssh'], ['zsh','local']]) {
+    state = openWorkspaceTab(state, 1, host, kind);
+  }
+  assert.equal(configuredWorkspaceTabs(state, ['current']), state);
+  const restored = readWorkspaces(writeWorkspaces(state));
+  const {tabs} = configuredWorkspaceTabs(restored, ['current']).items[0];
+  assert.deepEqual(tabs.order.map(id => tabs.byId[id].host), ['current', 'zsh']);
+});

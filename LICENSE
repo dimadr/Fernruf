@@ -1,0 +1,86 @@
+# Fernruf Source Available License
+Version 1.0 — December 11, 2026
+
+Copyright © 2026 dimadr.
+All rights reserved except as expressly granted herein.
+
+### 1. Definitions
+
+"Software" means Fernruf, including its original source code, executable binaries, documentation, and other copyright-protected materials distributed under this License.
+
+"Licensor" means the lawful copyright holder of the Software.
+
+"Licensee" means any individual or legal entity exercising rights granted under this License.
+
+### 2. Grant of License
+
+Subject to compliance with these terms, the Licensor grants the Licensee a worldwide, royalty-free, non-exclusive license for the duration of the applicable copyright protection to:
+
+- Install, execute and use the Software for personal, professional, educational, governmental or commercial purposes.
+- Access, study and analyze its source code.
+- Modify the Software exclusively for the Licensee's own internal use.
+- Reproduce and redistribute unmodified copies of the Software free of charge, provided that all copyright notices and this License remain intact.
+
+No payment, subscription or registration with the Licensor is required to exercise these rights.
+
+### 3. Restrictions
+
+Unless expressly authorized by the Licensor in advance and in writing, the Licensee shall not:
+
+- Sell, resell, rent, sublicense for consideration or otherwise commercially distribute the Software or its modified versions.
+- Make access to the Software or its modified versions conditional upon payment.
+- Incorporate, adapt or reuse any copyright-protected portion of the Software in another product, application, library, service or derivative work, except for internal modifications expressly permitted under Section 2.
+- Distribute modified versions or derivative works of the Software.
+- Remove or conceal copyright notices or falsely claim authorship or ownership of the Software.
+
+The use of the Software as an internal working tool in a commercial organization, including revenue-generating activities, is expressly permitted.
+
+### 4. Voluntary Contributions
+
+Voluntary financial contributions to the Licensor are permitted.
+
+Such contributions do not constitute payment for a license, additional functionality, technical support, warranty or any additional rights.
+
+### 5. Third-Party Components
+
+Third-party components included in or distributed with the Software remain subject to their respective licenses.
+
+Nothing in this License restricts rights independently granted under those licenses.
+
+### 6. Ownership and Reserved Rights
+
+All intellectual property rights not expressly granted under this License remain with their respective lawful holders.
+
+No ownership rights are transferred to the Licensee. No rights to trademarks, logos or other identifying marks are granted, except as necessary to identify the original Software accurately.
+
+### 7. Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, SECURITY, RELIABILITY AND NON-INFRINGEMENT.
+
+The Licensor is under no obligation to provide maintenance, updates, technical support or continued development.
+
+### 8. Limitation of Liability
+
+To the maximum extent permitted by applicable law, the Licensor shall not be liable for any direct, indirect, incidental, consequential or special damages, including loss of data, revenue, profits or business continuity, arising from the use of, or inability to use, the Software.
+
+Nothing in this License excludes liability that cannot lawfully be excluded or limited.
+
+### 9. Acceptance and Termination
+
+By exercising any rights granted under this License, the Licensee accepts its terms.
+
+Any material breach terminates the rights granted to the Licensee under this License, subject to mandatory provisions of applicable law.
+
+Termination does not affect the rights of compliant third-party recipients.
+
+### 10. Final Provisions
+
+If any provision is held unenforceable, the remaining provisions shall remain effective.
+
+Any rights beyond those expressly granted herein require the Licensor's prior written authorization.
+
+Nothing in this License restricts rights that cannot be limited by agreement under applicable law.
+
+In the event of discrepancies between language versions, the English version shall prevail.
+
+Licensor contact: https://github.com/dimadr

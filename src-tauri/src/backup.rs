@@ -1,3 +1,8 @@
+#[cfg(unix)]
+pub(crate) mod transaction;
+#[cfg(windows)]
+#[path = "backup/transaction_windows.rs"]
+pub(crate) mod transaction;
 use crate::workspace_snapshot::WorkspaceSnapshot;
 use crate::ssh_runner::valid_alias;
 use crate::sync::crypto;
@@ -7,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -16,6 +21,10 @@ use std::{
 };
 #[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::path::Component;
 use tauri::State;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -206,7 +215,8 @@ impl Archive {
         let mut names = BTreeSet::new();
         let mut ids = BTreeSet::new();
         for group in &self.groups {
-            if !valid_text(&group.name, 128) || !names.insert(group.name.as_str()) {
+            if !valid_text(&group.name, 128)
+                || (self.schema_version == SCHEMA_V1 && !names.insert(group.name.as_str())) {
                 return Err("Некорректная или повторяющаяся группа в архиве".into());
             }
             match &group.id {
@@ -441,7 +451,7 @@ fn open(passphrase: &str, bytes: &[u8]) -> Result<Archive, String> {
 }
 
 fn home() -> Result<PathBuf, String> {
-    crate::platform::paths::home_dir().map_err(|_| "Домашний каталог не задан".into())
+    crate::platform::paths::home_dir().map_err(|_| "Домашний каталог недоступен".into())
 }
 
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
@@ -454,12 +464,13 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
         let mut options = OpenOptions::new();
         options.read(true);
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
         options.open(path)
     }
 }
 
 #[cfg_attr(windows, allow(dead_code))] // used by host setup once it is ported
+#[cfg(windows)]
 fn read_limited(path: &Path, limit: usize) -> Result<String, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -487,6 +498,47 @@ pub struct KeyCandidate {
 }
 
 #[cfg_attr(windows, allow(dead_code))] // used by host setup once it is ported
+#[cfg(unix)]
+pub(crate) fn candidates(home: &Path) -> Result<Vec<KeyCandidate>, String> {
+    use nix::{dir::Dir, fcntl::{openat, AtFlags, OFlag}, sys::stat::{fstatat, Mode, SFlag}};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut entries = match Dir::open(&home.join(".ssh"), flags, Mode::empty()) {
+        Ok(dir) => dir,
+        Err(nix::errno::Errno::ENOENT) => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let fd = entries.as_raw_fd();
+    let mut result = Vec::new();
+    for entry in entries.iter().take(MAX_FILES + 2) {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let Ok(name) = entry.file_name().to_str() else {continue};
+        if matches!(name, "." | "..") || name.ends_with(".pub") || !valid_text(name,255) {continue;}
+        let Ok(raw) = openat(Some(fd), entry.file_name(), OFlag::O_RDONLY | OFlag::O_NOFOLLOW |
+            OFlag::O_NONBLOCK | OFlag::O_CLOEXEC, Mode::empty()) else {continue};
+        let mut file = unsafe { File::from_raw_fd(raw) };
+        let meta = file.metadata().map_err(|error|error.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_KEY as u64 {continue;}
+        // Identify the envelope without loading the encoded private key body.
+        let mut prefix = [0;11];
+        if file.read_exact(&mut prefix).is_err() || &prefix != b"-----BEGIN " {continue;}
+        let mut marker = Vec::new();
+        for byte in file.take(64).bytes() {
+            let Ok(byte) = byte else {break};
+            if matches!(byte, b'\r' | b'\n') {break;}
+            marker.push(byte);
+        }
+        if !marker.ends_with(b"PRIVATE KEY-----") {continue;}
+        let public = format!("{name}.pub");
+        let has_public = fstatat(Some(fd), public.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|s| SFlag::from_bits_truncate(s.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG);
+        result.push(KeyCandidate {path: format!(".ssh/{name}"), bytes:meta.len(), has_public});
+    }
+    result.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(result)
+}
+
+#[cfg(windows)]
 pub(crate) fn candidates(home: &Path) -> Result<Vec<KeyCandidate>, String> {
     let home = home.canonicalize().map_err(|error| error.to_string())?;
     let dir = home.join(".ssh");
@@ -580,11 +632,14 @@ fn output_path(home: &Path, raw: &str) -> Result<PathBuf, String> {
     if !parent.is_dir() {
         return Err("Каталог для архива не существует".into());
     }
-    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err("Нельзя записывать архив через символическую ссылку".into());
-    }
-    if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
-        return Err("Путь архива не является файлом".into());
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("Нельзя записывать архив через символическую ссылку".into());
+        }
+        Ok(meta) if !meta.is_file() => return Err("Путь архива не является файлом".into()),
+        Ok(_) => return Err("Архив с таким именем уже существует".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
     #[cfg(windows)]
     {
@@ -667,13 +722,28 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
         let mut file = create_temp(&temp, 0o600)?;
         file.write_all(&bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
-        drop(file);
-        replace_temp(&temp, &path)
+        #[cfg(windows)]
+        {
+            drop(file);
+            replace_temp(&temp, &path)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+            crate::local::rename_exclusive(nix::libc::AT_FDCWD, temp.as_os_str(), path.as_os_str()).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    "Архив с таким именем уже существует".into()
+                } else {
+                    error.to_string()
+                }
+            })
+        }
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
+    let _ = fs::remove_file(&temp);
     result?;
+    sync_parent(&path);
     let bytes = fs::metadata(&path)
         .map_err(|error| error.to_string())?
         .len();
@@ -712,75 +782,59 @@ pub struct Preview {
     pub created_at: i64,
     pub app_version: String,
     pub profiles: Vec<String>,
-    pub groups: Vec<String>,
+    pub groups: Vec<GroupInput>,
     pub settings: Vec<String>,
     pub workspaces: Option<Vec<Option<String>>>,
     pub config: Vec<PreviewFile>,
     pub keys: Vec<PreviewKey>,
+    #[serde(skip)]
+    targets: TargetVersions,
 }
 
-fn target_state(home: &Path, relative: &str) -> Result<(bool, Option<String>), String> {
-    let path = safe_relative(relative)?;
-    let mut current = home.to_path_buf();
-    let parts: Vec<_> = path.components().collect();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        let Component::Normal(name) = part else {
-            return Err("Недопустимый путь в архиве".into());
-        };
-        current.push(name);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Ok((false, Some("Символическая ссылка в пути".into())));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Ok((false, Some("Компонент пути не является каталогом".into())));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    match fs::symlink_metadata(home.join(path)) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Ok((false, Some("Целевой файл — символическая ссылка".into())))
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            Ok((false, Some("Целевой путь не является файлом".into())))
-        }
-        Ok(_) => Ok((true, None)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((false, None)),
-        Err(error) => Err(error.to_string()),
-    }
+#[cfg(unix)]
+fn target_state(home: &Path, relative: &str) -> Result<(Option<FileVersion>, Option<String>), String> {
+    transaction::preview_target(home, relative)
 }
 
+#[cfg(unix)]
 fn preview(home: &Path, archive: &Archive) -> Result<Preview, String> {
     archive.validate()?;
     let home = home.canonicalize().map_err(|error| error.to_string())?;
+    let mut targets = TargetVersions::new();
     let mut config = Vec::new();
     for file in &archive.config {
-        let (exists, blocked) = target_state(&home, &file.path)?;
+        let (version, blocked) = target_state(&home, &file.path)?;
+        if blocked.is_none() {
+            targets.insert(file.path.clone(), version);
+        }
         config.push(PreviewFile {
             path: file.path.clone(),
             bytes: file.data.len() as u64,
-            exists,
+            exists: version.is_some(),
             blocked,
         });
     }
     let mut keys = Vec::new();
     for key in &archive.keys {
-        let (exists, blocked) = target_state(&home, &key.path)?;
+        let (version, blocked) = target_state(&home, &key.path)?;
         let public_path = format!("{}.pub", key.path);
-        let (public_exists, public_blocked) = if key.public.is_some() {
+        let (public_version, public_blocked) = if key.public.is_some() {
             target_state(&home, &public_path)?
         } else {
-            (false, None)
+            (None, None)
         };
+        if blocked.is_none() {
+            targets.insert(key.path.clone(), version);
+        }
+        if key.public.is_some() && public_blocked.is_none() {
+            targets.insert(public_path.clone(), public_version);
+        }
         keys.push(PreviewKey {
             path: key.path.clone(),
             bytes: key.private.len() as u64,
             has_public: key.public.is_some(),
-            exists,
-            public_exists,
+            exists: version.is_some(),
+            public_exists: public_version.is_some(),
             blocked: blocked.or(public_blocked),
         });
     }
@@ -793,11 +847,7 @@ fn preview(home: &Path, archive: &Archive) -> Result<Preview, String> {
             .iter()
             .map(|profile| profile.alias.clone())
             .collect(),
-        groups: archive
-            .groups
-            .iter()
-            .map(|group| group.name.clone())
-            .collect(),
+        groups: archive.groups.clone(),
         settings: archive.settings.keys().cloned().collect(),
         workspaces: archive
             .workspaces
@@ -805,6 +855,149 @@ fn preview(home: &Path, archive: &Archive) -> Result<Preview, String> {
             .map(|snapshot| snapshot.names().map(|name| name.map(str::to_owned)).collect()),
         config,
         keys,
+        targets,
+    })
+}
+
+#[cfg(windows)]
+fn file_version(path: &Path) -> std::io::Result<Option<FileVersion>> {
+    use std::io::ErrorKind;
+    use std::time::UNIX_EPOCH;
+    let file = match crate::platform::windows::file::open_readonly_nofollow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let (device, inode) = crate::platform::windows::file::file_identity(&file)?;
+    let stamp = |time: std::io::Result<SystemTime>| {
+        time.ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or_default()
+    };
+    Ok(Some(FileVersion {
+        device,
+        inode,
+        size: metadata.len(),
+        mode: 0,
+        modified: stamp(metadata.modified()),
+        changed: stamp(metadata.created()),
+    }))
+}
+
+#[cfg(windows)]
+fn target_state(
+    home: &Path,
+    relative: &str,
+) -> Result<(Option<FileVersion>, Option<String>), String> {
+    use crate::platform::windows::file::is_reparse_point;
+    let path = safe_relative(relative)?;
+    let mut current = home.to_path_buf();
+    let parts: Vec<_> = path.components().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let Component::Normal(name) = part else {
+            return Err("Недопустимый путь в архиве".into());
+        };
+        current.push(name);
+        match is_reparse_point(&current) {
+            Ok(true) => {
+                return Ok((None, Some("Символическая ссылка в пути".into())));
+            }
+            Ok(false) if !current.is_dir() => {
+                return Ok((
+                    None,
+                    Some("Компонент пути не является каталогом".into()),
+                ));
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let target = home.join(path);
+    match is_reparse_point(&target) {
+        Ok(true) => Ok((
+            None,
+            Some("Целевой файл — символическая ссылка".into()),
+        )),
+        Ok(false) => match file_version(&target) {
+            Ok(version) => Ok((version, None)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+            Err(_) if target.exists() => Ok((
+                None,
+                Some("Целевой путь не является обычным файлом".into()),
+            )),
+            Err(_) => Ok((None, None)),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn preview(home: &Path, archive: &Archive) -> Result<Preview, String> {
+    archive.validate()?;
+    let home = home.canonicalize().map_err(|error| error.to_string())?;
+    let mut targets = TargetVersions::new();
+    let mut config = Vec::new();
+    for file in &archive.config {
+        let (version, blocked) = target_state(&home, &file.path)?;
+        if blocked.is_none() {
+            targets.insert(file.path.clone(), version);
+        }
+        config.push(PreviewFile {
+            path: file.path.clone(),
+            bytes: file.data.len() as u64,
+            exists: version.is_some(),
+            blocked,
+        });
+    }
+    let mut keys = Vec::new();
+    for key in &archive.keys {
+        let (version, blocked) = target_state(&home, &key.path)?;
+        let public_path = format!("{}.pub", key.path);
+        let (public_version, public_blocked) = if key.public.is_some() {
+            target_state(&home, &public_path)?
+        } else {
+            (None, None)
+        };
+        if blocked.is_none() {
+            targets.insert(key.path.clone(), version);
+        }
+        if key.public.is_some() && public_blocked.is_none() {
+            targets.insert(public_path.clone(), public_version);
+        }
+        keys.push(PreviewKey {
+            path: key.path.clone(),
+            bytes: key.private.len() as u64,
+            has_public: key.public.is_some(),
+            exists: version.is_some(),
+            public_exists: public_version.is_some(),
+            blocked: blocked.or(public_blocked),
+        });
+    }
+    Ok(Preview {
+        token: String::new(),
+        created_at: archive.created_at,
+        app_version: archive.app_version.clone(),
+        profiles: archive
+            .profiles
+            .iter()
+            .map(|profile| profile.alias.clone())
+            .collect(),
+        groups: archive.groups.clone(),
+        settings: archive.settings.keys().cloned().collect(),
+        workspaces: archive
+            .workspaces
+            .as_ref()
+            .map(|snapshot| snapshot.names().map(|name| name.map(str::to_owned)).collect()),
+        config,
+        keys,
+        targets,
     })
 }
 
@@ -814,6 +1007,10 @@ pub struct ImportSelection {
     pub profiles: Vec<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(skip)]
+    targets: Option<TargetVersions>,
     #[serde(default)]
     pub settings: Vec<String>,
     #[serde(default)]
@@ -843,6 +1040,19 @@ pub struct ImportResult {
     pub journal: Vec<ImportJournalEntry>,
 }
 
+type TargetVersions = BTreeMap<String, Option<FileVersion>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FileVersion {
+    device: u64,
+    inode: u64,
+    size: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(windows)]
 struct StagedFile {
     path: String,
     target: PathBuf,
@@ -852,6 +1062,7 @@ struct StagedFile {
     committed: bool,
 }
 
+#[cfg(windows)]
 fn read_bytes(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -871,6 +1082,7 @@ fn read_bytes(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(bytes)
 }
 
+#[cfg(windows)]
 fn ensure_parent(home: &Path, relative: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
     let parent = relative.parent().ok_or("Некорректный путь в архиве")?;
     let mut current = home.to_path_buf();
@@ -915,6 +1127,7 @@ fn ensure_parent(home: &Path, relative: &Path, created: &mut Vec<PathBuf>) -> Re
     Ok(())
 }
 
+#[cfg(windows)]
 fn temp_path(target: &Path) -> Result<PathBuf, String> {
     let parent = target.parent().ok_or("Некорректный путь в архиве")?;
     let name = target.file_name().ok_or("Некорректный путь в архиве")?;
@@ -943,8 +1156,23 @@ fn create_temp(path: &Path, mode: u32) -> Result<File, String> {
     Ok(file)
 }
 
+#[cfg(unix)]
+impl From<&fs::Metadata> for FileVersion {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            mode: meta.mode() & 0o777,
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
 /// Replaces `path` with `temp`. Windows distinguishes an atomic replacement
 /// from a plain rename that refuses an existing destination.
+#[cfg(windows)]
 fn replace_temp(temp: &Path, path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -972,6 +1200,7 @@ fn sync_parent(path: &Path) {
     let _ = path;
 }
 
+#[cfg(windows)]
 fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     let temp = temp_path(path)?;
     let result = (|| {
@@ -989,6 +1218,7 @@ fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     result
 }
 
+#[cfg(windows)]
 fn stage_relative(
     home: &Path,
     relative: &str,
@@ -1042,27 +1272,43 @@ fn stage_relative(
     Ok(())
 }
 
+#[cfg(windows)]
 fn commit_staged(
     staged: &mut [StagedFile],
+    captured: &BTreeMap<String, Option<FileVersion>>,
+    home: &Path,
     mut should_fail: impl FnMut(usize) -> bool,
 ) -> Result<(), String> {
     for (index, entry) in staged.iter_mut().enumerate() {
         if should_fail(index) {
             return Err(format!("Не удалось записать {}", entry.path));
         }
+        // Recheck right before publication: the file may have changed after the
+        // preview or while the other entries were being staged.
+        let (current, blocked) = target_state(home, &entry.path)?;
+        if let Some(reason) = blocked {
+            return Err(format!("{}: {reason}", entry.path));
+        }
+        if captured.get(&entry.path) != Some(&current) {
+            return Err("Целевой файл изменился после предпросмотра".into());
+        }
         if fs::symlink_metadata(&entry.target)
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
-            return Err(format!("{}: символическая ссылка", entry.path));
+            return Err("Целевой файл — символическая ссылка".into());
         }
         replace_temp(&entry.temp, &entry.target)
             .map_err(|error| format!("{}: {error}", entry.path))?;
         entry.committed = true;
         sync_parent(&entry.target);
     }
+    if should_fail(staged.len()) {
+        return Err("Восстановление прервано".into());
+    }
     Ok(())
 }
 
+#[cfg(windows)]
 fn rollback(staged: &mut [StagedFile], created: &[PathBuf]) -> Vec<String> {
     let mut failures = Vec::new();
     for entry in staged.iter_mut().rev() {
@@ -1088,6 +1334,7 @@ fn rollback(staged: &mut [StagedFile], created: &[PathBuf]) -> Vec<String> {
     failures
 }
 
+#[cfg(windows)]
 fn rollback_error(error: String, failures: &[String]) -> String {
     if failures.is_empty() {
         format!("{error}. Изменения откатаны")
@@ -1096,6 +1343,7 @@ fn rollback_error(error: String, failures: &[String]) -> String {
     }
 }
 
+#[cfg(test)]
 fn import(
     home: &Path,
     archive: &Archive,
@@ -1122,7 +1370,6 @@ fn import_inner(
     should_fail: impl FnMut(usize) -> bool,
 ) -> Result<ImportResult, String> {
     archive.validate()?;
-    let home = home.canonicalize().map_err(|error| error.to_string())?;
     let workspaces = if selection.workspaces {
         Some(archive.workspaces.clone().ok_or("В архиве отсутствует компоновка")?)
     } else {
@@ -1130,6 +1377,10 @@ fn import_inner(
     };
     let profile_names: BTreeSet<_> = archive.profiles.iter().map(|p| &p.alias).collect();
     let group_names: BTreeSet<_> = archive.groups.iter().map(|g| &g.name).collect();
+    let group_ids: BTreeSet<_> = archive.groups.iter().filter_map(|g| g.id.as_ref()).collect();
+    if selection.group_ids.iter().any(|id| !group_ids.contains(id)) {
+        return Err("Выбранная группа отсутствует в архиве".into());
+    }
     let settings: BTreeSet<_> = archive.settings.keys().collect();
     let config_paths: BTreeSet<_> = archive.config.iter().map(|f| &f.path).collect();
     let key_paths: BTreeSet<_> = archive.keys.iter().map(|k| &k.path).collect();
@@ -1159,107 +1410,141 @@ fn import_inner(
         }
     }
 
-    let mut conflicts = BTreeSet::new();
-    for file in archive
-        .config
-        .iter()
-        .filter(|file| selection.config.contains(&file.path))
-    {
-        let (exists, blocked) = target_state(&home, &file.path)?;
-        if let Some(reason) = blocked {
-            return Err(format!("{}: {reason}", file.path));
+    #[cfg(unix)]
+    let journal: Vec<ImportJournalEntry> = {
+        let mut files = Vec::new();
+        for file in archive.config.iter().filter(|file| selection.config.contains(&file.path)) {
+            let mode = if file.mode == 0 || file.mode & 0o022 != 0 { 0o600 } else { file.mode & 0o777 };
+            files.push(transaction::Input::new(file.path.clone(), file.data.as_bytes(), mode, overwrite_config));
         }
-        if exists && !overwrite_config {
-            conflicts.insert(file.path.clone());
-        }
-    }
-    for key in archive
-        .keys
-        .iter()
-        .filter(|key| selection.keys.contains(&key.path))
-    {
-        let (exists, blocked) = target_state(&home, &key.path)?;
-        if let Some(reason) = blocked {
-            return Err(format!("{}: {reason}", key.path));
-        }
-        if exists && !overwrite_keys {
-            conflicts.insert(key.path.clone());
-        }
-        if key.public.is_some() {
-            let public = format!("{}.pub", key.path);
-            let (exists, blocked) = target_state(&home, &public)?;
-            if let Some(reason) = blocked {
-                return Err(format!("{public}: {reason}"));
-            }
-            if exists && !overwrite_keys {
-                conflicts.insert(public);
+        for key in archive.keys.iter().filter(|key| selection.keys.contains(&key.path)) {
+            files.push(transaction::Input::new(key.path.clone(), key.private.as_bytes(), 0o600, overwrite_keys));
+            if let Some(public) = &key.public {
+                files.push(transaction::Input::new(format!("{}.pub", key.path), public.as_bytes(), 0o644, overwrite_keys));
             }
         }
-    }
-    if !conflicts.is_empty() {
-        return Err(format!(
-            "Требуется подтверждение перезаписи: {}",
-            conflicts.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
+        if !files.is_empty() {
+            transaction::restore(home, &files, selection.targets.as_ref(), should_fail)?;
+        }
+        files
+            .iter()
+            .map(|entry| ImportJournalEntry {
+                path: entry.path.clone(),
+                action: "restored",
+            })
+            .collect()
+    };
 
-    let mut staged = Vec::new();
-    let mut created = Vec::new();
-    let stage_result = (|| {
+    #[cfg(windows)]
+    let journal: Vec<ImportJournalEntry> = {
+        let home = home.canonicalize().map_err(|error| error.to_string())?;
+        let mut conflicts = BTreeSet::new();
+        let mut captured: BTreeMap<String, Option<FileVersion>> = BTreeMap::new();
+        let mut check = |path: &str, overwrite: bool| -> Result<(), String> {
+            let (version, blocked) = target_state(&home, path)?;
+            if let Some(reason) = blocked {
+                return Err(format!("{path}: {reason}"));
+            }
+            if let Some(preview) = &selection.targets {
+                if preview.get(path) != Some(&version) {
+                    return Err("Целевой файл изменился после предпросмотра".into());
+                }
+            }
+            if version.is_some() && !overwrite {
+                conflicts.insert(path.to_string());
+            }
+            captured.insert(path.to_string(), version);
+            Ok(())
+        };
         for file in archive
             .config
             .iter()
             .filter(|file| selection.config.contains(&file.path))
         {
-            let mode = if file.mode == 0 || file.mode & 0o022 != 0 {
-                0o600
-            } else {
-                file.mode & 0o777
-            };
-            stage_relative(
-                &home,
-                &file.path,
-                file.data.as_bytes(),
-                mode,
-                &mut staged,
-                &mut created,
-            )?;
+            check(&file.path, overwrite_config)?;
         }
         for key in archive
             .keys
             .iter()
             .filter(|key| selection.keys.contains(&key.path))
         {
-            stage_relative(
-                &home,
-                &key.path,
-                key.private.as_bytes(),
-                0o600,
-                &mut staged,
-                &mut created,
-            )?;
-            if let Some(public) = &key.public {
-                let public_path = format!("{}.pub", key.path);
+            check(&key.path, overwrite_keys)?;
+            if key.public.is_some() {
+                check(&format!("{}.pub", key.path), overwrite_keys)?;
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "Требуется подтверждение перезаписи: {}",
+                conflicts.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+
+        let mut staged = Vec::new();
+        let mut created = Vec::new();
+        let stage_result = (|| {
+            for file in archive
+                .config
+                .iter()
+                .filter(|file| selection.config.contains(&file.path))
+            {
+                let mode = if file.mode == 0 || file.mode & 0o022 != 0 {
+                    0o600
+                } else {
+                    file.mode & 0o777
+                };
                 stage_relative(
                     &home,
-                    &public_path,
-                    public.as_bytes(),
-                    0o644,
+                    &file.path,
+                    file.data.as_bytes(),
+                    mode,
                     &mut staged,
                     &mut created,
                 )?;
             }
+            for key in archive
+                .keys
+                .iter()
+                .filter(|key| selection.keys.contains(&key.path))
+            {
+                stage_relative(
+                    &home,
+                    &key.path,
+                    key.private.as_bytes(),
+                    0o600,
+                    &mut staged,
+                    &mut created,
+                )?;
+                if let Some(public) = &key.public {
+                    let public_path = format!("{}.pub", key.path);
+                    stage_relative(
+                        &home,
+                        &public_path,
+                        public.as_bytes(),
+                        0o644,
+                        &mut staged,
+                        &mut created,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = stage_result {
+            let failures = rollback(&mut staged, &created);
+            return Err(rollback_error(error, &failures));
         }
-        Ok(())
-    })();
-    if let Err(error) = stage_result {
-        let failures = rollback(&mut staged, &created);
-        return Err(rollback_error(error, &failures));
-    }
-    if let Err(error) = commit_staged(&mut staged, should_fail) {
-        let failures = rollback(&mut staged, &created);
-        return Err(rollback_error(error, &failures));
-    }
+        if let Err(error) = commit_staged(&mut staged, &captured, &home, should_fail) {
+            let failures = rollback(&mut staged, &created);
+            return Err(rollback_error(error, &failures));
+        }
+        staged
+            .iter()
+            .map(|entry| ImportJournalEntry {
+                path: entry.path.clone(),
+                action: "restored",
+            })
+            .collect()
+    };
 
     let written = archive
         .config
@@ -1278,13 +1563,6 @@ fn import_inner(
             keys_written.push(format!("{}.pub", key.path));
         }
     }
-    let journal = staged
-        .iter()
-        .map(|entry| ImportJournalEntry {
-            path: entry.path.clone(),
-            action: "restored",
-        })
-        .collect();
 
     let selected_profiles = archive
         .profiles
@@ -1295,7 +1573,8 @@ fn import_inner(
     let selected_groups = archive
         .groups
         .iter()
-        .filter(|group| selection.groups.contains(&group.name))
+        .filter(|group| selection.groups.contains(&group.name)
+            || group.id.as_ref().is_some_and(|id| selection.group_ids.contains(id)))
         .cloned()
         .collect();
     let selected_settings = archive
@@ -1330,6 +1609,7 @@ struct Pending {
     token: String,
     at: Instant,
     archive: Archive,
+    targets: TargetVersions,
 }
 
 #[derive(Default, Clone)]
@@ -1415,6 +1695,7 @@ impl Backup {
                 token,
                 at: Instant::now(),
                 archive,
+                targets: std::mem::take(&mut preview.targets),
             })
         };
         drop(previous);
@@ -1464,7 +1745,7 @@ impl Backup {
         &self,
         generation: u64,
         token: String,
-        work: impl FnOnce(&Archive) -> Result<ImportResult, String> + Send + 'static,
+        work: impl FnOnce(&Archive, &TargetVersions) -> Result<ImportResult, String> + Send + 'static,
     ) -> Result<ImportResult, String> {
         let state = self.clone();
         // Keep ownership through commit or rollback even if IPC is dropped.
@@ -1472,7 +1753,7 @@ impl Backup {
             let _slot = state.0.writes.acquire().await.map_err(|e| e.to_string())?;
             let pending = state.take(generation, &token)?;
             let (pending, result) = tokio::task::spawn_blocking(move || {
-                let result = work(&pending.archive);
+                let result = work(&pending.archive, &pending.targets);
                 (pending, result)
             })
             .await
@@ -1501,7 +1782,10 @@ pub async fn backup_export(
     tauri::async_runtime::spawn(async move {
         let _slot = state.0.writes.acquire().await.map_err(|e| e.to_string())?;
         state.check(generation)?;
-        let result = tokio::task::spawn_blocking(move || export(&home, request))
+        let result = tokio::task::spawn_blocking(move || {
+            let _access = transaction::access()?;
+            export(&home, request)
+        })
             .await
             .map_err(|error| error.to_string())?;
         state.check(generation)?;
@@ -1552,7 +1836,10 @@ pub async fn backup_preview(
     lock.guard(Instant::now())?;
     valid_passphrase(&passphrase)?;
     state
-        .prepare_preview(generation, move || read_preview(&home()?, &path, &passphrase))
+        .prepare_preview(generation, move || {
+            let _access = transaction::access()?;
+            read_preview(&home()?, &path, &passphrase)
+        })
         .await
 }
 
@@ -1560,7 +1847,7 @@ pub async fn backup_preview(
 pub async fn backup_import(
     state: State<'_, Backup>,
     token: String,
-    selection: ImportSelection,
+    mut selection: ImportSelection,
     overwrite_config: bool,
     overwrite_keys: bool,
     lock: State<'_, crate::applock::AppLock>,
@@ -1568,9 +1855,11 @@ pub async fn backup_import(
     let generation = state.generation()?;
     lock.guard(Instant::now())?;
     let home = home()?;
+    let current = (*state).clone();
     state
-        .import(generation, token, move |archive| {
-            import(&home, archive, &selection, overwrite_config, overwrite_keys)
+        .import(generation, token, move |archive, targets| {
+            selection.targets = Some(targets.clone());
+            import_inner(&home, archive, &selection, overwrite_config, overwrite_keys, |_| current.check(generation).is_err())
         })
         .await
 }
@@ -1708,7 +1997,7 @@ mod tests {
                 .import(
                     generation,
                     token.clone(),
-                    |_| Err("fixture rollback".into()),
+                    |_, _| Err("fixture rollback".into()),
                 )
                 .await
                 .err()
@@ -1721,7 +2010,7 @@ mod tests {
             let worker = state.clone();
             let operation = tokio::spawn(async move {
                 worker
-                    .import(generation, token, move |_| {
+                    .import(generation, token, move |_, _| {
                         entered.send(()).unwrap();
                         paused.recv().unwrap();
                         Err("fixture rollback".into())
@@ -1830,7 +2119,7 @@ mod tests {
             let mut rollback = Some(entered_rollback);
             let first = tokio::spawn(async move {
                 worker
-                    .import(generation, token, move |archive| {
+                    .import(generation, token, move |archive, _| {
                         let selection = ImportSelection {
                             profiles: vec![],
                             groups: vec![],
@@ -1838,6 +2127,7 @@ mod tests {
                             workspaces: false,
                             config: vec![".ssh/config".into()],
                             keys: vec![".ssh/id_test".into()],
+                            ..Default::default()
                         };
                         import_inner(&root, archive, &selection, true, true, |index| {
                             if index == 0 {
@@ -1878,7 +2168,7 @@ mod tests {
             let root = home.path().to_path_buf();
             let second = tokio::spawn(async move {
                 worker
-                    .import(generation, token, move |_| {
+                    .import(generation, token, move |_, _| {
                         entered_second.send(()).unwrap();
                         assert_eq!(
                             fs::read_to_string(root.join(".ssh/config")).unwrap(),
@@ -1908,7 +2198,18 @@ mod tests {
     fn sample(home: &Temp) {
         let archive = legacy_archive(&[(".ssh/config", "Host alpha\n  HostName alpha.example\n")], true);
         let path = home.path().join("backup.fernbackup");
-        write_atomic(&path, &seal(PASS, &archive).unwrap(), 0o600).unwrap();
+        let bytes = seal(PASS, &archive).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+                .unwrap().write_all(&bytes).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut file = crate::platform::windows::file::private_file_new(&path).unwrap();
+            file.write_all(&bytes).unwrap();
+        }
     }
 
     #[test]
@@ -1954,18 +2255,27 @@ mod tests {
         req.profiles[0].group = Some(parent.clone());
         req.groups = vec![
             GroupInput { name: "prod".into(), id: Some(parent.clone()), parent: None },
-            GroupInput { name: "api".into(), id: Some(child.clone()), parent: Some(parent.clone()) },
+            GroupInput { name: "prod".into(), id: Some(child.clone()), parent: Some(parent.clone()) },
         ];
         req.favourites = vec!["beta".into(), "ghost".into()];
         export(home.path(), req).unwrap();
         let opened = open(PASS, &fs::read(&path).unwrap()).unwrap();
         assert_eq!(opened.groups.len(), 2);
-        // Groups are stored sorted by id, so look the nested one up by name.
-        let api = opened.groups.iter().find(|g| g.name == "api").unwrap();
+        let api = opened.groups.iter().find(|g| g.id.as_ref() == Some(&child)).unwrap();
         assert_eq!(api.id.as_deref(), Some(child.as_str()));
         assert_eq!(api.parent.as_deref(), Some(parent.as_str()));
         let beta = opened.profiles.iter().find(|p| p.alias == "beta").unwrap();
         assert_eq!(beta.group.as_deref(), Some(child.as_str()));
+        let target = Temp::new();
+        let selection = ImportSelection {
+            group_ids: vec![child.clone()],
+            profiles: vec!["beta".into()],
+            ..Default::default()
+        };
+        let imported = import(target.path(), &opened, &selection, false, false).unwrap();
+        assert_eq!(imported.groups.len(), 1);
+        assert_eq!(imported.groups[0].id.as_ref(), Some(&child));
+        assert_eq!(imported.profiles[0].group.as_ref(), Some(&child));
         // A favourite without its server in the archive is dropped rather than dangling.
         assert_eq!(opened.favourites, vec!["beta".to_string()]);
     }
@@ -2033,6 +2343,7 @@ mod tests {
             workspaces: false,
             config: vec![".ssh/config".into()],
             keys: vec![".ssh/id_test".into()],
+            ..Default::default()
         };
         let imported = import(target.path(), &archive, &selection, false, false).unwrap();
         assert_eq!(imported.profiles.len(), 1);
@@ -2098,6 +2409,40 @@ mod tests {
                 .contains("не совпадают")
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn backup_preserves_existing_archive_and_confirms_preview_version() {
+        let target = Temp::new();
+        let path = target.path().join("existing.fernbackup");
+        fs::write(&path, "original archive").unwrap();
+        assert!(export(target.path(), request(&path)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "original archive");
+
+        let archive = legacy_archive(&[(".ssh/config", "Host incoming\n")], false);
+        target.write(".ssh/config", "Host previous\n");
+        let preview = preview(target.path(), &archive).unwrap();
+        target.write(".ssh/config", "Host latest-edit\n");
+        let selection = ImportSelection {
+            config: vec![".ssh/config".into()],
+            targets: Some(preview.targets),
+            ..Default::default()
+        };
+        assert!(import(target.path(), &archive, &selection, true, false).is_err());
+        assert_eq!(target.read(".ssh/config"), "Host latest-edit\n");
+    }
+
+    #[test]
+    fn newly_created_restore_target_is_kept_without_overwrite_consent() {
+        let target = Temp::new();
+        let archive = legacy_archive(&[(".ssh/config", "Host incoming\n")], false);
+        let selection = ImportSelection { config: vec![".ssh/config".into()], ..Default::default() };
+        let result = import_inner(target.path(), &archive, &selection, false, false, |_| {
+            target.write(".ssh/config", "Host newer\n");
+            false
+        });
+        assert!(result.is_err());
+        assert_eq!(target.read(".ssh/config"), "Host newer\n");
     }
 
     #[test]
@@ -2208,6 +2553,7 @@ mod tests {
             workspaces: false,
             config: vec![".ssh/config".into()],
             keys: Vec::new(),
+            ..Default::default()
         };
         let error = import(target.path(), &archive, &selection, false, false).unwrap_err();
         assert!(error.contains("Требуется подтверждение"));
@@ -2242,6 +2588,7 @@ mod tests {
             workspaces: false,
             config: Vec::new(),
             keys: vec![".ssh/id_test".into()],
+            ..Default::default()
         };
         let error = import(target.path(), &archive, &selection, false, true).unwrap_err();
         assert!(error.contains("символическая ссылка"));
@@ -2278,6 +2625,7 @@ mod tests {
             workspaces: false,
             config: vec![".ssh/config".into()],
             keys: vec![".ssh/id_test".into()],
+            ..Default::default()
         };
         // Config and the private key commit, then the public key fails.
         let error =
@@ -2314,6 +2662,7 @@ mod tests {
             workspaces: false,
             config: vec![".ssh/extra".into()],
             keys: Vec::new(),
+            ..Default::default()
         };
         let imported = import(target.path(), &archive, &selection, false, false).unwrap();
         assert_eq!(imported.written, vec![".ssh/extra"]);

@@ -74,8 +74,13 @@ pub struct LocalStateInput {
 #[derive(Deserialize)]
 pub struct ProfileInput {
     pub alias: String,
-    #[serde(default)]
-    pub group: Option<String>,
+    // Missing preserves a legacy client's unknown assignment; JSON null clears it.
+    #[serde(default, deserialize_with = "present_group")]
+    pub group: Option<Option<String>>,
+}
+
+fn present_group<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -377,6 +382,9 @@ pub fn import_local(
     input: LocalStateInput,
     now: i64,
 ) -> Result<(), String> {
+    if input.profiles.len() + input.favourites.len() + input.groups.as_ref().map_or(0, Vec::len) + input.settings.len() + usize::from(input.workspaces.is_some()) > MAX_RECORDS {
+        return Err("sync_record_limit".into());
+    }
     if let Some(snapshot) = input.workspaces {
         snapshot.validate()?;
         let data = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
@@ -384,16 +392,13 @@ pub fn import_local(
     }
     let authoritative = input.authoritative;
     let group_editor = input.groups.is_some();
-    if input.profiles.len() + input.favourites.len() + input.groups.as_ref().map_or(0, Vec::len) > MAX_RECORDS {
-        return Err("Слишком много объектов синхронизации".into());
-    }
     let mut seen = BTreeSet::new();
     for profile in input.profiles {
         let alias = profile.alias.trim();
         if !crate::ssh_runner::valid_alias(alias) {
             continue;
         }
-        if let Some(group) = &profile.group {
+        if let Some(Some(group)) = &profile.group {
             if !valid_text(group, 128) {
                 return Err("Некорректная группа профиля".into());
             }
@@ -404,7 +409,7 @@ pub fn import_local(
             continue;
         }
         // A remote group assignment is retained when this client has no group editor.
-        let group = profile.group.or_else(|| {
+        let group = profile.group.unwrap_or_else(|| {
             records
                 .get(&id)
                 .and_then(|r| r.record.data.as_ref())

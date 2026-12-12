@@ -47,15 +47,31 @@ test('fields that OpenSSH would read differently are rejected before the backend
 });
 
 test('the entry mirrors the block that will be saved to the SSH config', () => {
-  assert.deepEqual(toEntry(draft()), { alias: 'web-1', hostname: 'web-1.example.com', user: 'alice', port: 22, identity: null });
+  assert.deepEqual(toEntry(draft()), { alias: 'web-1', hostname: 'web-1.example.com', user: 'alice', port: 22, identity: null, auth: 'keys' });
   assert.deepEqual(toEntry(draft({ port: 2222, user: ' bob ', keyMode: 'new', newKeyName: ' deploy ' })),
-    { alias: 'web-1', hostname: 'web-1.example.com', user: 'bob', port: 2222, identity: '.ssh/deploy' });
+    { alias: 'web-1', hostname: 'web-1.example.com', user: 'bob', port: 2222, identity: '.ssh/deploy', auth: 'keys' });
   assert.equal(toEntry(draft({ keyMode: 'existing', key: '.ssh/id_ed25519_c' })).identity, '.ssh/id_ed25519_c');
   assert.equal(toEntry(draft({ user: '  ' })).user, null);
+  // Ключи и агент после появления парольного режима дают ту же запись, что и раньше.
+  assert.deepEqual([toEntry(draft({ keyMode: 'agent' })), toEntry(draft({ keyMode: 'new', newKeyName: 'deploy' }))].map(entry => entry.auth), ['keys', 'keys']);
 });
 
 test('the passphrase never enters the saved entry', () => {
   const entry = toEntry(draft({ keyMode: 'new', newKeyName: 'deploy', passphrase: 'correct horse', addToAgent: true }));
   assert.ok(!JSON.stringify(entry).includes('correct horse'));
-  assert.deepEqual(Object.keys(entry).sort(), ['alias', 'hostname', 'identity', 'port', 'user']);
+  assert.deepEqual(Object.keys(entry).sort(), ['alias', 'auth', 'hostname', 'identity', 'port', 'user']);
+});
+
+// FR-011: the fourth way of the dialog. The password itself is typed into the terminal by
+// the user, so the request that Rust receives has no field that could carry one.
+test('a password entry names the method and no key', () => {
+  const entry = toEntry(draft({ keyMode: 'password', key: '.ssh/id_ed25519_c', newKeyName: 'leftover', passphrase: 'typed-later' }));
+  assert.deepEqual(entry, { alias: 'web-1', hostname: 'web-1.example.com', user: 'alice', port: 22, identity: null, auth: 'password' });
+  // No field of any entry is a place for a password, whatever mode is chosen.
+  for (const keyMode of ['agent', 'existing', 'new', 'password']) {
+    assert.ok(!Object.keys(toEntry(draft({ keyMode, key: '.ssh/id_ed25519_c', newKeyName: 'k' }))).some(key => /pass|secret/i.test(key)), keyMode);
+  }
+  // A password entry needs no key: an empty key choice is not an error.
+  assert.deepEqual(draftErrors(draft({ keyMode: 'password', key: '' })), {});
+  assert.equal(draftValid(draft({ keyMode: 'password' })), true);
 });

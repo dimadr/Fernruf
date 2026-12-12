@@ -5,6 +5,17 @@
   import { backend, t } from './i18n/index.svelte';
   import { Button } from '$lib/components/ui/button';
 
+  let { locked }: { locked: boolean } = $props();
+  $effect(() => {
+    if (locked) {
+      pin = '';
+      confirmation = '';
+      current = '';
+      newPin = '';
+      newConfirmation = '';
+    }
+  });
+
   let status = $state<LockStatus>();
   let timeout = $state(300);
   let biometric = $state(false);

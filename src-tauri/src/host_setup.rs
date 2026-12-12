@@ -79,6 +79,16 @@ pub struct GeneratedKey {
     pub agent: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// Keys and the agent, as OpenSSH decides them.
+    #[default]
+    Keys,
+    /// A password the user types into the terminal. Nothing of it is stored, sent or read here.
+    Password,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct HostEntry {
     pub alias: String,
@@ -87,6 +97,8 @@ pub struct HostEntry {
     pub port: u16,
     /// One of the listed keys, in the `.ssh/name` form. `None` leaves the choice to SSH and the agent.
     pub identity: Option<String>,
+    #[serde(default)]
+    pub auth: Auth,
 }
 
 #[derive(Debug, Serialize)]
@@ -192,7 +204,9 @@ fn read_small(path: &Path) -> Result<String, Failure> {
 }
 
 fn listed_keys(home: &Path) -> Result<Vec<crate::backup::KeyCandidate>, Failure> {
-    crate::backup::candidates(home).map_err(|detail| Failure::new("keys", detail))
+    let mut keys = crate::backup::candidates(home).map_err(|detail| Failure::new("keys", detail))?;
+    keys.retain(|key| key.path.strip_prefix(".ssh/").is_some_and(valid_existing_key));
+    Ok(keys)
 }
 
 #[cfg(windows)]
@@ -375,6 +389,7 @@ fn answer_prompts(
     Ok(exit == Some(0))
 }
 
+#[cfg(unix)]
 fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     let dir = ssh_dir(home, false)?;
     if !valid_key_name(&request.name) {
@@ -388,7 +403,82 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     }
     let path = dir.join(&request.name);
     let public = PathBuf::from(format!("{}.pub", path.display()));
-    if path.try_exists().unwrap_or(true) || public.try_exists().unwrap_or(true) {
+    let occupied = |path| !fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if occupied(&path) || occupied(&public) {
+        return Err(Failure::new("key_exists", request.name.clone()));
+    }
+    let comment = if request.comment.trim().is_empty() {
+        format!("{}@fernruf", request.name)
+    } else {
+        request.comment.trim().to_string()
+    };
+    let staging = dir.join(format!(".fernruf-key-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&staging)
+        .map_err(|error| Failure::new("keygen", error.to_string()))?;
+    let result = (|| {
+        let private = staging.join("key");
+        let staged_public = staging.join("key.pub");
+        let created = answer_prompts(
+            &program("ssh-keygen"),
+            &["-q", "-t", "ed25519", "-f", &private.to_string_lossy(), "-C", &comment],
+            &request.passphrase,
+            2,
+        )?;
+        if !created {
+            return Err(Failure::new("keygen", String::new()));
+        }
+        let public_key = read_public_key(&staged_public)?;
+        let publish_error = |error: io::Error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Failure::new("key_exists", request.name.clone())
+            } else {
+                Failure::new("keygen", error.to_string())
+            }
+        };
+        fs::hard_link(&private, &path).map_err(publish_error)?;
+        // A conflicting public file belongs to its creator. Keep the newly
+        // generated private key, even if publishing the public counterpart fails.
+        fs::hard_link(&staged_public, &public).map_err(publish_error)?;
+        Ok(public_key)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    let public_key = result?;
+    let path_text = path.display().to_string();
+
+    // Adding to the agent is a convenience: a refusal must not undo the generated key.
+    let agent = request.add_to_agent
+        && std::env::var_os("SSH_AUTH_SOCK").is_some()
+        && answer_prompts(
+            &program("ssh-add"),
+            &[&path_text],
+            &request.passphrase,
+            1,
+        )
+        .unwrap_or(false);
+    Ok(GeneratedKey {
+        path: format!(".ssh/{}", request.name),
+        public_key,
+        agent,
+    })
+}
+
+#[cfg(windows)]
+fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
+    let dir = ssh_dir(home, false)?;
+    if !valid_key_name(&request.name) {
+        return Err(Failure::new("key_name", request.name.clone()));
+    }
+    if !valid_comment(&request.comment) {
+        return Err(Failure::new("comment", String::new()));
+    }
+    if request.passphrase.len() > 1024 || request.passphrase.contains(['\n', '\r']) {
+        return Err(Failure::new("passphrase", String::new()));
+    }
+    let path = dir.join(&request.name);
+    let public = PathBuf::from(format!("{}.pub", path.display()));
+    let occupied =
+        |path| !fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if occupied(&path) || occupied(&public) {
         return Err(Failure::new("key_exists", request.name.clone()));
     }
     let comment = if request.comment.trim().is_empty() {
@@ -429,14 +519,69 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     })
 }
 
+fn valid_existing_key(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !matches!(name, "." | "..")
+        && !name.ends_with(".pub")
+        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '%' | '$' | '`'))
+}
+
+#[cfg(unix)]
+fn read_public_key(path: &Path) -> Result<String, Failure> {
+    use nix::fcntl::{openat, OFlag};
+    use std::{os::fd::{AsRawFd, FromRawFd}, process::{Command, Stdio}};
+    let failure = || Failure::new("read", path.display().to_string());
+    let parent = fs::OpenOptions::new().read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path.parent().ok_or_else(failure)?).map_err(|_| failure())?;
+    let fd = openat(Some(parent.as_raw_fd()), Path::new(path.file_name().ok_or_else(failure)?),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        nix::sys::stat::Mode::empty()).map_err(|_| failure())?;
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|_| failure())?;
+    if !meta.is_file() || meta.len() > KEY_LIMIT { return Err(failure()); }
+    // Reject a private-key header before reading the rest of the file.
+    let mut kind = Vec::new();
+    loop {
+        let mut b = [0];
+        file.read_exact(&mut b).map_err(|_| failure())?;
+        if matches!(b[0], b' ' | b'\t') {break;}
+        if kind.len() >= 128 || !b[0].is_ascii_graphic() {return Err(failure());}
+        kind.push(b[0]);
+    }
+    let kind = std::str::from_utf8(&kind).map_err(|_| failure())?;
+    if !["ssh-", "ecdsa-sha2-", "sk-"].iter().any(|p| kind.starts_with(p)) {return Err(failure());}
+    let mut rest = String::new();
+    let remaining = KEY_LIMIT - kind.len() as u64 - 1;
+    file.take(remaining + 1).read_to_string(&mut rest).map_err(|_| failure())?;
+    let line = rest.trim_end_matches(['\r','\n']);
+    if rest.len() as u64 > remaining || line.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(failure());
+    }
+    let blob = line.split_ascii_whitespace().next().ok_or_else(failure)?;
+    if !blob.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) {return Err(failure());}
+    let public = format!("{kind} {blob}");
+    // Parse exactly one public record through OpenSSH. Never pass a filename or
+    // an untrusted comment to ssh-keygen, which also understands private files.
+    let mut child = Command::new("/usr/bin/ssh-keygen").args(["-l", "-f", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|_| failure())?;
+    let written = writeln!(child.stdin.take().ok_or_else(failure)?, "{public}");
+    let status = child.wait().map_err(|_| failure())?;
+    if written.is_err() || !status.success() {return Err(failure());}
+    Ok(public)
+}
+
 fn public_key(home: &Path, path: &str) -> Result<String, Failure> {
     let name = path.strip_prefix(".ssh/").unwrap_or_default();
-    if !valid_key_name(name) {
+    if !valid_existing_key(name) {
         return Err(Failure::new("key_name", path.to_string()));
     }
-    Ok(read_small(&ssh_dir(home, false)?.join(format!("{name}.pub")))?
+    #[cfg(unix)]
+    return read_public_key(&ssh_dir(home, false)?.join(format!("{name}.pub")));
+    #[cfg(windows)]
+    return Ok(read_small(&ssh_dir(home, false)?.join(format!("{name}.pub")))?
         .trim_end()
-        .to_string())
+        .to_string());
 }
 
 fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
@@ -452,14 +597,16 @@ fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
     if entry.port == 0 {
         return Err(Failure::new("port", String::new()));
     }
+    // A password entry names no key: the password itself is never part of the config.
+    if entry.auth == Auth::Password && entry.identity.is_some() {
+        return Err(Failure::new("auth", String::new()));
+    }
     let mut lines = vec![format!("# Fernruf\nHost {}", entry.alias)];
     lines.push(format!("    HostName {}", entry.hostname));
     if let Some(user) = &entry.user {
         lines.push(format!("    User {user}"));
     }
-    if entry.port != 22 {
-        lines.push(format!("    Port {}", entry.port));
-    }
+    lines.push(format!("    Port {}", entry.port));
     if let Some(identity) = &entry.identity {
         if !listed_keys(home)?
             .iter()
@@ -467,31 +614,167 @@ fn block(entry: &HostEntry, home: &Path) -> Result<String, Failure> {
         {
             return Err(Failure::new("identity", identity.clone()));
         }
-        lines.push(format!("    IdentityFile ~/{identity}"));
+        let name = identity.strip_prefix(".ssh/").unwrap_or_default();
+        if !valid_existing_key(name) {
+            return Err(Failure::new("identity", identity));
+        }
+        let value = format!("~/{identity}");
+        let value = if value.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\'' | '#')) {
+            format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+        } else { value };
+        lines.push(format!("    IdentityFile {value}"));
         lines.push("    IdentitiesOnly yes".to_string());
+    }
+    if entry.auth == Auth::Password {
+        // OpenSSH asks for the password in the terminal. `keyboard-interactive` is
+        // included because servers with PAM, also with one-time codes, offer it instead.
+        lines.push("    PreferredAuthentications password,keyboard-interactive".to_string());
+        lines.push("    PubkeyAuthentication no".to_string());
     }
     Ok(lines.join("\n"))
 }
 
-fn host_line(line: &str) -> Vec<String> {
-    line.trim_start()
-        .strip_prefix("Host")
-        .filter(|rest| rest.starts_with([' ', '\t']))
-        .map(|rest| rest.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default()
+/// `PreferredAuthentications` allows only a typed password. Such an entry cannot be
+/// authenticated by a background command: OpenSSH would have to ask for the password.
+pub(crate) fn interactive_only(preferred: &str) -> bool {
+    let methods: Vec<&str> = preferred
+        .trim()
+        .split(',')
+        .filter(|method| !method.is_empty())
+        .collect();
+    !methods.is_empty()
+        && methods
+            .iter()
+            .all(|method| matches!(*method, "password" | "keyboard-interactive"))
 }
 
-/// Every word of every `Host` line the user's configuration defines.
-fn aliases(home: &Path) -> Result<Vec<String>, Failure> {
-    let files =
-        crate::ssh_config::config_files(home).map_err(|detail| Failure::new("config_read", detail))?;
-    let mut result = Vec::new();
-    for file in files {
-        for line in read_small(&file)?.lines() {
-            result.extend(host_line(line));
+/// The reason of a failed connection, by the words OpenSSH uses for it. The first
+/// match wins, so a changed or unknown key is never reported as a network failure.
+/// `None` leaves the text unclassified: the cause is then not guessed.
+pub(crate) fn connection_failure(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    let any = |reasons: &[&str]| reasons.iter().any(|reason| lower.contains(reason));
+    [
+        (
+            "changed",
+            lower.contains("remote host identification has changed")
+                || (lower.contains("offending") && lower.contains("key in"))
+                || (lower.contains("host key for") && lower.contains("has changed")),
+        ),
+        ("hostkey", lower.contains("host key is known")),
+        (
+            "dns",
+            any(&[
+                "could not resolve hostname",
+                "name or service not known",
+                "nodename nor servname",
+                "no address associated with hostname",
+                "temporary failure in name resolution",
+            ]),
+        ),
+        (
+            "auth",
+            any(&[
+                "permission denied",
+                "authentication failed",
+                "too many authentication failures",
+            ]),
+        ),
+        ("refused", lower.contains("connection refused")),
+        (
+            "unreachable",
+            any(&[
+                "no route to host",
+                "network is unreachable",
+                "network is down",
+                "host is down",
+                "host unreachable",
+            ]),
+        ),
+        ("timeout", lower.contains("timed out")),
+    ]
+    .into_iter()
+    .find_map(|(code, hit)| hit.then_some(code))
+}
+
+/// `Failure` of a connection OpenSSH reported as failed. The cause is named only when
+/// its words are recognised. A host key that failed verification for another reason
+/// keeps saying so, and so does a report with no text at all.
+pub(crate) fn ssh_failure(detail: impl Into<String>, stderr: &str) -> Failure {
+    let detail = detail.into();
+    match connection_failure(stderr) {
+        Some(kind) => Failure::new(&format!("ssh.{kind}"), detail),
+        None if stderr.trim().is_empty() || stderr.to_ascii_lowercase().contains("host key verification failed") => {
+            Failure::new("tofu_unverified", detail)
         }
+        None => Failure::new("ssh.other", detail),
     }
-    Ok(result)
+}
+
+/// The methods OpenSSH lists after `Permission denied` include one that asks for a password.
+pub(crate) fn asks_password(stderr: &str) -> bool {
+    stderr
+        .rsplit_once("Permission denied (")
+        .is_some_and(|(_, methods)| {
+            let methods = methods.trim_end_matches([')', '.', ' ', '\r', '\n']);
+            methods
+                .split(',')
+                .any(|method| matches!(method.trim(), "password" | "keyboard-interactive"))
+        })
+}
+
+fn check_saved_entry(staging: &Path, entry: &HostEntry) -> Result<(), Failure> {
+    let mut command =
+        tokio::process::Command::new(crate::platform::openssh::program("ssh"));
+    command.args(["-G", "-F"]).arg(staging)
+        .args(crate::terminal::interactive_args()).args(["--", &entry.alias]);
+    let failure = |detail: String| Failure::new("config_write", detail);
+    let output = tauri::async_runtime::block_on(ssh_runner::bounded(command, Duration::from_secs(15)))
+        .map_err(&failure)?;
+    if !output.status.success() {
+        return Err(failure(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let field = |key| text.lines().filter_map(|line| line.split_once(' '))
+        .find_map(|(name, value)| (name == key).then_some(value));
+    let expected_port = entry.port.to_string();
+    let route_matches = field("hostname").is_some_and(|host| host.eq_ignore_ascii_case(&entry.hostname))
+        && field("port") == Some(expected_port.as_str())
+        && entry.user.as_deref().is_none_or(|user| field("user") == Some(user));
+    let key_auth = matches!(field("pubkeyauthentication"), Some("yes" | "true" | "unbound" | "host-bound"))
+        && field("preferredauthentications").is_none_or(|methods| methods.split(',').any(|m| m.trim() == "publickey"));
+    let auth_matches = match (entry.auth, &entry.identity) {
+        (Auth::Password, _) => field("preferredauthentications") == Some("password,keyboard-interactive")
+            && matches!(field("pubkeyauthentication"), Some("no" | "false"))
+            && [field("passwordauthentication"), field("kbdinteractiveauthentication")]
+                .iter().any(|option| matches!(option, Some("yes" | "true"))),
+        (Auth::Keys, Some(identity)) => matches!(field("identitiesonly"), Some("yes" | "true"))
+            && key_auth
+            && field("identityfile") == Some(format!("~/{identity}").as_str()),
+        (Auth::Keys, None) => key_auth && field("identityagent") != Some("none")
+            && text.lines().any(|line| line.strip_prefix("identityfile ").is_some_and(|path| !path.is_empty() && path != "none")),
+    };
+    if !auth_matches && entry.auth == Auth::Keys {
+        return Err(failure(format!("OpenSSH: выбранный режим ключей недоступен (PubkeyAuthentication={}, PreferredAuthentications={}, IdentityAgent={}, IdentityFile={})",
+            field("pubkeyauthentication").unwrap_or("—"), field("preferredauthentications").unwrap_or("default"),
+            field("identityagent").unwrap_or("default"), field("identityfile").unwrap_or("—"))));
+    }
+    if !route_matches || !auth_matches {
+        return Err(failure(format!("OpenSSH: {}:{} ({}), {}:{}",
+            field("hostname").unwrap_or_default(), field("port").unwrap_or_default(),
+            field("preferredauthentications").unwrap_or_default(), entry.hostname, entry.port)));
+    }
+    Ok(())
+}
+
+fn host_line(line: &str) -> Result<Vec<String>, Failure> {
+    let Some((key, value)) = crate::ssh_config::directive(line) else {
+        return Ok(Vec::new());
+    };
+    if !key.eq_ignore_ascii_case("host") {
+        return Ok(Vec::new());
+    }
+    shell_words::split(value).map_err(|e| Failure::new("config_read", e.to_string()))
 }
 
 fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
@@ -499,16 +782,12 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     let dir = ssh_dir(home, false)?;
     let config = dir.join("config");
     let original = read_config(&config)?;
-    let mut defined = aliases(home)?;
-    defined.extend(
-        String::from_utf8_lossy(&original.bytes)
-            .lines()
-            .flat_map(host_line),
-    );
-    if defined
-        .iter()
-        .any(|word| word.eq_ignore_ascii_case(&entry.alias))
-    {
+    let mut defined = crate::ssh_config::defined_aliases(home)
+        .map_err(|detail| Failure::new("config_read", detail))?;
+    for line in String::from_utf8_lossy(&original.bytes).lines() {
+        defined.extend(host_line(line)?);
+    }
+    if defined.iter().any(|word| word.eq_ignore_ascii_case(&entry.alias)) {
         return Err(Failure::new("alias_exists", entry.alias.clone()));
     }
 
@@ -522,7 +801,9 @@ fn save(home: &Path, entry: &HostEntry) -> Result<SavedHost, Failure> {
     text.extend_from_slice(block.as_bytes());
     text.push(b'\n');
 
-    let backup = replace_config(&dir, &config, &original, &text)?;
+    let backup = replace_config_checked(&dir, &config, &original, &text, |staging| {
+        check_saved_entry(staging, entry)
+    })?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
@@ -648,9 +929,101 @@ fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> R
     }
     #[cfg(unix)]
     {
-        fs::rename(staging, config)
-            .map_err(|error| Failure::new("config_write", error.to_string()))
+        exchange_config(config, staging, original)
     }
+}
+
+// Once exchanged, the staging name may own an external editor's inode.
+// Keep it under an independent private name until its identity and final
+// contents are verified, including writes through a pre-existing descriptor.
+#[cfg(unix)]
+fn exchange_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> Result<(), Failure> {
+    use crate::backup::transaction::Dir;
+    let parent = config.parent().ok_or_else(|| Failure::new("config_write", "Missing parent"))?;
+    let slot = format!(".fernruf-config-recovery-{}", uuid::Uuid::new_v4());
+    let retained = parent.join(&slot).join("config");
+    let io_error = |err: io::Error| Failure::new("config_write", format!("{}: {err}", retained.display()));
+    let root = Dir::home(parent).map_err(io_error)?;
+    let incoming = read_config(staging)?;
+    root.mkdir(&slot).map_err(io_error)?;
+    let private = root.dir(&slot).map_err(io_error)?;
+    private.private().map_err(io_error)?;
+    let name = staging.file_name().and_then(|n| n.to_str()).ok_or_else(|| Failure::new("config_write", "Invalid staging name"))?;
+    root.publish(name, &private, "config", false).map_err(io_error)?;
+    private.publish("config", &root, "config", true).map_err(io_error)?;
+    let idle = private.quiesce("config", "writer");
+    if idle.is_ok() && read_config(&retained)? == *original {
+        private.discard("config", false).map_err(io_error)?;
+        root.discard(&slot, true).map_err(io_error)?;
+        return Ok(());
+    }
+    // A second race can exchange yet another editor's inode into the slot.
+    // Always retain it. Never unlink either side on the error path.
+    if read_config(config)? == incoming {
+        private.publish("config", &root, "config", true).map_err(io_error)?;
+    }
+    Err(Failure::new("config_changed", format!("{} ({})", config.display(), retained.display())))
+
+}
+
+const CONFIG_BACKUP_PREFIX: &str = "config.fernruf-backup-";
+const CONFIG_BACKUP_LIMIT: usize = 10;
+
+#[cfg(unix)]
+fn rotate_config_backups(dir: &Path, newest: &Path) -> io::Result<()> {
+    let owner = unsafe { nix::libc::geteuid() };
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(CONFIG_BACKUP_PREFIX)) else {
+            continue;
+        };
+        let Ok(id) = uuid::Uuid::parse_str(suffix) else { continue };
+        if id.get_version() != Some(uuid::Version::Random) || id.to_string() != suffix {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.is_file() && metadata.uid() == owner && metadata.nlink() == 1
+            && metadata.permissions().mode() & 0o7777 == 0o600
+        {
+            let path = entry.path();
+            let created = metadata.created().or_else(|_| metadata.modified())?;
+            backups.push((path == newest, created, path));
+        }
+    }
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, _, path) in backups.into_iter().skip(CONFIG_BACKUP_LIMIT) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rotate_config_backups(dir: &Path, newest: &Path) -> io::Result<()> {
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(CONFIG_BACKUP_PREFIX)) else {
+            continue;
+        };
+        let Ok(id) = uuid::Uuid::parse_str(suffix) else { continue };
+        if id.get_version() != Some(uuid::Version::Random) || id.to_string() != suffix {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.is_file() {
+            let path = entry.path();
+            let created = metadata.created().or_else(|_| metadata.modified())?;
+            backups.push((path == newest, created, path));
+        }
+    }
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, _, path) in backups.into_iter().skip(CONFIG_BACKUP_LIMIT) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 // Returns an independent copy of the previous config. The stable guard
@@ -660,6 +1033,16 @@ fn replace_config(
     config: &Path,
     original: &ConfigSnapshot,
     text: &[u8],
+) -> Result<Option<PathBuf>, Failure> {
+    replace_config_checked(dir, config, original, text, |_| Ok(()))
+}
+
+fn replace_config_checked(
+    dir: &Path,
+    config: &Path,
+    original: &ConfigSnapshot,
+    text: &[u8],
+    check: impl FnOnce(&Path) -> Result<(), Failure>,
 ) -> Result<Option<PathBuf>, Failure> {
     let guard = local::private_file(&dir.join(".fernruf-config.guard"), true)
         .map_err(|error| Failure::new("config_write", error.to_string()))?;
@@ -678,10 +1061,11 @@ fn replace_config(
     )?;
     let mut backup = None;
     let result = (|| {
+        check(&staging)?;
         if !original.bytes.is_empty() {
             backup = Some(write_config_file(
                 dir,
-                "config.fernruf-backup-",
+                CONFIG_BACKUP_PREFIX,
                 &original.bytes,
                 0o600,
                 "backup",
@@ -696,6 +1080,13 @@ fn replace_config(
         }
     }
     result?;
+    // The configuration is already committed. A pruning failure must never
+    // be reported as a failed write or remove the just-created recovery copy.
+    if let Some(copy) = &backup {
+        if let Err(error) = rotate_config_backups(dir, copy) {
+            eprintln!("Fernruf config backup rotation: {error}");
+        }
+    }
     Ok(backup)
 }
 
@@ -708,17 +1099,15 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     let dir = ssh_dir(home, false)?;
     let config = dir.join("config");
     let original = read_config(&config)?;
-    let text = String::from_utf8_lossy(&original.bytes).into_owned();
-    let lines: Vec<&str> = text.lines().collect();
-    // A block runs from its `Host` line up to the next `Host` or `Match` line.
-    let starts_block = |line: &str| {
-        let trimmed = line.trim_start();
-        !host_line(line).is_empty() || trimmed.starts_with("Match ") || trimmed.starts_with("Match\t")
-    };
+    let text = std::str::from_utf8(&original.bytes)
+        .map_err(|e| Failure::new("config_read", e.to_string()))?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut current: Option<(usize, bool)> = None;
     for (index, line) in lines.iter().enumerate() {
-        if !starts_block(line) {
+        if !crate::ssh_config::directive(line)
+            .is_some_and(|(key, _)| key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("match"))
+        {
             continue;
         }
         if let Some((start, mine)) = current.take() {
@@ -726,7 +1115,7 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
                 ranges.push((start, index));
             }
         }
-        let words = host_line(line);
+        let words = host_line(line.trim_end())?;
         let mine = words.iter().any(|word| word.eq_ignore_ascii_case(alias));
         if mine && words.len() != 1 {
             return Err(Failure::new("alias_shared", alias.to_string()));
@@ -749,64 +1138,15 @@ fn remove(home: &Path, alias: &str) -> Result<SavedHost, Failure> {
     while block_end > start && lines[block_end - 1].trim().is_empty() {
         block_end -= 1;
     }
-    let block = lines[start..block_end].join("\n");
-    let mut kept: Vec<&str> = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let blank = line.trim().is_empty();
-        let previous_blank = kept.is_empty() || kept.last().is_some_and(|last| last.trim().is_empty());
-        if (start..end).contains(&index) || (blank && previous_blank) {
-            continue;
-        }
-        kept.push(line);
-    }
-    while kept.last().is_some_and(|last| last.trim().is_empty()) {
-        kept.pop();
-    }
-    let mut text = kept.join("\n");
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    let backup = replace_config(&dir, &config, &original, text.as_bytes())?;
+    let block = lines[start..block_end].concat().trim_end_matches(['\r', '\n']).to_owned();
+    let kept = [lines[..start].concat(), lines[end..].concat()].concat();
+    let backup = replace_config(&dir, &config, &original, kept.as_bytes())?;
 
     Ok(SavedHost {
         path: config.display().to_string(),
         backup: backup.map(|path| path.display().to_string()),
         block,
     })
-}
-
-fn classify(stderr: &str) -> &'static str {
-    let lower = stderr.to_ascii_lowercase();
-    // A changed key of a known server is not an unknown server: the interface refuses
-    // the connection and never offers the fingerprint confirmation.
-    if lower.contains("remote host identification has changed")
-        || (lower.contains("offending") && lower.contains("key in"))
-        || (lower.contains("host key for") && lower.contains("has changed"))
-    {
-        "changed"
-    } else if lower.contains("host key verification failed")
-        || lower.contains("host key is known")
-    {
-        "hostkey"
-    } else if lower.contains("permission denied") || lower.contains("authentication failed") {
-        "auth"
-    } else if [
-        "connection refused",
-        "connection timed out",
-        "connection closed",
-        "could not resolve hostname",
-        "no route to host",
-        "network is unreachable",
-        "operation timed out",
-        "timed out",
-    ]
-    .iter()
-    .any(|reason| lower.contains(reason))
-    {
-        "unreachable"
-    } else {
-        "error"
-    }
 }
 
 fn first_message(stderr: &str) -> Option<String> {
@@ -817,12 +1157,21 @@ fn first_message(stderr: &str) -> Option<String> {
         .map(|line| line.chars().take(240).collect())
 }
 
+fn restore_access() -> Result<crate::backup::transaction::Access, Failure> {
+    crate::backup::transaction::access().map_err(|detail| Failure::new("config_read", detail))
+}
+
+fn with_home<T>(f: impl FnOnce(PathBuf) -> Result<T, Failure>) -> Result<T, Failure> {
+    let _access = restore_access()?;
+    f(home()?)
+}
+
 /// Private keys OpenSSH would use, the local agent and the local user name.
 #[tauri::command]
 pub async fn ssh_keys(lock: State<'_, AppLock>) -> Result<Keys, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(|| home().and_then(|home| keys(&home)))
+    tauri::async_runtime::spawn_blocking(|| with_home(|home| keys(&home)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -831,7 +1180,7 @@ pub async fn ssh_keys(lock: State<'_, AppLock>) -> Result<Keys, Failure> {
 pub async fn ssh_key_generate(lock: State<'_, AppLock>, request: NewKey) -> Result<GeneratedKey, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| generate(&home, &request)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| generate(&home, &request)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -840,7 +1189,7 @@ pub async fn ssh_key_generate(lock: State<'_, AppLock>, request: NewKey) -> Resu
 pub async fn ssh_public_key(lock: State<'_, AppLock>, path: String) -> Result<String, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| public_key(&home, &path)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| public_key(&home, &path)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -849,7 +1198,7 @@ pub async fn ssh_public_key(lock: State<'_, AppLock>, path: String) -> Result<St
 pub async fn ssh_host_preview(lock: State<'_, AppLock>, entry: HostEntry) -> Result<String, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| block(&entry, &home)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| block(&entry, &home)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -858,7 +1207,7 @@ pub async fn ssh_host_preview(lock: State<'_, AppLock>, entry: HostEntry) -> Res
 pub async fn ssh_host_save(lock: State<'_, AppLock>, entry: HostEntry) -> Result<SavedHost, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| save(&home, &entry)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| save(&home, &entry)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -867,7 +1216,7 @@ pub async fn ssh_host_save(lock: State<'_, AppLock>, entry: HostEntry) -> Result
 pub async fn ssh_host_remove(lock: State<'_, AppLock>, alias: String) -> Result<SavedHost, Failure> {
     lock.guard(std::time::Instant::now())
         .map_err(|detail| Failure::new("locked", detail))?;
-    tauri::async_runtime::spawn_blocking(move || home().and_then(|home| remove(&home, &alias)))
+    tauri::async_runtime::spawn_blocking(move || with_home(|home| remove(&home, &alias)))
         .await
         .map_err(|error| Failure::new("internal", error.to_string()))?
 }
@@ -890,6 +1239,7 @@ pub async fn ssh_host_test(
     tauri::async_runtime::spawn_blocking(move || {
         let lock = app.state::<AppLock>();
         let epoch = unlocked(&lock, Ok)?;
+        let _access = restore_access()?;
         let ssh = tofu::OpenSsh::default();
         let checked = ssh.verify(&home()?, &alias)?;
         let report = unlocked(&lock, |current| {
@@ -923,6 +1273,7 @@ pub async fn ssh_host_accept(
         let lock = app.state::<AppLock>();
         let confirmations = app.state::<Confirmations>();
         let pending = unlocked(&lock, |epoch| confirmations.take(confirmation, epoch, Instant::now()))?;
+        let _access = restore_access()?;
         let original_home = home()?;
         let checked = tofu::OpenSsh::default().recheck(&original_home, &pending)?;
         unlocked(&lock, |epoch| confirmations.commit(&original_home, pending, checked, epoch, Instant::now()))
@@ -988,6 +1339,48 @@ mod tests {
     }
 
     #[test]
+    fn remove_preserves_other_section_syntax_and_bytes() {
+        let f = Fixture::new();
+        let config = f.0.join(".ssh/config");
+        let neighbours = "host=second\r\n HostName second.invalid\r\nmatch originalhost third\r\n User third";
+        fs::write(&config, format!("Host first\r\n User first\r\n{neighbours}")).unwrap();
+        remove(&f.0, "first").unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), neighbours);
+    }
+
+    #[test]
+    fn new_profiles_follow_effective_config_and_bounded_includes() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let data = "# comment for the fixture\n".repeat(900);
+        let include = dir.join("fixture.conf");
+        fs::write(&include, format!("{data}Host existing\n    Port 2200\n")).unwrap();
+        let config = dir.join("config");
+        let original = format!("Include \"{}\"\nHost prod-*\n    HostName current.invalid\n", include.display());
+        fs::write(&config, &original).unwrap();
+        assert_eq!(save(&f.0, &entry("existing")).unwrap_err().code, "alias_exists");
+        assert_eq!(save(&f.0, &entry("prod-new")).unwrap_err().code, "config_write");
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        save(&f.0, &entry("new")).unwrap();
+    }
+
+    #[test]
+    fn existing_key_with_spaces_is_quoted_and_public_reads_reject_other_files() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let path = ".ssh/team key";
+        fs::write(f.0.join(path), "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n").unwrap();
+        let pub_path = dir.join("team key.pub");
+        fs::write(&pub_path, "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n").unwrap();
+        assert!(public_key(&f.0, path).is_err());
+        fs::remove_file(&pub_path).unwrap();
+        std::os::unix::fs::symlink(f.0.join(path), &pub_path).unwrap();
+        assert!(public_key(&f.0, path).is_err());
+        let request = HostEntry { identity: Some(path.into()), ..entry("new") };
+        assert!(save(&f.0, &request).unwrap().block.contains("IdentityFile \"~/.ssh/team key\""));
+    }
+
+    #[test]
     fn remove_leaves_what_it_does_not_own_alone() {
         let f = Fixture::new();
         let config = f.0.join(".ssh/config");
@@ -1006,6 +1399,7 @@ mod tests {
             user: Some("deploy".into()),
             port: 2222,
             identity: None,
+            auth: Auth::Keys,
         }
     }
 
@@ -1121,12 +1515,26 @@ mod tests {
     }
 
     #[test]
+    fn config_exchange_returns_the_actual_displaced_editor_file() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let path = dir.join("config");
+        fs::write(&path, b"before").unwrap();
+        let original = read_config(&path).unwrap();
+        let staging = write_config_file(&dir, ".fernruf-config-", b"fernruf", 0o600, "config_write").unwrap();
+        fs::write(dir.join("editor"), b"external").unwrap();
+        fs::rename(dir.join("editor"), &path).unwrap();
+        assert_eq!(exchange_config(&path, &staging, &original).unwrap_err().code, "config_changed");
+        assert_eq!(fs::read(path).unwrap(), b"external");
+    }
+
+    #[test]
     fn a_missing_config_is_created_and_a_symlinked_one_is_refused() {
         let f = Fixture::new();
         let config = f.0.join(".ssh/config");
         let saved = save(&f.0, &HostEntry { user: None, port: 22, ..entry("plain") }).unwrap();
         assert!(saved.backup.is_none());
-        assert_eq!(fs::read_to_string(&config).unwrap(), "# Fernruf\nHost plain\n    HostName example.invalid\n");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# Fernruf\nHost plain\n    HostName example.invalid\n    Port 22\n");
         assert_eq!(mode(&config), 0o600);
 
         let other = Fixture::new();
@@ -1134,17 +1542,148 @@ mod tests {
         assert_eq!(save(&other.0, &entry("x")).unwrap_err().code, "config_symlink");
     }
 
+    // Слова системного OpenSSH 10.6 (macOS) и OpenSSH на Linux, снятые с реального клиента.
     #[test]
     fn openssh_failures_are_classified_for_the_interface() {
-        assert_eq!(classify("ssh: connect to host db port 22: Connection refused"), "unreachable");
-        assert_eq!(classify("ssh: Could not resolve hostname db: nodename nor servname"), "unreachable");
-        assert_eq!(classify("deploy@db: Permission denied (publickey)."), "auth");
-        assert_eq!(classify("Host key verification failed."), "hostkey");
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Operation timed out"), Some("timeout"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Connection timed out"), Some("timeout"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Connection refused"), Some("refused"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: No route to host"), Some("unreachable"));
+        assert_eq!(connection_failure("ssh: connect to host db port 22: Network is unreachable"), Some("unreachable"));
+        assert_eq!(
+            connection_failure("ssh: Could not resolve hostname db: nodename nor servname provided, or not known"),
+            Some("dns")
+        );
+        assert_eq!(connection_failure("ssh: Could not resolve hostname db: Name or service not known"), Some("dns"));
+        assert_eq!(connection_failure("deploy@db: Permission denied (publickey)."), Some("auth"));
+        assert_eq!(connection_failure("deploy@db: Too many authentication failures"), Some("auth"));
         // Слова лабораторного sshd (порт 2299): неизвестный сервер и изменившийся ключ.
-        assert_eq!(classify("No ED25519 host key is known for [db]:2299 and you have requested strict checking.\nHost key verification failed."), "hostkey");
-        assert_eq!(classify("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nOffending ED25519 key in /Users/a/.ssh/known_hosts:1\nHost key for [db]:2299 has changed and you have requested strict checking.\nHost key verification failed."), "changed");
-        assert_eq!(classify("something else"), "error");
+        assert_eq!(
+            connection_failure("No ED25519 host key is known for [db]:2299 and you have requested strict checking.\nHost key verification failed."),
+            Some("hostkey")
+        );
+        let changed = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nOffending ED25519 key in /Users/a/.ssh/known_hosts:1\nHost key for [db]:2299 has changed and you have requested strict checking.\nHost key verification failed.";
+        assert_eq!(connection_failure(changed), Some("changed"));
+        // A changed key is never reported as a network failure, whatever else the text says.
+        assert_eq!(connection_failure(&format!("{changed}\nssh: connect to host db port 22: Operation timed out")), Some("changed"));
+        // Nothing recognised: the cause stays open instead of being guessed.
+        assert_eq!(connection_failure("kex_exchange_identification: Connection closed by remote host"), None);
+        assert_eq!(connection_failure("config line 5: Bad configuration option: badoption"), None);
+        assert_eq!(connection_failure(""), None);
         assert_eq!(first_message("\n  ssh: exit status 2  \n").as_deref(), Some("ssh: exit status 2"));
+    }
+
+    #[test]
+    fn a_failed_connection_names_its_cause_or_admits_it_is_unknown() {
+        // A timeout is a timeout, not a host key that could not be verified.
+        let failure = ssh_failure(
+            "ssh: connect to host 10.0.0.1 port 2222: Operation timed out",
+            "ssh: connect to host 10.0.0.1 port 2222: Operation timed out",
+        );
+        assert_eq!((failure.code.as_str(), failure.detail.as_str()), ("ssh.timeout", "ssh: connect to host 10.0.0.1 port 2222: Operation timed out"));
+        // The limit of the supervised run ended the client: also a timeout, and it is said so.
+        assert_eq!(ssh_failure("SSH command timed out", "SSH command timed out").code, "ssh.timeout");
+        assert_eq!(ssh_failure("deploy@db: Permission denied (publickey).", "deploy@db: Permission denied (publickey).").code, "ssh.auth");
+        assert_eq!(ssh_failure("Host key verification failed.", "Host key verification failed.").code, "tofu_unverified");
+        assert_eq!(ssh_failure("", "").code, "tofu_unverified");
+        let other = ssh_failure("kex_exchange_identification: read: Connection reset by peer", "kex_exchange_identification: read: Connection reset by peer");
+        assert_eq!((other.code.as_str(), other.detail.as_str()), ("ssh.other", "kex_exchange_identification: read: Connection reset by peer"));
+    }
+
+    #[test]
+    fn a_password_entry_holds_no_key_and_no_password() {
+        let f = Fixture::new();
+        let password = HostEntry { auth: Auth::Password, port: 22, ..entry("pw") };
+        let text = block(&password, &f.0).unwrap();
+        assert_eq!(
+            text,
+            "# Fernruf\nHost pw\n    HostName example.invalid\n    User deploy\n    Port 22\n    PreferredAuthentications password,keyboard-interactive\n    PubkeyAuthentication no"
+        );
+        // The only line with the word is the list of methods OpenSSH may use.
+        let lines: Vec<&str> = text.lines().filter(|line| line.to_ascii_lowercase().contains("password")).collect();
+        assert_eq!(lines, ["    PreferredAuthentications password,keyboard-interactive"]);
+        assert_eq!(block(&HostEntry { identity: Some(".ssh/x".into()), ..password.clone() }, &f.0).unwrap_err().code, "auth");
+        // Keys and the agent keep their entry unchanged.
+        assert_eq!(block(&entry("keys"), &f.0).unwrap(), "# Fernruf\nHost keys\n    HostName example.invalid\n    User deploy\n    Port 2222");
+    }
+
+    // FR-011: the real client reads the entry as intended. It offers no key, and only a
+    // password typed into the terminal can authenticate.
+    #[test]
+    fn openssh_reads_a_password_entry_as_password_only() {
+        let f = Fixture::new();
+        let text = block(
+            &HostEntry {
+                auth: Auth::Password,
+                port: 22,
+                ..entry("pw")
+            },
+            &f.0,
+        )
+        .unwrap();
+        let config = f.0.join(".ssh/config");
+        fs::write(&config, &text).unwrap();
+        let output = std::process::Command::new("/usr/bin/ssh")
+            .args(["-G", "-F"])
+            .arg(&config)
+            .arg("pw")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "OpenSSH accepted the entry");
+        let effective = String::from_utf8_lossy(&output.stdout);
+        // One line of `ssh -G`: the option, a space, its value.
+        let field = |name: &str| {
+            effective
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name} ")))
+                .map(str::trim)
+        };
+        assert!(interactive_only(field("preferredauthentications").unwrap()));
+        assert_eq!(field("pubkeyauthentication"), Some("false"));
+    }
+
+    #[test]
+    fn only_a_typed_password_makes_an_entry_interactive() {
+        assert!(interactive_only("password,keyboard-interactive"));
+        assert!(interactive_only("password"));
+        assert!(interactive_only("keyboard-interactive"));
+        assert!(!interactive_only("gssapi-with-mic,hostbased,publickey,keyboard-interactive,password"));
+        assert!(!interactive_only("publickey,password"));
+        assert!(!interactive_only(""));
+        assert!(asks_password("dimadr@127.0.0.1: Permission denied (publickey,password,keyboard-interactive)."));
+        assert!(asks_password("deploy@db: Permission denied (password)."));
+        assert!(!asks_password("deploy@db: Permission denied (publickey)."));
+        assert!(!asks_password("Permission denied"));
+        assert!(!asks_password("deploy@db: Permission denied (publickey).\nConnection closed."));
+    }
+
+    #[test]
+    fn config_backup_rotation_keeps_ten_and_leaves_other_files_alone() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join(".ssh");
+        let config = dir.join("config");
+        fs::write(&config, b"# initial").unwrap();
+        let user_copy = dir.join("config.fernruf-backup-manual");
+        fs::write(&user_copy, b"user backup").unwrap();
+        let link = dir.join(format!("{CONFIG_BACKUP_PREFIX}{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(&user_copy, &link).unwrap();
+        let mut latest = None;
+        for version in 0..12 {
+            let original = read_config(&config).unwrap();
+            latest = replace_config(&dir, &config, &original, format!("# {version}").as_bytes()).unwrap();
+        }
+        let count = fs::read_dir(&dir).unwrap().filter(|entry| {
+            let entry = entry.as_ref().unwrap();
+            entry.file_type().unwrap().is_file()
+                && entry.file_name().to_str().and_then(|name| name.strip_prefix(CONFIG_BACKUP_PREFIX))
+                    .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        }).count();
+        assert_eq!(count, CONFIG_BACKUP_LIMIT);
+        assert_eq!(fs::read(latest.unwrap()).unwrap(), b"# 10");
+        assert_eq!(fs::read(user_copy).unwrap(), b"user backup");
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
     }
 
     // A real `ssh-keygen`: the passphrase must reach it only through the PTY.
@@ -1163,7 +1702,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(made.path, ".ssh/id_ed25519_lab");
-        assert!(made.public_key.starts_with("ssh-ed25519 ") && made.public_key.ends_with(" id_ed25519_lab@fernruf"));
+        let public_file = fs::read_to_string(f.0.join(".ssh/id_ed25519_lab.pub")).unwrap();
+        assert_eq!(public_file.trim_end(), format!("{} id_ed25519_lab@fernruf", made.public_key));
+        assert!(made.public_key.starts_with("ssh-ed25519 "));
+        assert_eq!(made.public_key.split_whitespace().count(), 2);
         let key = f.0.join(".ssh/id_ed25519_lab");
         assert_eq!(mode(&key), 0o600);
 
@@ -1196,7 +1738,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(empty.public_key.starts_with("ssh-ed25519 ") && empty.public_key.ends_with(" plain key"));
+        let public_file = fs::read_to_string(f.0.join(".ssh/id_ed25519_plain.pub")).unwrap();
+        assert_eq!(public_file.trim_end(), format!("{} plain key", empty.public_key));
+        assert!(empty.public_key.starts_with("ssh-ed25519 "));
+        assert_eq!(empty.public_key.split_whitespace().count(), 2);
         assert_eq!(
             generate(&f.0, &NewKey { name: "../escape".into(), ..NewKey { passphrase: String::new(), ..request } })
                 .unwrap_err()
@@ -1241,6 +1786,7 @@ mod windows_tests {
             user: Some("deploy".into()),
             port: 2222,
             identity: None,
+            auth: Auth::Keys,
         }
     }
 

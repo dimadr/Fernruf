@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use model::{ConflictView, LocalStateInput, Payload, SyncedState, canonical, import_local, merge};
 use store::{LocalData, Store, SyncConfig};
-use transport::{RemoteConfig, SftpRemote, Transport};
+use transport::{SftpRemote, Transport};
 
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -39,8 +39,6 @@ pub struct SyncStatus {
     pub enabled: bool,
     pub configured: bool,
     pub host: String,
-    pub port: u16,
-    pub username: String,
     pub remote_path: String,
     pub device_id: String,
     pub passphrase_cached: bool,
@@ -65,25 +63,46 @@ pub struct TestResult {
 }
 
 type Secret = Arc<Zeroizing<String>>;
+#[derive(Clone, PartialEq, Eq)]
+struct Endpoint {
+    port: u16,
+    user: String,
+    // Scope the in-memory passphrase to the effective OpenSSH route as well as the alias.
+    route: String,
+}
+
+async fn endpoint(alias: &str) -> Result<Endpoint, String> {
+    crate::ssh_config::require_configured(alias)?;
+    let command = crate::sftp::subsystem_command(alias, true).map_err(|e| e.to_string())?;
+    let result = crate::ssh_runner::bounded(command, std::time::Duration::from_secs(15)).await?;
+    if !result.status.success() { return Err("OpenSSH не смог прочитать конфигурацию".into()); }
+    let text = std::str::from_utf8(&result.stdout).map_err(|e| e.to_string())?;
+    let field = |key| text.lines().find_map(|line| line.strip_prefix(key));
+    Ok(Endpoint {
+        port: field("port ").and_then(|v| v.parse().ok()).ok_or("Укажите корректный порт")?,
+        user: field("user ").ok_or("Укажите Username")?.to_owned(),
+        route: model::stable_id("ssh-config", text),
+    })
+}
 #[derive(Default)]
 struct Secrets {
     generation: u64,
-    cached: Option<(SyncConfig, Secret)>,
+    cached: Option<(SyncConfig, Endpoint, Secret)>,
 }
 impl Secrets {
-    fn get(&self, target: &SyncConfig) -> Option<Secret> {
+    fn get(&self, target: &SyncConfig, endpoint: &Endpoint) -> Option<Secret> {
         self.cached
             .as_ref()
-            .filter(|(cfg, _)| cfg.same_target(target))
-            .map(|(_, s)| s.clone())
+            .filter(|(cfg, route, _)| cfg.same_target(target) && route == endpoint)
+            .map(|(_, _, s)| s.clone())
     }
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.cached = None;
     }
-    fn remember(&mut self, generation: u64, target: &SyncConfig, secret: Secret) {
+    fn remember(&mut self, generation: u64, target: &SyncConfig, endpoint: &Endpoint, secret: Secret) {
         if generation == self.generation {
-            self.cached = Some((target.clone(), secret));
+            self.cached = Some((target.clone(), endpoint.clone(), secret));
         }
     }
 }
@@ -151,11 +170,13 @@ impl Service {
         }
         Ok(stop)
     }
-    fn status(&self, data: &LocalData) -> SyncStatus {
-        status(
-            data,
-            self.secrets.lock().unwrap().get(&data.config).is_some(),
-        )
+    async fn status(&self, data: &LocalData) -> SyncStatus {
+        let has_cache = self.secrets.lock().unwrap().cached.is_some();
+        let cached = if has_cache {
+            endpoint(&data.config.host).await.ok().is_some_and(|route|
+                self.secrets.lock().unwrap().get(&data.config, &route).is_some())
+        } else { false };
+        status(data, cached)
     }
 }
 fn check_view(data: &LocalData, config: &SyncConfig, token: &Option<String>) -> Result<(), String> {
@@ -238,8 +259,6 @@ fn status(data: &LocalData, passphrase_cached: bool) -> SyncStatus {
         enabled: data.config.enabled,
         configured: data.config.configured(),
         host: data.config.host.clone(),
-        port: data.config.port,
-        username: data.config.username.clone(),
         remote_path: data.config.remote_path.clone(),
         device_id: data.device_id.clone(),
         passphrase_cached,
@@ -255,6 +274,7 @@ fn status(data: &LocalData, passphrase_cached: bool) -> SyncStatus {
 async fn execute(
     store: &Store,
     remote: &mut Transport,
+    endpoint: &Endpoint,
     mut data: LocalData,
     input: LocalStateInput,
     passphrases: Passphrases,
@@ -272,8 +292,8 @@ async fn execute(
     let path = data.config.remote_path.clone();
     let target = serde_json::to_string(&(
         &data.config.host,
-        data.config.port,
-        &data.config.username,
+        endpoint.port,
+        &endpoint.user,
         &path,
     ))
     .map_err(|e| e.to_string())?;
@@ -346,6 +366,9 @@ async fn run(
         }
     }
     let merged = merge(&data.records, remote_payload.as_ref(), now);
+    if merged.records.len().max(merged.output.len()) > model::MAX_RECORDS {
+        return Err("sync_record_limit".into());
+    }
     let mut records = merged.records;
     let mut conflicts = merged.conflicts;
     let output = merged.output;
@@ -415,12 +438,7 @@ async fn publish_payload(
 }
 
 async fn connect(config: &SyncConfig) -> Result<SftpRemote, String> {
-    SftpRemote::connect(&RemoteConfig {
-        host: &config.host,
-        port: config.port,
-        user: &config.username,
-    })
-    .await
+    SftpRemote::connect(&config.host).await
 }
 
 #[tauri::command]
@@ -432,7 +450,7 @@ pub async fn sync_status(
     let stop = service.document()?;
     let data = service.store()?.load().await?;
     current(&stop)?;
-    Ok(service.status(&data))
+    Ok(service.status(&data).await)
 }
 
 #[tauri::command]
@@ -446,10 +464,11 @@ pub async fn sync_save_config(
     let stop = service.document()?;
     let mut config = config;
     config.host = config.host.trim().to_owned();
-    config.username = config.username.trim().to_owned();
     config.remote_path = config.remote_path.trim().to_owned();
     if config.enabled {
         config.validate()?;
+        let _access = crate::backup::transaction::access()?;
+        crate::ssh_config::require_configured(&config.host)?;
     }
     let store = service.store()?;
     let _operation = service.operation()?;
@@ -464,7 +483,7 @@ pub async fn sync_save_config(
     store.save_settings(config).await?;
     let data = store.load().await?;
     current(&stop)?;
-    Ok(service.status(&data))
+    Ok(service.status(&data).await)
 }
 
 #[tauri::command]
@@ -487,11 +506,11 @@ pub async fn sync_test_connection(
     lock.guard(std::time::Instant::now())?;
     let mut config = config;
     config.host = config.host.trim().to_owned();
-    config.username = config.username.trim().to_owned();
     config.remote_path = config.remote_path.trim().to_owned();
     config.validate()?;
     let mut stop = service.document()?;
     let _operation = service.operation()?;
+    let _access = crate::backup::transaction::access()?;
     let mut transport = Transport::Sftp(network(&mut stop, connect(&config)).await?);
     let info = network(&mut stop, transport.test(&config.remote_path)).await;
     let _ = transport.close().await;
@@ -520,6 +539,7 @@ pub async fn sync_now(
     // receiver is destroyed. Shutdown waits for that permit or relies on intent.
     tauri::async_runtime::spawn(async move {
         use tauri::Manager;
+        let _access = crate::backup::transaction::access()?;
         sync_now_in(
             &app.state::<Service>(),
             local,
@@ -553,6 +573,7 @@ async fn sync_now_in(
     if !data.config.enabled {
         return Err("Синхронизация отключена".into());
     }
+    let route = network(&mut stop, endpoint(&config.host)).await?;
     let secret = {
         let cache = service.secrets.lock().unwrap();
         let secret = match supplied {
@@ -561,7 +582,7 @@ async fn sync_now_in(
                 Arc::new(s)
             }
             _ => cache
-                .get(&config)
+                .get(&config, &route)
                 .ok_or("Введите парольную фразу шифрования")?,
         };
         secret
@@ -581,6 +602,7 @@ async fn sync_now_in(
     let result = execute(
         store,
         &mut remote,
+        &route,
         data,
         local,
         passphrases,
@@ -593,8 +615,8 @@ async fn sync_now_in(
     match result {
         Ok(mut outcome) => {
             let mut cache = service.secrets.lock().unwrap();
-            cache.remember(generation, &config, cached);
-            outcome.status.passphrase_cached = cache.get(&config).is_some();
+            cache.remember(generation, &config, &route, cached);
+            outcome.status.passphrase_cached = cache.get(&config, &route).is_some();
             Ok(outcome)
         }
         Err(error)
@@ -638,7 +660,7 @@ pub async fn sync_resolve_conflict(
     store.resolve(id, use_remote, now()).await?;
     let data = store.load().await?;
     current(&stop)?;
-    Ok(service.status(&data))
+    Ok(service.status(&data).await)
 }
 
 #[cfg(test)]

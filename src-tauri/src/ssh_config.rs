@@ -3,6 +3,7 @@ use glob::{MatchOptions, Pattern};
 use std::{
     collections::BTreeSet,
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
@@ -15,13 +16,21 @@ const FILE_BYTES: usize = 1024 * 1024;
 const TOTAL_BYTES: usize = 4 * FILE_BYTES;
 const MAX_ENTRIES: usize = 4096;
 
+pub(crate) fn directive(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    let end = line.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(line.len());
+    let key = &line[..end];
+    let value = line[end..].trim_start();
+    Some((key, value.strip_prefix('=').unwrap_or(value).trim_start()))
+}
+
 #[derive(Default)]
 struct Import {
+    revision: DefaultHasher,
     files: usize,
     bytes: usize,
     entries: usize,
     candidates: BTreeSet<String>,
-    loaded: Vec<PathBuf>,
     stack: Vec<PathBuf>,
 }
 
@@ -128,24 +137,26 @@ impl Import {
         if text.len() > limit {
             return Err("SSH config byte limit exceeded".into());
         }
+        path.hash(&mut self.revision);
+        text.hash(&mut self.revision);
         self.bytes += text.len();
-        self.loaded.push(path.clone());
         self.stack.push(path);
         let mut rules = Vec::new();
         let mut dynamic = false;
         for line in text.lines().map(str::trim) {
-            let Some((key, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
+            let Some((key, rest)) = directive(line) else {
                 continue;
             };
             let key = key.to_ascii_lowercase();
             if !matches!(key.as_str(), "host" | "hostname" | "include" | "match") {
                 continue;
             }
-            let rest = rest
-                .trim_start()
-                .strip_prefix('=')
-                .unwrap_or(rest)
-                .trim_start();
+            // OpenSSH on Windows accepts native separators in paths; the config
+            // parser must not treat them as shell escapes.
+            #[cfg(windows)]
+            let rest = rest.replace('\\', "/");
+            #[cfg(windows)]
+            let rest = rest.as_str();
             let mut words = shell_words::split(rest).map_err(|e| e.to_string())?;
             if words.len() > 256 || words.iter().any(|w| w.len() > 4096) {
                 return Err("SSH config directive limit exceeded".into());
@@ -330,24 +341,27 @@ impl Candidate<'_> {
     }
 }
 
-// Files that OpenSSH would read for the top-level config, bounded by the same
-// Include limits used for alias discovery. Paths are canonical and may repeat.
-pub(crate) fn config_files(home: &Path) -> Result<Vec<PathBuf>, String> {
+// Host literals discovered during the bounded Include traversal, even when
+// the enclosing condition keeps a stanza out of the dashboard.
+pub(crate) fn defined_aliases(home: &Path) -> Result<BTreeSet<String>, String> {
     let config = home.join(".ssh/config");
-    if !config.try_exists().map_err(|e| e.to_string())? {
-        return Ok(Vec::new());
-    }
     let mut import = Import::default();
-    import.load(&config, home)?;
-    import.loaded.sort();
-    import.loaded.dedup();
-    Ok(import.loaded)
+    if config.try_exists().map_err(|e| e.to_string())? {
+        import.load(&config, home)?;
+    }
+    Ok(import.candidates)
 }
 
-fn aliases(home: &Path) -> Result<Vec<String>, String> {
+#[derive(Debug, Serialize)]
+pub struct Inventory {
+    aliases: Vec<String>,
+    revision: String,
+}
+
+fn inventory(home: &Path) -> Result<Inventory, String> {
     let config = home.join(".ssh/config");
     if !config.try_exists().map_err(|e| e.to_string())? {
-        return Ok(vec![]);
+        return Ok(Inventory { aliases: Vec::new(), revision: String::new() });
     }
     let mut import = Import::default();
     let rules = import.load(&config, home)?;
@@ -364,13 +378,39 @@ fn aliases(home: &Path) -> Result<Vec<String>, String> {
             result.push(alias);
         }
     }
-    Ok(result)
+    Ok(Inventory { aliases: result, revision: import.revision.finish().to_string() })
+}
+
+// A syntactically valid alias alone is insufficient: OpenSSH also accepts bare DNS names.
+pub(crate) fn require_configured_in(home: &Path, config: &Path, alias: &str) -> Result<(), String> {
+    if !valid_alias(alias) {
+        return Err("Invalid SSH alias".into());
+    }
+    let mut import = Import::default();
+    let rules = import.load(config, home)?;
+    if import.candidates.contains(alias) {
+        let mut candidate = Candidate { alias, hostname: None, found: false };
+        let mut work = 2_000_000;
+        candidate.visit(&rules, Some(true), &mut work)?;
+        if candidate.found {
+            return Ok(());
+        }
+    }
+    Err("SSH alias missing from config".into())
+}
+
+pub(crate) fn require_configured(alias: &str) -> Result<(), String> {
+    let home = crate::platform::paths::home_dir()?;
+    require_configured_in(&home, &home.join(".ssh/config"), alias)
 }
 
 #[tauri::command]
-pub async fn ssh_aliases(lock: State<'_, crate::applock::AppLock>) -> Result<Vec<String>, String> {
+pub async fn ssh_aliases(lock: State<'_, crate::applock::AppLock>) -> Result<Inventory, String> {
     lock.guard(std::time::Instant::now())?;
-    tauri::async_runtime::spawn_blocking(|| aliases(&crate::platform::paths::home_dir()?))
+    tauri::async_runtime::spawn_blocking(|| {
+        let _access = crate::backup::transaction::access()?;
+        inventory(&crate::platform::paths::home_dir()?)
+    })
     .await
     .map_err(|e| e.to_string())?
 }
@@ -386,6 +426,8 @@ pub struct HostDetails {
     pub user: Option<String>,
     /// Forwarding lines exactly as `ssh -G` prints them: `localforward`, `dynamicforward`, `remoteforward`.
     pub forwardings: Vec<String>,
+    /// Only a typed password can authenticate this entry, so no background command can.
+    pub password: bool,
 }
 
 const DETAILS_LIMIT: usize = 512;
@@ -397,6 +439,7 @@ fn parse_details(alias: &str, output: &str) -> HostDetails {
         port: None,
         user: None,
         forwardings: Vec::new(),
+        password: false,
     };
     for line in output.lines().take(4096) {
         let Some((key, value)) = line.split_once(' ') else { continue };
@@ -405,6 +448,9 @@ fn parse_details(alias: &str, output: &str) -> HostDetails {
             "hostname" => details.hostname = value.chars().take(255).collect(),
             "port" => details.port = value.parse().ok(),
             "user" => details.user = Some(value.chars().take(128).collect()),
+            "preferredauthentications" => {
+                details.password = crate::host_setup::interactive_only(value)
+            }
             "localforward" | "dynamicforward" | "remoteforward" => {
                 if details.forwardings.len() < 64 {
                     details.forwardings.push(line.chars().take(512).collect());
@@ -507,7 +553,10 @@ pub async fn terminal_forwardings(
     lock.guard(Instant::now())?;
     // `ssh -G` and the test binds run off the UI thread: a conflict can only be
     // reported, never felt as a frozen window.
-    tauri::async_runtime::spawn_blocking(move || Ok::<_, String>(forwarding_conflicts(&details(&alias)?)))
+    tauri::async_runtime::spawn_blocking(move || {
+        let _access = crate::backup::transaction::access()?;
+        Ok::<_, String>(forwarding_conflicts(&details(&alias)?))
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -523,12 +572,17 @@ pub async fn ssh_host_details(
     if aliases.len() > DETAILS_LIMIT {
         return Err("Слишком много серверов".into());
     }
+    let access = std::sync::Arc::new(crate::backup::transaction::access()?);
     let mut unique = aliases;
     unique.sort();
     unique.dedup();
     let mut result = Vec::with_capacity(unique.len());
     for alias in unique.into_iter().filter(|alias| valid_alias(alias)) {
-        if let Ok(Ok(details)) = tauri::async_runtime::spawn_blocking(move || details(&alias)).await {
+        let lease = access.clone();
+        if let Ok(Ok(details)) = tauri::async_runtime::spawn_blocking(move || {
+            let _lease = lease;
+            details(&alias)
+        }).await {
             result.push(details);
         }
     }
@@ -563,6 +617,42 @@ mod tests {
     }
 
     #[test]
+    fn new_connections_follow_the_current_include_and_refuse_removed_hosts() {
+        let f = Fixture::new();
+        let config = f.0.join(".ssh/config");
+        let included = f.0.join(".ssh/sites");
+        f.put("config", &format!("Include {}\nHost *\n  ConnectTimeout 2\n", included.display()));
+        let mut last_revision = String::new();
+        for (address, port, identity, trust) in [
+            ("first.invalid", 2201, "key-one", "trust-one"),
+            ("second.invalid", 2202, "key-two", "trust-two"),
+        ] {
+            f.put("sites", &format!("Host lab\n HostName {address}\n Port {port}\n IdentityFile {}\n UserKnownHostsFile {}\n",
+                f.0.join(identity).display(), f.0.join(trust).display()));
+            let current = inventory(&f.0).unwrap();
+            assert_eq!(current.aliases, ["lab"]);
+            assert_ne!(current.revision, last_revision);
+            last_revision = current.revision;
+            require_configured_in(&f.0, &config, "lab").unwrap();
+            #[cfg(unix)]
+            {
+                let output = std::process::Command::new("/usr/bin/ssh")
+                    .args(["-G", "-F"]).arg(&config).args(["--", "lab"]).output().unwrap();
+                assert!(output.status.success());
+                let text = String::from_utf8(output.stdout).unwrap();
+                for expected in [format!("hostname {address}"), format!("port {port}"),
+                    format!("identityfile {}", f.0.join(identity).display()),
+                    format!("userknownhostsfile {}", f.0.join(trust).display())] {
+                    assert!(text.lines().any(|line| line == expected));
+                }
+            }
+        }
+        f.put("sites", "Host other\n");
+        assert!(require_configured_in(&f.0, &config, "lab").is_err());
+        assert_eq!(inventory(&f.0).unwrap().aliases, ["other"]);
+    }
+
+    #[test]
     fn effective_details_and_forwarding_ports_follow_ssh_g_output() {
         let d = parse_details(
             "demo",
@@ -594,12 +684,30 @@ mod tests {
             port: None,
             user: None,
             forwardings: vec![format!("localforward [127.0.0.1]:{port} [target]:80"), "localforward 0 [target]:80".replace("localforward 0", "dynamicforward 1080")],
+            password: false,
         };
         let conflicts = forwarding_conflicts(&details);
         assert_eq!(conflicts.len(), 1, "a free port is not a conflict");
         assert_eq!(conflicts[0].port, port);
         assert_eq!(conflicts[0].bind, "127.0.0.1");
         assert_eq!(conflicts[0].rule, format!("localforward [127.0.0.1]:{port} [target]:80"));
+    }
+
+    // Values as `ssh -G` prints them for an entry created by Fernruf and for a usual one.
+    #[test]
+    fn an_entry_that_allows_only_a_password_is_recognised() {
+        let parsed = |preferred: &str| {
+            parse_details(
+                "demo",
+                &format!("host demo\nhostname example.invalid\nport 22\npreferredauthentications {preferred}\n"),
+            )
+            .password
+        };
+        assert!(parsed("password,keyboard-interactive"));
+        assert!(parsed("password"));
+        assert!(!parsed("gssapi-with-mic,hostbased,publickey,keyboard-interactive,password"));
+        assert!(!parsed("publickey,password"));
+        assert!(!parse_details("demo", "host demo\nhostname example.invalid\n").password);
     }
 
     #[test]
@@ -617,7 +725,7 @@ mod tests {
         f.put("db.conf", "Host db-one other\n");
         f.put("dynamic.conf", "Host unsafe\n");
         assert_eq!(
-            aliases(&f.0).unwrap(),
+            inventory(&f.0).unwrap().aliases,
             ["db-one", "lab-one", "plain", "prod-good"]
         );
     }
@@ -649,7 +757,7 @@ mod tests {
         };
         assert!(import.load(&path, &f.0).is_err());
         f.put("config", "Include config\n");
-        assert!(aliases(&f.0).unwrap_err().contains("Recursive"));
+        assert!(inventory(&f.0).unwrap_err().contains("Recursive"));
     }
 
     #[test]
@@ -662,7 +770,7 @@ mod tests {
         f.put("a.inc", "Host server-*\nHostName first\n");
         f.put("z.inc", "Host server-*\nHostName second\n");
         f.put("conditional", "Host server-one hidden\nUser synthetic\n");
-        assert_eq!(aliases(&f.0).unwrap(), ["server-one"]);
+        assert_eq!(inventory(&f.0).unwrap().aliases, ["server-one"]);
         // Windows OpenSSH rejects config files whose inherited ACL contains a
         // foreign SID (the system %TEMP% ACL does). The `ssh -G` comparison is
         // therefore Unix-only here; Windows runtime coverage belongs to FR-011

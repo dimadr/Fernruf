@@ -79,9 +79,7 @@ fn identity_path(raw: &str, config: &str, host: &str, home: &Path) -> Option<Pat
 }
 
 async fn plan(document: &ssh_runner::Document, host: &str) -> Result<Unlock, String> {
-    if !ssh_runner::valid_alias(host) {
-        return Err("Invalid SSH alias".into());
-    }
+    crate::ssh_config::require_configured(host)?;
     let mut command = Command::new(crate::platform::openssh::program("ssh"));
     command.args([
         "-G",
@@ -141,6 +139,7 @@ pub async fn ssh_unlock_keys(
         return Err("Разблокировка ключей через ssh-agent недоступна в Windows".into());
     }
     lock.guard(std::time::Instant::now())?;
+    let _access = crate::backup::transaction::access()?;
     let document = ssh_runner::document()?;
     let keys = plan(&document, &host).await?.keys;
     document.check()?;
@@ -161,6 +160,7 @@ pub async fn ssh_unlock(
     #[cfg(unix)]
     {
         lock.guard(std::time::Instant::now())?;
+        let _access = crate::backup::transaction::access()?;
         let document = ssh_runner::document()?;
         let plan = plan(&document, &host).await?;
         if !plan.keys.contains(&key) {

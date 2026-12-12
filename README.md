@@ -8,23 +8,23 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.2-477a68)
+![Version](https://img.shields.io/badge/version-0.8.5-477a68)
 ![Status](https://img.shields.io/badge/status-pre--release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.2** is the current development milestone. Linux release packaging and the final security audit are pending.
+> **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. Public download is pending. Windows and Linux are planned.
 
 ## Why Fernruf?
 
 - **Local first.** Manage servers directly from your computer, without deploying a management gateway.
-- **Your existing SSH setup.** Reuse OpenSSH aliases, configuration, keys and agent. No separate proprietary credential vault is required.
+- **Your existing SSH setup.** Fernruf builds the server list from literal aliases in `~/.ssh/config` and its supported Include files on startup. Favorites and groups follow those aliases. A new SSH or SFTP connection uses the current OpenSSH configuration, configured identities and host trust files.
 - **No mandatory account or vendor cloud.** Optional synchronization uses your own SFTP storage.
 - **No application telemetry.** No developer-operated analytics or synchronization service is part of the application design.
 - **Free by design.** The project aims to provide its core functions without subscriptions or paid feature gates.
 - **Small desktop footprint.** Rust and Tauri use the operating system's webview rather than shipping an entire Chromium runtime.
 
-## Available in v0.8.0
+## Features
 
 | Component | Capabilities |
 | --- | --- |
@@ -44,10 +44,25 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings and workspace layouts, with preview and support for restoring SSH configuration and keys from earlier archives |
 | App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |
 | Appearance | Light and dark themes, Russian, English, German and Simplified Chinese interface, and a custom interface colour with readable text contrast and reset to defaults |
-| New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key or a new Ed25519 key from the system `ssh-keygen`; config preview, backup before appending and a connection test |
+| New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key, a new Ed25519 key from the system `ssh-keygen` or password authentication; config preview, backup before appending and a connection test |
 | Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
 
-Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files. Terminal splitting and workspaces are planned for 0.8.
+Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files.
+
+### Changes in 0.8.5
+
+- Recovery for interrupted historical SSH restores and SFTP uploads.
+- Safer SSH configuration publication and retention of the ten latest Fernruf-created configuration backups.
+- App Lock retry delays persist across restarts.
+- Workspace, synchronization and translation fixes; updated dependencies.
+- Minimum macOS 13.0; Apple Silicon build verified. See the [changelog](CHANGELOG.md).
+
+### Changes in 0.8.3
+
+- **Password authentication.** The New SSH host dialog has a fourth choice. The entry in `~/.ssh/config` allows only `password` and `keyboard-interactive`; OpenSSH asks for the password in the SSH terminal when you connect. Fernruf has no field for it: the password is not stored in the SSH config or the local database, written to logs or terminal history, included in synchronization or backups, or passed in process arguments or environment variables. Strict host-key checking and the fingerprint confirmation stay as they are.
+- **Background operations and passwords.** Monitoring and SFTP run without a terminal and cannot enter a password. Such a server shows "Password required" and is not polled; the SFTP panel says that it does not work with a password. Background commands never wait for one. Key and SSH agent entries work as before.
+- **SSH errors.** A server that could not be reached was reported as a host key that could not be verified, in a line at the bottom of the sidebar that could not be closed. Errors are now told apart by the words of OpenSSH: connection timeout, connection refused, network unreachable, DNS failure, authentication failure, unknown server key, changed server key and other SSH errors. An error opens in a dialog with a description in the interface language and the technical text, and it can be closed. Host-key checking is not relaxed.
+- **Brand icon.** Fernruf has its own application icon.
 
 ### Changes in 0.7.1
 
@@ -63,17 +78,19 @@ Monitoring depends on the commands available on the remote host. SFTP has docume
 
 Fernruf uses the system OpenSSH executable and its trust model. SSH connection parameters remain under the user's control through OpenSSH configuration; the application does not silently trust unknown host keys or require changing remote sshd configuration.
 
+**Password authentication uses the system OpenSSH only.** For an entry created with the password choice, `ssh` itself asks for the password in the terminal. The application never receives the password and asks for none: no field, command argument, environment variable, log line, synchronization payload or backup holds it. Monitoring and SFTP cannot authenticate such an entry and say so; they do not store a password to be able to.
+
 Optional synchronization uses **Argon2id** for key derivation and **XChaCha20-Poly1305** authenticated encryption. The server stores an encrypted settings container; it can observe metadata such as file size and update times.
 
 **SSH private keys, public keys, passwords, key passphrases, SSH configuration, known_hosts, terminal contents and monitoring history are excluded from automatic synchronization.**
 
 An encrypted `.fernbackup` holds profiles, settings and workspace layouts. Applying an imported layout requires confirmation and leaves restored tabs waiting for manual launch. Earlier archives can still restore SSH configuration and keys, with preview, overwrite confirmation, staged writes, a restore journal and rollback. Import and export use native file dialogs and remember the last directory.
 
-Synchronization is disabled by default. A user-provided SFTP server is only required when this feature is enabled. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
+Synchronization is disabled by default. Choose a configured SSH alias for the SFTP destination. OpenSSH supplies the address, port and user on each connection. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
 
 App Lock is optional and stored only on this Mac. The Keychain holds a random salt and an Argon2id verifier, never the PIN itself; Touch ID is evaluated through macOS LocalAuthentication. The Rust backend owns the lock state and rejects sensitive commands while locked, including terminal input, new SFTP operations, key unlocking, synchronization and backup. Locking clears cached synchronization and backup secrets, clears terminal buffers, and stops Fernruf’s terminal processes and their SSH port forwards. Workspaces and layouts remain available for manual terminal launch after unlocking. SFTP transfers already in progress continue. If Keychain cannot be read, App Lock stays locked and offers a retry. The PIN verifier is excluded from synchronization and from `.fernbackup` archives. A forgotten PIN cannot be recovered from the application; remove the `com.dimadr.sshmanager.applock` item in Keychain Access to disable the lock.
 
-Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. The application is still under development and has not completed its final independent audit.
+Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. Targeted regression checks have passed; full regression and cross-version macOS testing have not been completed.
 
 ## How Fernruf fits among SSH tools
 
@@ -114,7 +131,9 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The current tested development target is macOS on Apple Silicon. Local packages contain an ad-hoc signed APP by default. Developer ID signing, notarization and installation validation are pending. Linux packaging is planned for 0.9.
+The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.5 DMG has been built and verified; public distribution is pending. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
+
+**SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
 
 To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
 
@@ -157,6 +176,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.7.2 | Shared Button and Dialog components, app-wide colour, sidebar fixes and SSH tab fingerprint confirmation | Completed |
 | 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
 | 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
+| 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Pending acceptance |
 | 0.9 | macOS and Linux packages; GitHub Actions | Planned |
 | 1.0 | Final independent security audit and release readiness | Planned |
 
@@ -164,8 +184,12 @@ Offline backup/import is a separate, explicit operation; it does not change the 
 
 ## License and project status
 
-The project is intended to be free and open source. The package metadata currently declares MIT, but a standalone license text has not yet been committed. The maintainer will finalize the distribution terms before the public release.
+Fernruf is free, source-available software under the [Fernruf Source Available License 1.0 (FSAL-1.0)](LICENSE) ([Russian translation](LICENSE.ru.md)). Personal and commercial use, internal modifications and free redistribution of unmodified copies are permitted. Sale, redistribution of modified versions and reuse of Fernruf code in other products require prior written authorization from the copyright holder. Voluntary contributions are welcome and confer no additional rights. The software is provided AS IS.
 
 Fernruf is pre-release software. Keep independent backups and evaluate it before using it with critical infrastructure.
+
+Third-party dependency license inventory: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+
+Project website: [Fernruf](https://dimadr.github.io/fernruf-site/).
 
 Maintainer: [dimadr](https://github.com/dimadr).

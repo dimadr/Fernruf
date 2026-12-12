@@ -11,11 +11,11 @@ function scheduler(t, poll, onError = assert.fail) {
 }
 
 test('preferences are opt-in, validated and survive a storage round trip', () => {
-  const defaults = { interval: 30, enabled: [], manual: [], locked: [] };
+  const defaults = { interval: 30, enabled: [], locked: [] };
   for (const raw of [null, 'null', 'bad json', '{"interval":5}']) assert.deepEqual(readPreferences(raw), defaults);
   for (const interval of intervals) {
-    const prefs = { interval, enabled: ['sample-a'], manual: ['sample-b'], locked: ['sample-a'] };
-    assert.deepEqual(readPreferences(JSON.stringify(prefs)), prefs);
+    const prefs = { interval, enabled: ['sample-a'], locked: ['sample-a'] };
+    assert.deepEqual(readPreferences(JSON.stringify({ ...prefs, manual: ['removed-host'] })), prefs);
   }
   assert.deepEqual(readPreferences('{"enabled":["sample","sample",false,"-option"]}').enabled, ['sample']);
 });

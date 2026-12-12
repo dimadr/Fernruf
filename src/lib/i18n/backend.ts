@@ -17,5 +17,7 @@ export function matchBackend(text: string): BackendMatch | null {
   const rule = templateRules.find(candidate => candidate.pattern.test(trimmed));
   if (!rule) return null;
   const match = trimmed.match(rule.pattern)!;
-  return { key: rule.key, params: { detail: match[1], detail2: match[2] } };
+  const params: Record<string, string> = { detail: match[1], detail2: match[2] };
+  for (let index = 3; index < match.length; index++) params[`detail${index}`] = match[index];
+  return { key: rule.key, params };
 }

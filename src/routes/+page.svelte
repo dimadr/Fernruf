@@ -4,7 +4,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import HistoryPanel from '../lib/HistoryPanel.svelte';
-  import { readView, replay, type Choice, type View } from '../lib/sync-view';
+  import { needsSyncRecovery, readView, replay, replayOrganisation, type Choice, type View } from '../lib/sync-view';
   import SettingsPanel from '../lib/SettingsPanel.svelte';
   import SftpPanel from '../lib/SftpPanel.svelte';
   import TerminalStage from '../lib/TerminalStage.svelte';
@@ -19,6 +19,8 @@
   import SunIcon from '@lucide/svelte/icons/sun';
   import { backend, failure as commandFailure, t } from '../lib/i18n/index.svelte';
   import { confirmationRequest, endpointLabel, type HostConfirmation, type HostReport } from '../lib/ssh-tofu';
+import { sshError, type SshErrorKind } from '../lib/ssh-error';
+import { messages } from '../lib/i18n/messages';
   import { appearanceColorKey, normalizeHex } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
   import { remainingDelay, staleLockStatus, validPin, type LockStatus } from '../lib/app-lock';
@@ -32,7 +34,7 @@
     type Workspaces, type WorkspaceSnapshot } from '../lib/workspaces';
   import { decideWorkspaces, pendingWorkspaces, readWorkspaceTransfers, receiveBackupWorkspaces, receiveSyncedWorkspaces,
     syncWorkspaceInput, writeWorkspaceStorage, type WorkspaceTransfers } from '../lib/workspace-transfer';
-  import { emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
+  import { checkRecordCount, checkOrganisationSize, emptyOrganisation, moveServer, organisationKey, readOrganisation, toggleFavourite,
     removeServer,
     type Organisation } from '../lib/organisation';
   import { search, type HostDetails } from '../lib/search';
@@ -57,6 +59,8 @@
   type TabLaunch = { workspaceId: number; tabId?: number; lockEpoch: number };
   let hostKeyPrompt = $state<{ alias: string; confirmation: HostConfirmation; launch: TabLaunch } | null>(null);
   let hostKeyChanged = $state<string | null>(null);
+  // Ошибка подключения к серверу: показывается в диалоге и закрывается, а не строкой в Sidebar.
+  let connectionError = $state<{ host: string; kind: SshErrorKind | null; detail: string; text: string } | null>(null);
   let hostKeyBusy = $state(false);
   let openingSsh = $state(false);
   let openingLocal = $state(false);
@@ -84,18 +88,22 @@
   let stateToken = $state<string | null>(null);
   let localSettingsReady = $state(false);
   let recoverOnImport = true;
-  let syncBase: View | undefined;
+  let syncBase = $state.raw<View>();
   let historyRevision = $state(0);
   let keyHost = $state('');
   let keys = $state<string[]>([]);
   let key = $state('');
   let importing = $state(false);
   let discovered = $state(false);
-  let discoveredHosts = $state<string[]>([]);
+  let discoveryGeneration = 0;
+  let detailsGeneration = 0;
+  let configRevision: string | undefined;
   let importError = $state('');
   let prefs = $state(readPreferences(null));
   let storageError = $state('');
   let lockState = $state<LockStatus | null>(null);
+  let lockStatusError = $state('');
+  let retryLockStatus = $state<() => void>(() => {});
   let unlockPin = $state('');
   let unlockError = $state('');
   let unlocking = $state(false);
@@ -112,7 +120,8 @@
   let paused = $derived(new Set(prefs.paused));
   let monitor: DashboardMonitor | undefined;
   const states = new SvelteMap<string, HostState>();
-  const workspace = $derived(getWorkspace(workspaces, workspaces.activeId) ?? workspaces.items[0]);
+  const visibleWorkspaces = $derived(configuredWorkspaceTabs(workspaces, servers));
+  const workspace = $derived(getWorkspace(visibleWorkspaces, workspaces.activeId) ?? visibleWorkspaces.items[0]);
   const tabs = $derived(workspace.tabs);
   let tabList = $derived(tabs.order.map(id => tabs.byId[id]));
   let activeTab = $derived(tabs.active === null ? null : tabs.byId[tabs.active] ?? null);
@@ -120,7 +129,7 @@
   const hasTerminalArea = $derived(tabs.order.length > 0 || panes.length > 1);
   const canAddTerminal = $derived(canAddWindow(workspace.panes));
   // Every open session of every workspace, for the "Terminals" section of the sidebar.
-  const terminalGroups = $derived<TerminalGroup[]>(workspaces.items.map(item => ({
+  const terminalGroups = $derived<TerminalGroup[]>(visibleWorkspaces.items.map(item => ({
     id: item.id, name: item.name, current: item.id === workspace.id,
     tabs: item.tabs.order.map(id => item.tabs.byId[id])
   })).filter(group => group.tabs.length > 0));
@@ -135,12 +144,15 @@
   let dashboard = $derived({
     ready: discovered && !importing && localSettingsReady,
     stateToken,
+    hasOrganisationReceipt: syncBase?.receiptVersion === 2,
     workspaces: workspacesLoaded ? savedWorkspaces : undefined,
     syncWorkspaces: workspacesLoaded ? syncWorkspaceInput(savedWorkspaces, workspaceTransfers) : undefined,
     pendingWorkspaces: pending,
     canReplaceWorkspaces,
     discovered: servers,
-    profiles: servers.map(alias => ({ alias, ...(org.members[alias] ? { group: org.members[alias] } : {}) })),
+    profiles: [...new Set([...servers, ...Object.keys(org.members), ...org.favourites])].map(alias => ({
+      alias, group: Object.hasOwn(org.members, alias) ? org.members[alias] : null
+    })),
     groups: org.groups.map(g => ({ id: g.id, name: g.name, ...(g.parentId ? { parent: g.parentId } : {}) })),
     favourites: [...org.favourites],
     settings: {
@@ -178,44 +190,47 @@
     return states.get(host) ?? { state: locked.has(host) ? 'locked' : 'unknown' };
   }
 
-  const sameHosts = (a: readonly string[], b: readonly string[]): boolean =>
-    a.length === b.length && a.every((host, index) => host === b[index]);
-
   // `ssh_aliases` reads the system SSH config on every call: config is the only source
   // of the server list. `onlyChanges` is the quiet refresh used when the window regains
   // focus; it leaves the current list untouched when the file did not change or a
   // transient read failed.
   async function importServers(onlyChanges = false) {
-    if (importing) return;
-    if (!onlyChanges) {
-      discovered = false;
-      importError = '';
-    }
-    importing = true;
+    if (onlyChanges && importing) return;
+    const generation = ++discoveryGeneration;
+    if (!onlyChanges) importing = true;
     try {
-      const hosts = await invoke<string[]>('ssh_aliases');
-      if (!monitor) return;
-      const unique = [...new Set(hosts)];
-      if (onlyChanges && discovered && sameHosts(unique, servers)) return;
+      const { aliases: hosts, revision } = await invoke<{ aliases: string[]; revision: string }>('ssh_aliases');
+      if (!monitor || generation !== discoveryGeneration) return;
+      if (onlyChanges && discovered && revision === configRevision) return;
+      importing = true;
+      importError = '';
+      if (configRevision !== undefined && configRevision !== revision) states.clear();
+      configRevision = revision;
+      servers = hosts;
       discovered = true;
-      discoveredHosts = unique;
-      servers = unique;
-      // A saved SSH tab whose alias disappeared from the config is hidden; running
-      // sessions and local shells are kept untouched.
-      workspaces = configuredWorkspaceTabs(workspaces, unique);
+      hostDetails = {};
+      if (sftpHost && !hosts.includes(sftpHost)) sftpHost = '';
       // Effective host details feed search (address, user); failures leave search by alias only.
+      const request = ++detailsGeneration;
       void invoke<HostDetails[]>('ssh_host_details', { aliases: [...servers] })
-        .then(list => { hostDetails = Object.fromEntries(list.map(d => [d.alias, d])); })
+        .then(list => {
+          if (!monitor || request !== detailsGeneration) return;
+          hostDetails = Object.fromEntries(list.map(d => [d.alias, d]));
+          // Записи только с паролем не опрашиваются: состояние и расписание обновляются сразу.
+          for (const d of list) if (d.password) states.set(d.alias, passwordState(d.alias));
+          configureMonitor();
+        })
         .catch(() => {});
       if (recoverOnImport && localSettingsReady) {
         recoverOnImport = false;
         try {
           const saved = await invoke<{state_token: string | null; state: SyncedState}>('sync_status');
-          if (monitor && saved.state_token && saved.state_token !== stateToken) {
+          if (monitor && generation === discoveryGeneration && needsSyncRecovery(saved.state_token, stateToken, syncBase?.receiptVersion === 2)) {
             if (!applySynced(saved.state, saved.state_token, true)) storageError = t('page.twoWindows');
           }
         } catch { /* Settings retries local recovery before it can submit another snapshot. */ }
       }
+      if (generation !== discoveryGeneration) return;
       if (!servers.includes(selected)) {
         selected = servers[0] ?? '';
         if (!selected) historyVisible = false;
@@ -226,16 +241,18 @@
         selectAfterImport = '';
       }
     } catch (e) {
+      if (generation !== discoveryGeneration) return;
+      if (onlyChanges) return;
+      discovered = false;
+      configRevision = undefined;
+      detailsGeneration++;
+      servers = [];
+      hostDetails = {};
+      selected = '';
+      sftpHost = '';
       importError = String(e);
-      if (!onlyChanges) {
-        discovered = false;
-        discoveredHosts = [];
-        servers = [];
-        selected = '';
-        sftpHost = '';
-      }
     } finally {
-      importing = false;
+      if (generation === discoveryGeneration) importing = false;
       configureMonitor();
     }
   }
@@ -245,7 +262,7 @@
       const raw = localStorage.getItem(workspacesKey);
       workspaces = readWorkspaces(raw);
       workspaceTransfers = readWorkspaceTransfers(raw);
-      terminalVisible = hasTerminalArea;
+      terminalVisible = workspaces.items.some(item => item.tabs.order.length > 0) || hasTerminalArea;
       workspacesLoaded = true;
     } catch { workspaceStorageError = true; }
     try {
@@ -255,7 +272,9 @@
       stateToken = receipt?.syncToken ?? null;
       syncBase = readView(receipt?.syncBase);
       light = localStorage.getItem('theme') === 'light';
-      org = readOrganisation(localStorage.getItem(organisationKey));
+      const storedOrganisation = localStorage.getItem(organisationKey);
+      org = readOrganisation(storedOrganisation);
+      if (!storedOrganisation && syncBase) syncBase = { ...syncBase, receiptVersion: undefined };
       layout = readLayout(localStorage.getItem(layoutKey));
       appearanceColor = normalizeHex(localStorage.getItem(appearanceColorKey));
       localSettingsReady = true;
@@ -263,29 +282,45 @@
         const sample = readSample(localStorage.getItem(sampleKey(host)));
         if (sample) states.set(host, { ...info(host), ...sample });
       }
-    } catch { storageError = t('page.storageUnavailable'); }
+    } catch (e) { storageError = e instanceof Error && e.message === 'sync_record_limit'
+      ? t('settings.syncRecordLimit') : t('page.storageUnavailable'); }
     // The list is filled only after the SSH config has been read.
     servers = [];
-    monitor = new DashboardMonitor(collect, (host, error) => {
-      const next = failure(info(host), error);
-      states.set(host, next);
-      if (next.state === 'locked') setLocked(host, true);
-    });
+    monitor = new DashboardMonitor(collect, failed);
     void refreshLock().then(() => {
       // Sensitive commands are rejected while locked, so wait for the state first.
       if (!lockState?.locked) void importServers();
     });
     let unlistenLock: (() => void) | undefined;
     let disposed = false;
-    void listen<LockStatus>('applock-locked', ({ payload }) => {
-      if (lockState && staleLockStatus(lockState, payload)) return;
-      unlockPin = '';
-      unlockError = '';
-      applyLock(payload);
-    }).then(unlisten => {
-      if (disposed) unlisten();
-      else unlistenLock = unlisten;
-    });
+    let checking = false;
+    retryLockStatus = () => {
+      if (checking) return;
+      checking = true;
+      lockStatusError = '';
+      void (async () => {
+        try {
+          if (!unlistenLock) {
+            const unlisten = await listen<LockStatus>('applock-locked', ({ payload }) => {
+              unlockPin = '';
+              unlockError = '';
+              applyLock(payload);
+            });
+            if (disposed) { unlisten(); return; }
+            unlistenLock = unlisten;
+          }
+          const status = await invoke<LockStatus>('applock_status');
+          if (disposed) return;
+          applyLock(status);
+          if (lockState && !lockState.locked && !discovered) void importServers();
+        } catch (e) {
+          if (!disposed) lockStatusError = String(e);
+        } finally {
+          checking = false;
+        }
+      })();
+    };
+    retryLockStatus();
     function activity() {
       markActivity();
     }
@@ -300,6 +335,9 @@
       void refreshLock();
     }
     const clockTimer = setInterval(() => { clock = Date.now(); }, 1000);
+    const configTimer = setInterval(() => {
+      if (monitor && canUseTerminals && document.visibilityState === 'visible') void importServers(true);
+    }, 10_000);
     const lockTimer = setInterval(() => {
       if (lockState?.locked) void refreshLock();
     }, 5000);
@@ -319,23 +357,50 @@
       window.removeEventListener('wheel', activity);
       window.removeEventListener('fernruf-applock-changed', lockSettingsChanged);
       clearInterval(clockTimer);
+      clearInterval(configTimer);
       clearInterval(lockTimer);
       stop();
     };
   });
 
   function configureMonitor() {
-    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h) && !paused.has(h)), prefs.interval);
+    monitor?.configure(servers.filter(h => enabled.has(h) && !locked.has(h) && !paused.has(h) && !passwordOnly(h)), prefs.interval);
   }
 
-  function saveOrganisation(next: Organisation | null) {
-    if (!next) return;
-    org = next;
-    try { localStorage.setItem(organisationKey, JSON.stringify(next)); }
-    catch { storageError = t('page.saveOrganisation'); }
+  // Запись только с паролем (`PreferredAuthentications` без ключей) не проверяется в фоне:
+  // OpenSSH пришлось бы запросить пароль. Мониторинг и SFTP явно говорят об этом, а не
+  // показывают отказ аутентификации и не повторяют попытки.
+  const passwordOnly = (host: string): boolean => !!hostDetails[host]?.password;
+  const passwordState = (host: string): HostState => ({ ...info(host), state: 'password', busy: false, message: undefined, reason: undefined });
+
+  function failed(host: string, error: unknown) {
+    const next = passwordOnly(host) ? passwordState(host) : failure(info(host), error);
+    states.set(host, next);
+    if (next.state === 'locked') setLocked(host, true);
   }
 
-  function applySyncedOrganisation(state: SyncedState) {
+  // Причина ошибки подключения — по коду Rust; ошибка другого рода показывается готовым текстом.
+  function connectionFailed(host: string, error: unknown) {
+    const cause = sshError(error);
+    connectionError = cause
+      ? { host, kind: cause.kind, detail: cause.detail, text: '' }
+      : { host, kind: null, detail: '', text: commandFailure(error) };
+  }
+
+  function saveOrganisation(next: Organisation | null): boolean {
+    if (!next || !localSettingsReady) return false;
+    try {
+      checkOrganisationSize(next);
+      localStorage.setItem(organisationKey, JSON.stringify(next));
+      org = next;
+      return true;
+    } catch (e) {
+      storageError = e instanceof Error && e.message === 'sync_record_limit' ? t('settings.syncRecordLimit') : t('page.saveOrganisation');
+      return false;
+    }
+  }
+
+  function syncedOrganisation(state: SyncedState): Organisation {
     // Groups and favourites arrive from synchronisation as a complete set.
     const groups = (state.groups ?? []).flatMap(g => typeof g.id === 'string' && g.name ? [{ id: g.id, name: g.name, parentId: g.parent ?? null }] : []);
     const ids = new Set(groups.map(g => g.id));
@@ -343,16 +408,18 @@
     for (const profile of state.profiles ?? []) {
       if (profile.group && ids.has(profile.group)) members[profile.alias] = profile.group;
     }
-    saveOrganisation({ groups, members, favourites: [...new Set(state.favourites ?? [])] });
+    return { groups, members, favourites: [...new Set(state.favourites ?? [])] };
   }
 
   function toggleFav(host: string) {
     saveOrganisation(toggleFavourite(org, host));
   }
 
-  function save(token = stateToken, base = syncBase) {
+  function save(token = stateToken, base = syncBase, nextPrefs = prefs) {
+    if (!localSettingsReady) return false;
     try {
-      localStorage.setItem(settingsKey, JSON.stringify({ ...prefs, syncToken: token, syncBase: base }));
+      localStorage.setItem(settingsKey, JSON.stringify({ ...nextPrefs, syncToken: token, syncBase: base }));
+      prefs = nextPrefs;
       stateToken = token;
       syncBase = base;
       storageError = '';
@@ -411,41 +478,47 @@
     workspaces?: WorkspaceSnapshot;
   };
 
+  function syncView(): View {
+    return { enabled: [...prefs.enabled], interval: prefs.interval, theme: light ? 'light' : 'dark',
+      organisation: $state.snapshot(org), receiptVersion: 2 };
+  }
+
   function applySynced(state: SyncedState, token: string | null, recovering = false, choice?: Choice,
-    submitted?: WorkspaceSnapshot) {
-    const aliases = [...new Set(state.profiles.map(p => p.alias)
-      .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name)))];
-    const localAliases = new Set(discoveredHosts);
-    const known = new Set(aliases);
-    const current: View = { manual: [...prefs.manual], enabled: [...prefs.enabled],
+    submitted?: WorkspaceSnapshot, exchangeBase?: View) {
+    const known = new Set(servers);
+    const current: View = { enabled: [...prefs.enabled],
       interval: prefs.interval, theme: light ? 'light' : 'dark' };
     const { theme, monitor_interval, monitor_enabled } = state.settings;
+    checkRecordCount((state.profiles?.length ?? 0) + (state.groups?.length ?? 0) + (state.favourites?.length ?? 0)
+      + Object.keys(state.settings).length + Number(!!state.workspaces));
+    const incoming = syncedOrganisation(state);
     const saved: View = {
-      manual: aliases.filter(name => !localAliases.has(name)),
+      organisation: incoming, receiptVersion: 2,
       enabled: Array.isArray(monitor_enabled) ? monitor_enabled.filter((n): n is string => typeof n === 'string' && known.has(n)) : current.enabled,
       interval: intervals.includes(monitor_interval as Interval) ? Number(monitor_interval) : current.interval,
       theme: theme === 'light' || theme === 'dark' ? theme : current.theme
     };
-    const view = recovering ? replay(syncBase, current, saved, choice) : saved;
-    if (!view) return false;
+    const base = exchangeBase ?? syncBase;
+    const view = recovering || exchangeBase ? replay(base, current, saved, choice) : saved;
+    const localOrg = recovering ? readOrganisation(localStorage.getItem(organisationKey)) : org;
+    const organisation = recovering || exchangeBase ? replayOrganisation(base?.receiptVersion === 2 ? base.organisation : undefined, localOrg, incoming, choice) : incoming;
+    if (!view || !organisation) return false;
+    checkOrganisationSize(organisation);
     stageSyncedWorkspaces(state.workspaces, submitted);
     const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
     localStorage.setItem('theme', view.theme);
     light = view.theme === 'light';
-    prefs.manual = view.manual;
-    prefs.interval = view.interval as Interval;
     // Synchronisation can add profiles, but it never invents servers: only the system
     // SSH config decides what is connectable.
-    servers = [...discoveredHosts];
     const available = new Set(servers);
-    prefs.enabled = view.enabled.filter(n => available.has(n));
-    prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled);
+    const nextEnabled = view.enabled.filter(n => available.has(n));
+    const nextPrefs = { ...prefs, interval: view.interval as Interval, enabled: nextEnabled,
+      paused: restoreMonitoring(nextEnabled, previouslyEnabled) };
     if (!servers.includes(selected)) {
       selected = servers[0] ?? '';
       if (!selected) historyVisible = false;
     }
-    if (!save(token, saved)) throw Error(storageError);
-    if (!recovering) applySyncedOrganisation(state);
+    if (!saveOrganisation(organisation) || !save(token, saved, nextPrefs)) throw Error(storageError);
     configureMonitor();
     return true;
   }
@@ -453,52 +526,67 @@
   function applyImport(result: { profiles: { alias: string; group?: string }[];
     groups?: { id?: string; name: string; parent?: string | null }[]; favourites?: string[];
     settings: Record<string, unknown>; workspaces?: WorkspaceSnapshot | null;
-    written: string[]; keys_written: string[] }) {
-    const transfers = receiveBackupWorkspaces(savedWorkspaces, workspaceTransfers, result.workspaces);
-    if (transfers !== workspaceTransfers && !saveWorkspaceStorage(workspaces, transfers)) {
-      throw Error(t('workspaces.storageError'));
-    }
-    const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
-    // Groups and favourites from the archive are merged into the current organisation:
-    // archive ids are stable, so re-importing the same backup is idempotent.
-    if (result.groups?.length || result.favourites?.length) {
-      const groups = [...org.groups];
-      const known = new Set(groups.map(g => g.id));
-      const importedGroups = (result.groups ?? []).flatMap(g => {
-        const id = g.id ?? '';
-        if (!id || known.has(id) || !g.name.trim()) return [];
-        known.add(id);
-        return [{ id, name: g.name.trim(), parentId: g.parent && known.has(g.parent) ? g.parent : null }];
-      });
-      const ids = new Set(importedGroups.map(g => g.id));
-      const members = { ...org.members };
-      for (const profile of result.profiles) {
-        if (profile.group && ids.has(profile.group)) members[profile.alias] = profile.group;
+    written: string[]; keys_written: string[] }, completed: Set<string>) {
+    const sections: { id: string; label: string; persist: () => void }[] = [];
+    if (result.workspaces) sections.push({ id: 'workspaces', label: t('settings.importWorkspaces'), persist() {
+      const transfers = receiveBackupWorkspaces(savedWorkspaces, workspaceTransfers, result.workspaces);
+      if (transfers !== workspaceTransfers && !saveWorkspaceStorage(workspaces, transfers)) {
+        throw Error(t('workspaces.storageError'));
       }
-      saveOrganisation({
-        groups: [...groups, ...importedGroups],
-        members,
-        favourites: [...new Set([...org.favourites, ...(result.favourites ?? [])])]
-      });
+    } });
+    if (result.groups?.length || result.favourites?.length || result.profiles.some(p => p.group)) {
+      sections.push({ id: 'organisation', label: t('settings.importOrganisation'), persist() {
+        const known = new Set(org.groups.map(g => g.id));
+        const added = (result.groups ?? []).filter(g => g.id && g.name.trim() && !known.has(g.id));
+        for (const group of added) known.add(group.id!);
+        const groups = [...org.groups, ...added.map(g => ({
+          id: g.id!, name: g.name.trim(), parentId: g.parent && known.has(g.parent) ? g.parent : null
+        }))];
+        const members = { ...org.members };
+        for (const profile of result.profiles) {
+          if (profile.group && known.has(profile.group)) members[profile.alias] = profile.group;
+        }
+        const merged = readOrganisation(JSON.stringify({
+          groups, members, favourites: [...new Set([...org.favourites, ...(result.favourites ?? [])])]
+        }));
+        if (merged.groups.length !== groups.length) throw Error(t('page.saveOrganisation'));
+        if (!saveOrganisation(merged)) throw Error(storageError);
+      } });
     }
     const { theme, monitor_interval, monitor_enabled } = result.settings;
-    if (theme === 'light' || theme === 'dark') {
-      light = theme === 'light';
+    if (theme === 'light' || theme === 'dark') sections.push({ id: 'theme', label: t('settings.importTheme'), persist() {
       localStorage.setItem('theme', theme);
+      light = theme === 'light';
+    } });
+    const files = [...result.written, ...result.keys_written];
+    sections.push({ id: 'monitor', label: t('settings.importMonitor'), persist() {
+      const active = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
+      const next = { ...prefs };
+      if (intervals.includes(monitor_interval as Interval)) next.interval = monitor_interval as Interval;
+      if (Array.isArray(monitor_enabled)) {
+        const available = new Set(servers);
+        next.enabled = monitor_enabled.filter((name): name is string => typeof name === 'string' && available.has(name));
+      }
+      next.paused = restoreMonitoring(next.enabled, active, files.length > 0);
+      if (!save(stateToken, syncBase, next)) throw Error(storageError);
+      configureMonitor();
+    } });
+    for (const section of sections) {
+      if (completed.has(section.id)) continue;
+      try {
+        section.persist();
+        completed.add(section.id);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        const saved = [...files, ...sections.filter(s => completed.has(s.id)).map(s => s.label)];
+        throw Error(t('settings.importPartial', {saved: saved.join(', ') || '—',
+          pending: sections.filter(s => !completed.has(s.id)).map(s => s.label).join(', '),
+          reason: reason === 'sync_record_limit' ? t('settings.syncRecordLimit') : reason}));
+      }
     }
-    if (intervals.includes(monitor_interval as Interval)) prefs.interval = monitor_interval as Interval;
-    if (Array.isArray(monitor_enabled)) {
-      const available = new Set(servers);
-      prefs.enabled = monitor_enabled.filter((name): name is string => typeof name === 'string' && available.has(name));
-    }
-    prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled,
-      result.written.length > 0 || result.keys_written.length > 0);
-    if (!servers.includes(selected)) selected = servers[0] ?? '';
-    save();
-    configureMonitor();
     // The archive may have written `.ssh/config`: reread it instead of trusting the
     // profile list inside the backup.
-    void importServers();
+    if (files.length) void importServers();
   }
 
   function openSettings() {
@@ -510,8 +598,11 @@
     if (next.lock_epoch > (lockState?.lock_epoch ?? 0)) {
       lockEpoch++;
       workspaces = stopWorkspaceTerminals(workspaces);
+      newHostOpen = false;
+      unlockPin = '';
       hostKeyPrompt = null;
       hostKeyChanged = null;
+      connectionError = null;
       movingTabId = null;
       closingTab = null;
       closingPane = null;
@@ -554,7 +645,7 @@
     try {
       applyLock(await invoke<LockStatus>('applock_unlock', { pin: unlockPin }));
       unlockPin = '';
-      if (!discovered) void importServers();
+      void importServers();
     } catch (e) {
       unlockError = String(e);
       await refreshLock();
@@ -569,7 +660,7 @@
     try {
       applyLock(await invoke<LockStatus>('applock_biometric_unlock'));
       unlockPin = '';
-      if (!discovered) void importServers();
+      void importServers();
     } catch (e) {
       unlockError = String(e);
       await refreshLock();
@@ -628,6 +719,7 @@
   }
 
   async function collect(host: string) {
+    if (passwordOnly(host)) { failed(host, null); return; }
     let metrics: Metrics;
     try {
       metrics = await invoke<Metrics>('ssh_metrics', { host, interval: prefs.interval });
@@ -650,6 +742,7 @@
 
   function check(host: string) {
     monitor?.request(host, async () => {
+      if (passwordOnly(host)) { failed(host, null); return; }
       states.set(host, { ...info(host), busy: true });
       await invoke<string>('ssh_probe', { host, metrics: false });
       if (!monitor) return;
@@ -717,12 +810,21 @@
   function applyWorkspaceDecision(replace: boolean) {
     if (!canUseTerminals || (replace && !canReplaceWorkspaces)) return;
     const next = decideWorkspaces(workspaces, workspaceTransfers, replace);
-    if (!next || !saveWorkspaceStorage(next.workspaces, next.transfers) || !replace) return;
+    if (!next) return;
+    if (!saveWorkspaceStorage(next.workspaces, next.transfers) || !replace) return;
     lockEpoch++;
     movingTabId = null;
     closingTab = null;
     closingPane = null;
     terminalVisible = hasTerminalArea;
+  }
+
+  // Reading another Mac's saved layout must not publish the disappearance of its tabs.
+  // An explicit layout edit starts with the windows visible in the affected workspace.
+  function layoutForEdit(...ids: number[]): Workspaces {
+    if (!discovered || visibleWorkspaces === workspaces) return workspaces;
+    return { ...workspaces, items: workspaces.items.map(item => ids.includes(item.id)
+      ? getWorkspace(visibleWorkspaces, item.id)! : item) };
   }
 
   function showWorkspaceTerminal() {
@@ -751,8 +853,9 @@
     const found = findWorkspaceTab(workspaces, tabId);
     if (!found || !canUseTerminals) return;
     if (found.workspace.id === workspaceId) { showTerminalTab(tabId); return; }
-    const next = moveWorkspaceTab(workspaces, tabId, workspaceId);
-    if (next === workspaces) {
+    const layout = layoutForEdit(found.workspace.id, workspaceId);
+    const next = moveWorkspaceTab(layout, tabId, workspaceId);
+    if (next === layout) {
       // The destination is full or keeps an older layout: the session stays where it is.
       windowLimit = t('windows.moveRefused', { max: MAX_WINDOWS });
       return;
@@ -804,13 +907,13 @@
   }
 
   function moveTabToWorkspace(id: number, destination: number) {
-    workspaces = moveWorkspaceTab(workspaces, id, destination);
+    dropTerminalOn(id, destination);
     movingTabId = null;
     if (!hasTerminalArea) terminalVisible = false;
   }
 
   function changePanes(update: (layout: PaneLayout) => PaneLayout) {
-    if (canUseTerminals) workspaces = updateWorkspacePanes(workspaces, workspace.id, update);
+    if (canUseTerminals) workspaces = updateWorkspacePanes(layoutForEdit(workspace.id), workspace.id, update);
   }
 
   // A top-row terminal becomes the active one: the two windows swap their tabs.
@@ -828,7 +931,7 @@
     if (activeTab && needsConfirmation(activeTab)) {
       closingPane = { workspaceId: workspace.id, paneId: pane.id, tabId: activeTab.id };
     } else {
-      workspaces = closeWorkspacePane(workspaces, workspace.id, pane.id);
+      workspaces = closeWorkspacePane(layoutForEdit(workspace.id), workspace.id, pane.id);
     }
     if (!hasTerminalArea) terminalVisible = false;
   }
@@ -849,10 +952,12 @@
   function startTerminal(launch: TabLaunch, host: string, kind: TabKind) {
     const target = launchWorkspace(launch);
     if (!target) return;
+    const layout = discovered && launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX
+      ? visibleWorkspaces : layoutForEdit(target.id);
     const next = launch.tabId === undefined
-      ? openWorkspaceTab(workspaces, target.id, host, kind)
-      : startRestoredTab(workspaces, launch.tabId, host);
-    if (next === workspaces) {
+      ? openWorkspaceTab(layout, target.id, host, kind)
+      : startRestoredTab(layout, launch.tabId, host);
+    if (next === layout) {
       // A new terminal has nowhere to go: the workspace is full or keeps an older layout.
       // An existing session is never closed or replaced to make room.
       windowLimit = t('windows.limit', { max: MAX_WINDOWS });
@@ -870,12 +975,12 @@
       if (launch.tabId !== undefined) storageError = t('workspaces.hostUnavailable', { host });
       return;
     }
-    if (launch.tabId === undefined && workspaceTabCount(workspaces) >= TAB_MAX) {
+    if (launch.tabId === undefined && workspaceTabCount(visibleWorkspaces) >= TAB_MAX) {
       storageError = t('page.tabLimit', { max: TAB_MAX });
       return;
     }
     // At most four terminals per workspace; nothing is closed to make room for a new one.
-    if (launch.tabId === undefined && !canAddWindow(getWorkspace(workspaces, launch.workspaceId)!.panes)) {
+    if (launch.tabId === undefined && !canAddWindow(getWorkspace(visibleWorkspaces, launch.workspaceId)!.panes)) {
       windowLimit = t('windows.limit', { max: MAX_WINDOWS });
       return;
     }
@@ -884,7 +989,7 @@
     try {
       report = await invoke<HostReport>('ssh_host_test', { alias: host, verifyOnly: true });
     } catch (e) {
-      if (launchWorkspace(launch)) storageError = commandFailure(e);
+      if (launchWorkspace(launch)) connectionFailed(host, e);
       return;
     } finally {
       openingSsh = false;
@@ -899,7 +1004,7 @@
       return;
     }
     if (report.status !== 'ok') {
-      storageError = t('tofu.unverified');
+      connectionFailed(host, { code: 'tofu_unverified', detail: report.detail ?? '' });
       return;
     }
     startTerminal(launch, host, 'ssh');
@@ -919,7 +1024,7 @@
       if (servers.includes(prompt.alias)) startTerminal(prompt.launch, prompt.alias, 'ssh');
     } catch (e) {
       hostKeyPrompt = null;
-      storageError = commandFailure(e);
+      connectionFailed(prompt.alias, e);
     } finally {
       hostKeyBusy = false;
     }
@@ -964,9 +1069,9 @@
     const target = closingPane;
     if (!target) { closeTabNow(id); return; }
     closingPane = null;
-    const owner = getWorkspace(workspaces, target.workspaceId);
+    const owner = getWorkspace(visibleWorkspaces, target.workspaceId);
     if (!canUseTerminals || !owner || getPane(owner.panes, target.paneId)?.tabId !== target.tabId) return;
-    workspaces = closeWorkspacePane(workspaces, owner.id, target.paneId, true);
+    workspaces = closeWorkspacePane(layoutForEdit(owner.id), owner.id, target.paneId, true);
     if (!hasTerminalArea) terminalVisible = false;
   }
 
@@ -1062,11 +1167,10 @@
       storageError = code === 'alias_missing' ? t('card.deleteError.alias_missing', { host })
         : code === 'alias_shared' ? t('card.deleteError.alias_shared', { host })
         : code === 'alias_invalid' ? t('card.deleteError.alias_invalid', { host })
-        : backend(String(e));
+        : commandFailure(e);
       return;
     }
     deletingHost = '';
-    prefs.manual = prefs.manual.filter(name => name !== host);
     prefs.enabled = prefs.enabled.filter(name => name !== host);
     prefs.paused = (prefs.paused ?? []).filter(name => name !== host);
     save();
@@ -1079,6 +1183,10 @@
     }
     await importServers();
     configureMonitor();
+  }
+
+  function refreshOnFocus() {
+    if (monitor && canUseTerminals) void importServers();
   }
 
   function afterHostSaved(alias: string) {
@@ -1100,11 +1208,11 @@
   }
 </script>
 
-<svelte:window onfocus={() => { if (!lockState?.locked) void importServers(true); }}
-    ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
+<svelte:window onfocus={refreshOnFocus} ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
     onkeydown={e => { if (e.key === 'Escape') serverMenu = null; }} onblur={() => { serverMenu = null; }} />
 
-<div class="app" class:collapsed inert={!!lockState?.locked}>
+{#if lockState}
+<div class="app" class:collapsed inert={lockState.locked}>
   <aside>
     <div class="brand">
       {#if !collapsed}<strong>Fernruf</strong>{/if}
@@ -1126,6 +1234,7 @@
         onShowTerminal={showTerminalTab} onDropTerminal={dropTerminalOn}
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} onContextMenu={openServerMenu} />
 
+      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={importing} onclick={() => void importServers()}>{t('sftp.refresh')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</Button>
       {#if importError}
         <small>{backend(importError)}</small>
@@ -1177,7 +1286,7 @@
       </Button>
     </div>
 
-    <WorkspaceBar items={workspaces.items} active={workspace} available={canUseTerminals}
+    <WorkspaceBar items={visibleWorkspaces.items} active={workspace} available={canUseTerminals}
       storageError={workspaceStorageError} moveSource={movingTab?.workspace.id}
       onSelect={switchWorkspace} onCreate={addWorkspace} onDelete={removeWorkspace}
       onRename={(id, name) => { workspaces = renameWorkspace(workspaces, id, name); }}
@@ -1202,10 +1311,10 @@
       onDrop={workspaceDrop}>
       {#snippet monitor()}
         {#if settingsVisible}
-          <SettingsPanel {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
+          <SettingsPanel {syncView} locked={lockState?.locked ?? true} {dashboard} apply={applySynced} {applyImport} onWorkspaceDecision={applyWorkspaceDecision} bind:busy={settingsBusy}
             {appearanceColor} onColor={setAppearanceColor} />
         {:else if sftpHost}
-          {#key sftpHost}<SftpPanel host={sftpHost} />{/key}
+          {#key sftpHost}<SftpPanel host={sftpHost} password={passwordOnly(sftpHost)} />{/key}
         {:else if historyVisible && selected}
           <HistoryPanel host={selected} revision={historyRevision} warning={info(selected).metrics?.history_warning} />
         {:else}
@@ -1216,18 +1325,20 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <article class:chosen={selected === host} data-host={host} oncontextmenu={e => openServerMenu(e, host)}>
                 <div class="card-title">
-                  <i class:ok={h.state === 'ok'}
-                     class:locked={h.state === 'locked'} class:failed={h.state === 'offline'}></i>
+                  <i class:ok={h.state === 'ok'} class:locked={h.state === 'locked'}
+                     class:failed={h.state === 'offline' || h.state === 'hostkey'}></i>
                   <Button type="button" variant="unstyled" class="fr-btn-workspace host-title" title={t('card.historyOf', { host })}
                     onclick={() => choose(host, paneView.history)}>{host}</Button>
                   <span class="status">
                     {h.state === 'ok' ? t('card.online') :
                       h.state === 'locked' ? t('card.locked') :
-                      h.state === 'offline' ? t('card.offline') : t('card.unknown')}
+                      h.state === 'offline' ? t('card.offline') :
+                      h.state === 'hostkey' ? t('card.hostkey') :
+                      h.state === 'password' ? t('card.password') : t('card.unknown')}
                   </span>
                 </div>
 
-                <small class="hostname" title={h.metrics?.hostname}>{h.metrics?.hostname ?? t('card.opensshHost')}</small>
+                <small class="hostname" title={hostDetails[host]?.hostname}>{hostDetails[host]?.hostname || t('card.opensshHost')}</small>
 
                 <div class="actions">
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.terminal)}>{t('card.terminal')}</Button>
@@ -1276,7 +1387,11 @@
                   <p title={h.metrics?.os}>{h.metrics ? `${t('card.uptime', uptime(h.metrics.uptime))} · ${h.metrics.os}` : t('card.noMetrics')}</p>
                   <p>{h.metrics ? t('card.load', { load: h.metrics.load }) : ''}</p>
                   <p>{h.updated ? t('card.updated', { when: new Date(h.updated).toLocaleString() }) : ''}</p>
-                  <p title={h.message} class:error={h.state === 'offline'} class:auth={h.state === 'locked'}>{h.message ? backend(h.message) : ''}</p>
+                  <p title={h.message} class:error={h.state === 'offline' || h.state === 'hostkey'} class:auth={h.state === 'locked'}>
+                    {#if h.state === 'password'}{t('card.passwordHint')}
+                    {:else if h.reason}{t(('sshError.' + h.reason) as keyof typeof messages)}
+                    {:else}{h.message ? backend(h.message) : ''}{/if}
+                  </p>
                 </div>
               </article>
             {/each}
@@ -1389,6 +1504,18 @@
         <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { hostKeyChanged = null; }}>{t('app.close')}</Button>
       {/snippet}
     </Dialog>
+  {:else if connectionError}
+    <!-- Подключение не состоялось: понятное описание по причине и текст OpenSSH; закрывается. -->
+    <Dialog title={t('sshError.title', { host: connectionError.host })} onClose={() => { connectionError = null; }}>
+      <p class="strong">{#if connectionError.kind}{t(('sshError.' + connectionError.kind) as keyof typeof messages)}{:else}{connectionError.text}{/if}</p>
+      {#if connectionError.detail}
+        <h4 class="connection-title">{t('sshError.details')}</h4>
+        <pre class="connection-detail">{connectionError.detail}</pre>
+      {/if}
+      {#snippet footer()}
+        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { connectionError = null; }}>{t('app.close')}</Button>
+      {/snippet}
+    </Dialog>
   {/if}
 
   {#if newHostOpen}
@@ -1396,7 +1523,20 @@
   {/if}
 </div>
 
-{#if lockState?.locked}
+{/if}
+
+{#if !lockState}
+  <div class="lock-screen" role="status">
+    <div class="lock-card">
+      {#if lockStatusError}
+        <p class="lock-error">{t('lock.statusUnavailable')}</p>
+        <Button type="button" onclick={retryLockStatus}>{t('lock.retryStatus')}</Button>
+      {:else}
+        <p>{t('lock.checking')}</p>
+      {/if}
+    </div>
+  </div>
+{:else if lockState.locked}
   <div class="lock-screen" role="dialog" aria-modal="true" aria-label={t('lock.label')}>
     <div class="lock-card">
       <div class="lock-mark" aria-hidden="true">🔒</div>
@@ -1481,7 +1621,7 @@
   button { cursor: pointer; }
   button:hover { filter: brightness(1.13); }
   button:disabled { opacity: .5; cursor: default; }
-    small { color: var(--muted-foreground); }
+    small { color: var(--muted-foreground); overflow-wrap: anywhere; }
 
   .bottom { margin-top: auto; }
   .bottom button { width: 100%; }
@@ -1595,6 +1735,11 @@
   .pane-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; flex-shrink: 0; }
   .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
   .fingerprints code { overflow-wrap: anywhere; }
+  .connection-title { margin: 14px 0 6px; font-size: 11px; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: .04em; }
+  .connection-detail {
+    margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--secondary);
+    color: var(--foreground); font: 11px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
 
   footer {
     flex-shrink: 0;
