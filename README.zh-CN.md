@@ -1,6 +1,6 @@
 # Fernruf
 
-**[下载 Fernruf 0.8.5 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.5/Fernruf_0.8.5_aarch64.dmg)** · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.5)
+**[下载 Fernruf 0.8.6 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg)** · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)
 
 macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 
@@ -56,6 +56,11 @@ macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 | 工作区域 | 隐藏监控时，终端占满工作区域；启用监控时可通过分隔条调整比例，重启应用后保留；支持最大化、还原和折叠 |
 
 监控功能取决于远程主机上可用的命令。SFTP 存在已记录的实现限制；符号链接不会作为普通文件进行复制。
+
+### 0.8.6 RC 版的变更
+
+- 在受支持的 OpenSSH 服务器上提高 SFTP 重命名的安全性，改进中断传输恢复、备份和同步的可靠性，加强 App Lock、SSH 进程清理及 macOS 打包检查。
+- 仍有三项 macOS 原生验证尚未完成。参见[更新日志](CHANGELOG.md)。
 
 ### 0.8.5 版的变更
 
@@ -139,7 +144,7 @@ Fernruf 专注于一种简单的组合：沿用现有 OpenSSH 基础设施、直
 
 ## 安装与开发
 
-macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.5 DMG 已构建并通过验证；候选发行版现可下载。APP 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。本次发行不提供 Intel Mac、Windows 和 Linux 安装包。
+macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 现可下载。APP 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。本次发行不提供 Intel Mac、Windows 和 Linux 安装包。
 
 **SFTP 文件覆盖：** 现有远程文件不得超过 32 MiB；在发布替换文件的过程中，该文件名会暂时不可用。通过保留的恢复日志和钥匙串密钥，可在发起传输的原始 Mac 上恢复中断的传输。有关前提条件和恢复方法，请参见 [SECURITY.md](SECURITY.md)。
 
@@ -186,7 +191,8 @@ node --test tests/*.test.mjs
 | 0.8.2 | 加强 App Lock、SSH 主机密钥确认、同步和备份的安全性 | 已完成 |
 | 0.8.3 | 通过系统 OpenSSH 进行密码认证、SSH 错误分类与对话框、品牌图标 | 已完成 |
 | 0.8.4 | 使用最新 SSH 配置记录、修复 FR-013、更安全的 SFTP 文件覆盖 | 已完成 |
-| **0.8.5 RC** | SSH 文件事务式恢复、中断的 SFTP 传输恢复、安全性增强、FSAL-1.0、首个公开发布的 macOS ARM64 版本 | **已发布** |
+| 0.8.5 RC | SSH 文件事务式恢复、中断的 SFTP 传输恢复、安全性增强、FSAL-1.0、首个公开发布的 macOS ARM64 版本 | 已发布 |
+| **0.8.6 RC** | 提高 SFTP 重命名安全性、备份与同步可靠性、加强 App Lock、修复 SSH 进程生命周期问题、验证 macOS 打包 | **已发布** |
 | 0.9 | macOS、Windows 和 Linux 跨平台支持，GitHub Actions | 进行中 |
 | 1.0 | 独立安全审计、稳定性完善及首个跨平台稳定发行版 | 已规划 |
 
