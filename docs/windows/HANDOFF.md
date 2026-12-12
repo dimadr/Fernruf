@@ -1,20 +1,21 @@
 # HANDOFF — Windows Stage 0 (foundation + PoC)
 
-Дата: 2026-12-07
+Дата: 2026-12-07; обновлено: 2026-12-12
 Ветка: `windows-foundation`
-База: `1f0db3b` (0.8.2)
+База: `1f0db3b` (0.8.2); поверх — merge upstream `v0.8.5` (`fe9c5ac`, коммит `91e2deb`)
 Worktree: `/Volumes/WORK1/Development/Windows`
 Исходный worktree: `/Volumes/WORK1/Development/projects/ssh-manager` — не изменялся; там остаётся незакоммиченная работа GLM-5.4 по 0.8.3 (FR-011/FR-012).
 Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь `dimadr`, компьютер `DMITRY`, русская локаль; рабочая копия `D:\Development\Fernruf`.
 Подробный журнал работ, ошибок и проверок: `docs/windows/WORKLOG.md`.
 
-Статус: Stage 0 lab проверен нативно. На Windows прошли 9/9 unit-тестов и
-8/8 integration-тестов, `cargo fmt` и `cargo clippy -D warnings` чисты,
-smoke-run завершился с `degraded: false`. Продукт нативно доходит до
-type-check, но `cargo check --lib` падает на `window_geometry.rs` из-за
-Unix-only `local::private_file`; это первый продуктовый блокер, а не
-отсутствие Windows-машины. Локальный commit в ветку; push, merge, tag,
-release и GitHub Actions не выполнялись.
+Статус на 2026-12-12: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
+`degraded=false`). В продукте готовы Windows SecureFs, ConPTY/Job,
+`backup`, `host_setup` и `workspace_snapshot`; upstream 0.8.5 влит.
+Windows: `cargo test --lib` 89/89, `node --test` 117/117, `svelte-check`
+чист; macOS `cargo check --lib` чист. Остаются `sftp`/`sync`, `applock`,
+FR-011/FR-012, NSIS и пересборка exe. Актуальный статус и история —
+`WORKLOG.md`, раздел «Stage 1 — Current Status» и §18. Push, tag, release
+и GitHub Actions не выполнялись; `main` и macOS-worktree не изменялись.
 
 ## 1. Цель этапа
 
@@ -27,6 +28,27 @@ release и GitHub Actions не выполнялись.
 - записать фактический результат, а не предполагаемый.
 
 PoC не является продуктовой интеграцией и не меняет Cargo-манифесты продукта.
+
+## 1.1 Платформенный разрез после merge 0.8.5
+
+- `backup.rs`: общий формат, предпросмотр и UI. Unix-ветка использует
+  журнал `backup/transaction.rs`; Windows-ветка — staged-файлы,
+  `replace_temp` и откат. Обе снимают `FileVersion` целей и повторно
+  проверяют их перед публикацией (TOCTOU).
+- `backup/transaction_windows.rs`: private lock
+  `~/.fernruf-restore-v1/access`, `pending() = false`, no-op
+  `backup_reconcile` для общей панели настроек.
+- `host_setup.rs`: Unix — upstream staged keygen и journal exchange;
+  Windows — SecureFs keygen, `replace_file` и приватные каталоги.
+  `read_config`, `public_key`, `rotate_config_backups`, `preview` и
+  `target_state` имеют отдельные `cfg`-реализации.
+- `ssh_config.rs`: `ssh_aliases` возвращает `{aliases, revision}` и
+  сериализует чтение через `transaction::access`; Windows нормализует
+  обратные слэши в Include-путях. Проверка `ssh -G` в тесте — `cfg(unix)`.
+- `terminal.rs`: Windows ConPTY/Job; Unix `portable-pty` и lease.
+- `lib.rs`: `sftp`/`sync` остаются `cfg(unix)`; `backup_export`,
+  `backup_preview`, `backup_import` и `backup_reconcile` доступны на обеих
+  платформах.
 
 ## 2. Что сделано
 

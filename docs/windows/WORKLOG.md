@@ -3,7 +3,7 @@
 Дата работы: 2026-12-07 — 2026-12-12
 Последнее обновление: 2026-12-12
 Ветка: `windows-foundation`
-База: `1f0db3b` (0.8.2)
+База: `1f0db3b` (0.8.2); поверх — merge upstream `v0.8.5` (`fe9c5ac`)
 Коммиты Stage 0: `00d1f69`, `cf7a22d`
 Worktree: `/Volumes/WORK1/Development/Windows`
 Windows-клон: `D:\Development\Fernruf`
@@ -40,17 +40,17 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-12T07:55:00+03:00, Stage 1.6: четыре дефекта интерактивного теста исправлены и проверены на стенде (legacy-конвертация, 3-е/4-е окно, DnD сервера, refresh по фокусу, отсутствие консольных окон); DACL-тесты впервые выполнены на NTFS (`TEMP` на `E:`), полный suite 83/83. Остаются NSIS и интеграция upstream 0.8.4.
+Обновлено: 2026-12-12T16:30:00+03:00, upstream 0.8.5 влит в `windows-foundation` (`91e2deb`); Windows-backup получил проверку версий целей, общий restore gate и no-op `backup_reconcile`. Полный suite 89/89, JS 117/117, `svelte-check` чист, macOS `cargo check --lib` чист. Остаются `sftp`/`sync` на Windows, `applock`, FR-011/FR-012 и NSIS.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён, команды зарегистрированы, Windows-тесты 3/3; полный suite 83/83; далее `sftp`, `sync`, `workspace_snapshot` |
+| 1.3 Unix-gated модули | в работе (`backup`, `host_setup`, `workspace_snapshot` готовы) | `backup` — 19/19 с проверкой версий целей; `host_setup` включён; полный suite 89/89; `sftp` и `sync` остаются Unix-only |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
-| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` 15:21 (7 982 080 байт) собран и запущен; падение по кнопке SSH исправлено (`Confirmations`); конвертация legacy-раскладок, список серверов только из SSH-конфига, refresh по фокусу и `CREATE_NO_WINDOW` для `ssh -G` проверены интерактивно 12.12; остаются NSIS и интеграция upstream 0.8.4 |
+| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` 15:21 (7 982 080 байт, `e35cd25`) собран и запущен; падение по кнопке SSH исправлено (`Confirmations`); legacy-раскладки, список серверов только из SSH-конфига, refresh по фокусу и `CREATE_NO_WINDOW` проверены интерактивно 12.12; upstream 0.8.5 влит; остаётся NSIS и пересборка exe после merge |
 
 ### Выполнено
 
@@ -1211,3 +1211,63 @@ cargo run --locked --bin fernruf-conpty-poc
 
 Ожидаемо: 9 unit, 8 integration, `degraded=false`, `active_processes=0`,
 `errors=[]`, чистое рабочее дерево (кроме ignored `target/`).
+
+---
+
+## 18. Merge upstream 0.8.5 — 2026-12-12
+
+Upstream `v0.8.5` (`fe9c5ac`) влит в `windows-foundation` merge-коммитом
+`91e2deb` (родители: `07db6f5` и `fe9c5ac`). Merge выполнен через
+`--no-commit --no-ff`; конфликты разрешены вручную, `main` и macOS-worktree
+не трогались.
+
+Что пришло из upstream:
+
+- 0.8.3: коды ошибок SSH (`ssh-error.ts`), единая классификация отказов
+  аутентификации, `require_configured` перед подключением;
+- 0.8.4: безопасная загрузка SFTP (`sftp/upload.rs`), журнал транзакций
+  восстановления (`backup/transaction.rs`, `fs.rs`, `journal.rs`);
+- 0.8.5: лицензирование FSAL-1.0 (`LICENSE`, `LICENSE.ru.md`,
+  `THIRD-PARTY-LICENSES.md`), `scripts/tauri.mjs`.
+
+Решения при разрешении конфликтов:
+
+- `serde_json = "1"` сохранён; `portable-pty` остался только в
+  `cfg(unix)`-зависимостях.
+- `backup::transaction` — Unix-only журнал. Для Windows добавлен
+  `backup/transaction_windows.rs`: private lock `.fernruf-restore-v1/access`,
+  `pending() = false`, команда `backup_reconcile` проверяет блокировку и
+  завершается успешно. Windows-import по-прежнему использует staged
+  `replace_temp` с откатом.
+- Windows-import теперь снимает версии целей в `preview` и повторно
+  проверяет их перед публикацией каждого файла (TOCTOU), как upstream
+  journal: `FileVersion` по `file_identity` + размер + mtime/ctime.
+- `host_setup`: Unix-ветка осталась upstream (staged keygen, journal
+  exchange), Windows-ветка — HEAD (SecureFs keygen, `replace_file`);
+  `public_key` и `rotate_config_backups` разделены по `cfg`.
+- `ssh_config`: `ssh_aliases` возвращает `{aliases, revision}` и ходит через
+  `transaction::access`; Windows-парсер Include нормализует `\` в `/`, чтобы
+  native-пути не считались shell-escape. `ssh -G`-тест оставлен под
+  `cfg(unix)`.
+- `auth`: Windows-ветка сразу возвращает явную ошибку ssh-agent; Unix-ветка
+  использует upstream `lock.guard` + `transaction::access`.
+- Dashboard: сохранены upstream generation/revision и refresh по фокусу;
+  список серверов остаётся строго из SSH-конфига (`ssh_aliases`), без
+  `discoveredHosts`.
+- `check_saved_entry` запускает `platform::openssh::program("ssh")`, а не
+  `/usr/bin/ssh`; Unix-генерация ключей использует `program("ssh-keygen")`,
+  чтобы совпадать с общей сигнатурой `answer_prompts(&Path)`.
+
+Проверка:
+
+- macOS: `cargo check --lib` — чисто (Unix-ветки компилируются).
+- Windows, чистое применение патча к `07db6f5`:
+  `cargo test --lib` — **89/89**;
+  `node --test "tests/*.test.mjs"` — **117/117**;
+  `npm run check` — **0 errors, 0 warnings**.
+- DACL-тесты выполнялись с `TEMP`/`TMP` на NTFS
+  (`E:\Development\Fernruf\tmp`).
+
+Остаётся: `sftp` и `sync` в `lib.rs` всё ещё `cfg(unix)`; `applock` —
+macOS-хранилище; FR-011/FR-012 и системный ssh-agent не проверены;
+portable exe и NSIS не пересобирались после merge.
