@@ -186,7 +186,8 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | Completed |
 | 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Completed |
 | 0.8.4 | Current SSH profile resolution, FR-013 fix, safer SFTP file replacement | Completed |
-| **0.8.5 RC** | Transactional SSH file restoration, interrupted SFTP transfer recovery, security hardening, FSAL-1.0, first public macOS ARM64 release | **Published** |
+| 0.8.5 RC | Transactional SSH file restoration, interrupted SFTP transfer recovery, security hardening, FSAL-1.0, first public macOS ARM64 release | Published |
+| **0.8.6 RC** | SFTP rename safety, backup and sync reliability, App Lock hardening, SSH process lifecycle fixes, macOS packaging verification | **Published** |
 | 0.9 | Cross-platform support for macOS, Windows and Linux, GitHub Actions | In progress |
 | 1.0 | Independent security audit, stabilization and first stable cross-platform release | Planned |
 
