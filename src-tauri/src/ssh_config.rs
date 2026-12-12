@@ -421,13 +421,15 @@ pub(crate) fn details(alias: &str) -> Result<HostDetails, String> {
     if !valid_alias(alias) {
         return Err("Invalid SSH alias".into());
     }
-    let output = std::process::Command::new(crate::platform::openssh::program("ssh"))
+    let mut command = std::process::Command::new(crate::platform::openssh::program("ssh"));
+    command
         .args(["-G", "-T"])
         .arg(alias)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    crate::platform::windows::no_window(&mut command);
+    let output = command.output().map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err("Не удалось прочитать настройки SSH".into());
     }

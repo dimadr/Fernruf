@@ -27,7 +27,7 @@
   import { activateWindow, canAddWindow, getPane, listPanes, MAX_WINDOWS, resizeSplit, selectPane, selectedPane,
     togglePaneMaximized, type PaneLayout } from '../lib/terminal-panes';
   import { activateWorkspace, closeWorkspacePane, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
-    mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab, stopWorkspaceTerminals,
+    configuredWorkspaceTabs, mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab, stopWorkspaceTerminals,
     updateWorkspacePanes, updateWorkspaceTabs, workspaceSnapshot, workspacesKey, workspaceTabCount,
     type Workspaces, type WorkspaceSnapshot } from '../lib/workspaces';
   import { decideWorkspaces, pendingWorkspaces, readWorkspaceTransfers, receiveBackupWorkspaces, receiveSyncedWorkspaces,
@@ -45,9 +45,6 @@
   let servers = $state<string[]>([]);
   let selected = $state('');
   let query = $state('');
-  let alias = $state('');
-  const manualAlias = $derived(alias.trim());
-  const canAddServer = $derived(/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(manualAlias));
   let light = $state(false);
   let collapsed = $state(false);
   let terminalVisible = $state(false);
@@ -142,7 +139,7 @@
     syncWorkspaces: workspacesLoaded ? syncWorkspaceInput(savedWorkspaces, workspaceTransfers) : undefined,
     pendingWorkspaces: pending,
     canReplaceWorkspaces,
-    discovered: discoveredHosts.filter(h => !prefs.manual.includes(h)),
+    discovered: servers,
     profiles: servers.map(alias => ({ alias, ...(org.members[alias] ? { group: org.members[alias] } : {}) })),
     groups: org.groups.map(g => ({ id: g.id, name: g.name, ...(g.parentId ? { parent: g.parentId } : {}) })),
     favourites: [...org.favourites],
@@ -181,17 +178,31 @@
     return states.get(host) ?? { state: locked.has(host) ? 'locked' : 'unknown' };
   }
 
-  async function importServers() {
+  const sameHosts = (a: readonly string[], b: readonly string[]): boolean =>
+    a.length === b.length && a.every((host, index) => host === b[index]);
+
+  // `ssh_aliases` reads the system SSH config on every call: config is the only source
+  // of the server list. `onlyChanges` is the quiet refresh used when the window regains
+  // focus; it leaves the current list untouched when the file did not change or a
+  // transient read failed.
+  async function importServers(onlyChanges = false) {
     if (importing) return;
-    discovered = false;
+    if (!onlyChanges) {
+      discovered = false;
+      importError = '';
+    }
     importing = true;
-    importError = '';
     try {
       const hosts = await invoke<string[]>('ssh_aliases');
       if (!monitor) return;
+      const unique = [...new Set(hosts)];
+      if (onlyChanges && discovered && sameHosts(unique, servers)) return;
       discovered = true;
-      discoveredHosts = [...new Set(hosts)];
-      servers = [...new Set([...hosts, ...prefs.manual])];
+      discoveredHosts = unique;
+      servers = unique;
+      // A saved SSH tab whose alias disappeared from the config is hidden; running
+      // sessions and local shells are kept untouched.
+      workspaces = configuredWorkspaceTabs(workspaces, unique);
       // Effective host details feed search (address, user); failures leave search by alias only.
       void invoke<HostDetails[]>('ssh_host_details', { aliases: [...servers] })
         .then(list => { hostDetails = Object.fromEntries(list.map(d => [d.alias, d])); })
@@ -216,6 +227,13 @@
       }
     } catch (e) {
       importError = String(e);
+      if (!onlyChanges) {
+        discovered = false;
+        discoveredHosts = [];
+        servers = [];
+        selected = '';
+        sftpHost = '';
+      }
     } finally {
       importing = false;
       configureMonitor();
@@ -246,7 +264,8 @@
         if (sample) states.set(host, { ...info(host), ...sample });
       }
     } catch { storageError = t('page.storageUnavailable'); }
-    servers = [...prefs.manual];
+    // The list is filled only after the SSH config has been read.
+    servers = [];
     monitor = new DashboardMonitor(collect, (host, error) => {
       const next = failure(info(host), error);
       states.set(host, next);
@@ -415,7 +434,9 @@
     light = view.theme === 'light';
     prefs.manual = view.manual;
     prefs.interval = view.interval as Interval;
-    servers = [...new Set([...discoveredHosts, ...prefs.manual])];
+    // Synchronisation can add profiles, but it never invents servers: only the system
+    // SSH config decides what is connectable.
+    servers = [...discoveredHosts];
     const available = new Set(servers);
     prefs.enabled = view.enabled.filter(n => available.has(n));
     prefs.paused = restoreMonitoring(prefs.enabled, previouslyEnabled);
@@ -438,8 +459,6 @@
       throw Error(t('workspaces.storageError'));
     }
     const previouslyEnabled = new Set(servers.filter(host => enabled.has(host) && !paused.has(host)));
-    const imported = result.profiles.map(profile => profile.alias)
-      .filter(name => /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(name));
     // Groups and favourites from the archive are merged into the current organisation:
     // archive ids are stable, so re-importing the same backup is idempotent.
     if (result.groups?.length || result.favourites?.length) {
@@ -462,12 +481,6 @@
         favourites: [...new Set([...org.favourites, ...(result.favourites ?? [])])]
       });
     }
-    const manual = new Set(prefs.manual);
-    for (const name of imported) {
-      if (!discoveredHosts.includes(name)) manual.add(name);
-    }
-    prefs.manual = [...manual];
-    servers = [...new Set([...discoveredHosts, ...prefs.manual])];
     const { theme, monitor_interval, monitor_enabled } = result.settings;
     if (theme === 'light' || theme === 'dark') {
       light = theme === 'light';
@@ -483,6 +496,9 @@
     if (!servers.includes(selected)) selected = servers[0] ?? '';
     save();
     configureMonitor();
+    // The archive may have written `.ssh/config`: reread it instead of trusting the
+    // profile list inside the backup.
+    void importServers();
   }
 
   function openSettings() {
@@ -579,17 +595,6 @@
     if (now - lastTouch < 5000) return;
     lastTouch = now;
     void invoke('applock_touch').catch(() => {});
-  }
-
-  function addServer() {
-    if (!canAddServer) return;
-    const name = manualAlias;
-    if (!prefs.manual.includes(name)) { prefs.manual.push(name); save(); }
-    if (!servers.includes(name)) servers = [...servers, name];
-    selected = name;
-    settingsVisible = false;
-    alias = '';
-    configureMonitor();
   }
 
   function chooseKey(host: string) {
@@ -1095,7 +1100,8 @@
   }
 </script>
 
-<svelte:window ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
+<svelte:window onfocus={() => { if (!lockState?.locked) void importServers(true); }}
+    ondragstartcapture={endDrag} ondragend={endDrag} ondrop={endDrag} onpointerdown={closeServerMenu}
     onkeydown={e => { if (e.key === 'Escape') serverMenu = null; }} onblur={() => { serverMenu = null; }} />
 
 <div class="app" class:collapsed inert={!!lockState?.locked}>
@@ -1120,8 +1126,6 @@
         onShowTerminal={showTerminalTab} onDropTerminal={dropTerminalOn}
         onOrganisation={saveOrganisation} onSelect={host => choose(host)} onToggleFavourite={toggleFav} onContextMenu={openServerMenu} />
 
-      <input placeholder={t('nav.aliasPlaceholder')} bind:value={alias} aria-label={t('nav.aliasPlaceholder')} />
-      <Button type="button" variant="unstyled" class="fr-btn-workspace" disabled={!canAddServer} onclick={addServer}>{t('nav.add')}</Button>
       <Button type="button" variant="unstyled" class="fr-btn-workspace" onclick={() => { newHostOpen = true; }}>{t('nav.addHost')}</Button>
       {#if importError}
         <small>{backend(importError)}</small>

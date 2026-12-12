@@ -94,24 +94,47 @@ function buildFixed(row: Pane[], active: Pane, nextId: number, maximized: boolea
   return { root: split(nextId++, 'y', 0.5, top(row), active), active: active.id, maximized, nextId };
 }
 
+function maxNodeId(node: PaneNode): number {
+  return node.kind === 'pane' ? node.id : Math.max(node.id, maxNodeId(node.first), maxNodeId(node.second));
+}
+
+// Older workspaces may still hold an arbitrary tree made by the former Split buttons.
+// The first new terminal turns it into the fixed shape without losing a session: the
+// currently selected terminal stays at the bottom, all others move to the row above.
+// Returns null when the tree holds more terminals than the fixed shape can show, so
+// such a workspace is left untouched instead of dropping a session.
+function fixedShape(layout: PaneLayout): PaneLayout | null {
+  if (fixedBottom(layout) !== null) return layout;
+  const panes = listPanes(layout.root);
+  const filled = panes.filter(item => item.tabId !== null);
+  if (filled.length > MAX_WINDOWS) return null;
+  const nextId = Math.max(layout.nextId, maxNodeId(layout.root) + 1);
+  if (!filled.length) return { ...singlePane(), nextId };
+  const bottom = filled.find(item => item.id === layout.active) ?? filled[0];
+  const row = filled.filter(item => item !== bottom);
+  return buildFixed(row, bottom, nextId, layout.maximized);
+}
+
 // Put a tab into a window of its own. An empty active window is used first; otherwise the
 // tab gets a new window and becomes active, while the previously active terminal moves up
 // to the row. Nothing that is already shown is replaced.
-// Returns the unchanged layout when the workspace already has MAX_WINDOWS windows or
-// holds a legacy tree, which is never rebuilt on its own.
+// A legacy tree is converted on the first addition; when it holds more terminals than
+// MAX_WINDOWS, the layout is returned unchanged.
 export function addTabWindow(layout: PaneLayout, tabId: number): PaneLayout {
-  const bottom = fixedBottom(layout);
+  const base = fixedShape(layout);
+  if (base === null) return layout;
+  const bottom = fixedBottom(base);
   if (bottom === null) return layout;
-  const panes = listPanes(layout.root);
+  const panes = listPanes(base.root);
+  if (bottom.tabId === null) return withTab(base, bottom.id, tabId);
   if (panes.length >= MAX_WINDOWS) return layout;
-  if (bottom.tabId === null) return withTab(layout, bottom.id, tabId);
   if (panes.some(item => item.tabId === tabId)) return layout;
-  if (layout.root.kind === 'pane') {
+  if (base.root.kind === 'pane') {
     // First neighbour: the previous terminal keeps the top window, the new one is active below.
-    const previous = { ...layout.root, id: layout.nextId };
-    return buildFixed([previous], pane(layout.nextId + 1, tabId), layout.nextId + 2, false);
+    const previous = { ...base.root, id: base.nextId };
+    return buildFixed([previous], pane(base.nextId + 1, tabId), base.nextId + 2, false);
   }
-  return buildFixed([...rowWindows(layout), bottom], pane(layout.nextId, tabId), layout.nextId + 1, layout.maximized);
+  return buildFixed([...rowWindows(base), bottom], pane(base.nextId, tabId), base.nextId + 1, base.maximized);
 }
 
 // Make the terminal in `windowId` the active one. The chosen and the active window swap
@@ -150,9 +173,14 @@ export function closeWindow(layout: PaneLayout, windowId: number): PaneLayout | 
     { ...bottom, id: layout.nextId }, layout.nextId + 1 + row.length, false);
 }
 
-// True while the workspace still accepts another terminal.
-export const canAddWindow = (layout: PaneLayout): boolean =>
-  fixedBottom(layout) !== null && listPanes(layout.root).length < MAX_WINDOWS;
+// True while the workspace still accepts another terminal. An empty window can always be
+// filled. A legacy tree is counted by its sessions, not by empty placeholder panes,
+// because the first addition converts it to the fixed shape.
+export const canAddWindow = (layout: PaneLayout): boolean => {
+  const bottom = fixedBottom(layout);
+  if (bottom !== null) return bottom.tabId === null || listPanes(layout.root).length < MAX_WINDOWS;
+  return listPanes(layout.root).filter(item => item.tabId !== null).length < MAX_WINDOWS;
+};
 
 export function clearClosedTabs(layout: PaneLayout, ids: readonly number[]): PaneLayout {
   let next = layout;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { activateTab, closeTab, renameTab, setTabState, TAB_MAX } from '../src/lib/terminal-tabs.ts';
 import {
-  activateWorkspace, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
+  activateWorkspace, configuredWorkspaceTabs, createWorkspace, defaultWorkspaces, deleteWorkspace, findWorkspaceTab, getWorkspace,
   mountedWorkspaceTabs, moveWorkspaceTab, openWorkspaceTab, readWorkspaces, renameWorkspace, startRestoredTab,
   updateWorkspaceTabs, workspaceHasSessions, workspaceTabCount, writeWorkspaces
 } from '../src/lib/workspaces.ts';
@@ -107,6 +107,24 @@ test('four terminals per workspace, twelve sessions in all, and a move consumes 
   assert.equal(findWorkspaceTab(added, 13).workspace.id, 1);
   assert.equal(workspaceTabCount(added), 12);
   assert.equal(openWorkspaceTab(added, 2, 'fixture-limit', 'ssh'), added);
+});
+
+test('a saved SSH tab leaves the workspace when its alias disappears from the config', () => {
+  let state = openWorkspaceTab(defaultWorkspaces(), 1, 'gone', 'ssh');
+  state = openWorkspaceTab(state, 1, 'live', 'ssh');
+  state = openWorkspaceTab(state, 1, 'exited', 'ssh');
+  state = openWorkspaceTab(state, 1, 'zsh', 'local');
+  // Saved tabs come back idle; a tab that is still connecting is never pulled away.
+  state = updateWorkspaceTabs(state, 1, tabs => setTabState(tabs, 1, 'idle'));
+  state = updateWorkspaceTabs(state, 1, tabs => setTabState(tabs, 2, 'connected'));
+  state = updateWorkspaceTabs(state, 1, tabs => setTabState(tabs, 3, 'exited', 1));
+  state = updateWorkspaceTabs(state, 1, tabs => setTabState(tabs, 4, 'idle'));
+  const next = configuredWorkspaceTabs(state, ['live']);
+  assert.notEqual(next, state);
+  assert.deepEqual(getWorkspace(next, 1).tabs.order, [2, 4], 'a running session and a local shell stay');
+  assert.equal(getWorkspace(next, 1).tabs.byId[2].state, 'connected');
+  assert.deepEqual(mountedWorkspaceTabs(next).map(tab => tab.id), [2]);
+  assert.equal(configuredWorkspaceTabs(next, ['live', 'zsh']), next, 'nothing to hide means the same state');
 });
 
 test('invalid saved structures fall back or skip corrupt records and duplicate IDs', () => {

@@ -7,7 +7,7 @@ import {
   selectedPane, singlePane, splitSelectedPane, togglePaneMaximized
 } from '../src/lib/terminal-panes.ts';
 import {
-  closeWorkspacePane, createWorkspace, defaultWorkspaces, getWorkspace, moveWorkspaceTab,
+  closeWorkspacePane, createWorkspace, defaultWorkspaces, findWorkspaceTab, getWorkspace, moveWorkspaceTab,
   openWorkspaceTab, readWorkspaces, updateWorkspaceTabs, writeWorkspaces
 } from '../src/lib/workspaces.ts';
 
@@ -144,20 +144,28 @@ test('legacy: proportions and selection survive saving, and nothing is rebuilt o
   assert.deepEqual(readWorkspaces(writeWorkspaces(state)).items[0].panes, layout);
   assert.equal(selectedPane(tree).tabId, 2);
   assert.deepEqual(mountedTabs(state), []);
-  // Never rebuilt automatically: additions are refused and closing keeps the legacy path.
-  assert.equal(canAddWindow(tree), false);
-  assert.equal(openWorkspaceTab(state, 1, 'fixture-c', 'ssh'), state);
+  // The old tree keeps its own close path until the first addition converts it to the
+  // fixed shape without losing a session.
   assert.equal(closeWindow(tree, tree.active), null);
+  assert.equal(canAddWindow(tree), true);
+  const added = openWorkspaceTab(state, 1, 'fixture-c', 'ssh');
+  assert.notEqual(added, state);
+  assert.deepEqual(shape(getWorkspace(added, 1).panes), [[1, 2], 3]);
+  assert.deepEqual(listPanes(getWorkspace(added, 1).panes.root).map(item => item.tabId), [1, 2, 3]);
+  assert.equal(findWorkspaceTab(added, 1).tab, findWorkspaceTab(state, 1).tab, 'the old terminal is the same object');
 });
 
-test('legacy: a tree with the active area on top is not mistaken for the fixed shape', () => {
+test('legacy: a tree with the active area on top is converted on the first addition', () => {
   let layout = splitSelectedPane(singlePane(1), 'y');
   // Same shape as "one in the row, one active below", but the TOP area is active.
   const topActive = { ...layout, active: layout.root.first.id };
   const state = legacyState(topActive, 1, [{ id: 1, kind: 'ssh', host: 'fixture-a' }]);
   const tree = getWorkspace(state, 1).panes;
   assert.deepEqual(shape(tree), [[], 1]);
-  assert.equal(canAddWindow(tree), false);
+  assert.equal(canAddWindow(tree), true);
+  const added = openWorkspaceTab(state, 1, 'fixture-b', 'ssh');
+  assert.deepEqual(shape(getWorkspace(added, 1).panes), [[1], 2]);
+  assert.deepEqual(listPanes(getWorkspace(added, 1).panes.root).map(item => item.tabId), [1, 2]);
 });
 
 test('moving a session between workspaces keeps it mounted and makes it active there', () => {
