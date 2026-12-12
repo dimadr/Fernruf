@@ -1,12 +1,13 @@
 # Fernruf Windows Stage 0 — полный журнал работ
 
-Дата работы: 2026-12-07 — 2026-12-11
-Последнее обновление: 2026-12-11
+Дата работы: 2026-12-07 — 2026-12-12
+Последнее обновление: 2026-12-12
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2)
 Коммиты Stage 0: `00d1f69`, `cf7a22d`
 Worktree: `/Volumes/WORK1/Development/Windows`
 Windows-клон: `D:\Development\Fernruf`
+NTFS temp/DACL: `E:\Development\Fernruf\tmp` (по разрешению владельца)
 Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь
 `dimadr`, компьютер `DMITRY`, русская локаль.
 
@@ -39,7 +40,7 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-11T10:25:00+03:00, Stage 1.6: найдена и исправлена причина падения по кнопке SSH (незарегистрированный `State<Confirmations>`), добавлен `CREATE_NO_WINDOW` для дочерних `ssh.exe`. exe пересобран; интерактивная проверка ожидает входа в сессию стенда.
+Обновлено: 2026-12-12T07:55:00+03:00, Stage 1.6: четыре дефекта интерактивного теста исправлены и проверены на стенде (legacy-конвертация, 3-е/4-е окно, DnD сервера, refresh по фокусу, отсутствие консольных окон); DACL-тесты впервые выполнены на NTFS (`TEMP` на `E:`), полный suite 83/83. Остаются NSIS и интеграция upstream 0.8.4.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
@@ -49,7 +50,7 @@ release и GitHub Actions не выполнялись.
 | 1.3 Unix-gated модули | в работе (`backup`, `host_setup` готовы) | `backup` — 17/17; `host_setup` включён, команды зарегистрированы, Windows-тесты 3/3; полный suite 83/83; далее `sftp`, `sync`, `workspace_snapshot` |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
-| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` собран и запущен; падение по кнопке SSH исправлено (`Confirmations`), консольные окна скрыты; нужна повторная интерактивная проверка и NSIS; требуется интеграция upstream 0.8.4 |
+| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` 15:21 (7 982 080 байт) собран и запущен; падение по кнопке SSH исправлено (`Confirmations`); конвертация legacy-раскладок, список серверов только из SSH-конфига, refresh по фокусу и `CREATE_NO_WINDOW` для `ssh -G` проверены интерактивно 12.12; остаются NSIS и интеграция upstream 0.8.4 |
 
 ### Выполнено
 
@@ -280,10 +281,79 @@ release и GitHub Actions не выполнялись.
   поэтому Task Scheduler с `/it` не запускает приложение. Повторить после
   входа пользователя в сессию.
 
+##### Дефекты интерактивного теста и повторная сборка (11.12.2026)
+
+После входа в сессию владелец проверил exe и сообщил о четырёх дефектах:
+не добавляются 3-е/4-е окно; сервер из sidebar не перетаскивается в
+workspace; список SSH-хостов не обновляется; остаются консольные окна.
+
+В рабочем дереве:
+
+- `terminal-panes.ts`: legacy-дерево конвертируется в фиксированную форму
+  при первом добавлении окна; активная сессия остаётся снизу, остальные
+  переходят в ряд. При числе сессий больше четырёх операция отказывается,
+  чтобы ничего не потерять. `canAddWindow` для legacy считает сессии.
+- `+page.svelte`: список серверов формируется только из SSH-конфига;
+  убраны ручное добавление alias и слияние `prefs.manual`; добавлено
+  `importServers(true)` на `focus`; `configuredWorkspaceTabs` скрывает
+  сохранённую SSH-вкладку, если alias исчез из конфига.
+- `ssh_config.rs` + `platform/windows/mod.rs`: `ssh -G` получает
+  `CREATE_NO_WINDOW` через `platform::windows::no_window`.
+- Тесты: JS `workspaces` + `split-terminals` + `drag-payload` — **25/25**;
+  Windows `ssh_config::tests` — **6/6**; `svelte-check` — **0 ошибок**.
+- Release-сборка: `cargo build --release --locked --features
+  tauri/custom-protocol` из `src-tauri`, **успешно** за 5m 43s.
+- Portable exe: `D:\Development\Fernruf.exe`, 7 982 080 байт, 11.12 15:21;
+  предыдущая сборка — `D:\Development\Fernruf.exe.20261211-1023.bak`.
+
+Код исправлений закоммичен: `e35cd25` (7 файлов); этот журнал — отдельный
+docs-коммит.
+
+##### Интерактивная проверка дефектов (12.12.2026)
+
+Стенд: сессия 1, portable `D:\Development\Fernruf.exe` (11.12 15:21). Для
+точного управления использовался WebView2 CDP (`--remote-debugging-port=9222`):
+состояние читалось из `localStorage` (`fernruf.workspaces`), действия
+выполнялись DOM-событиями, запуск и фокус — scheduled tasks в сессии 1.
+
+- **Legacy-раскладка.** Во временный workspace внедрено произвольное
+  x-дерево из двух панелей (две локальные вкладки). «+ Terminal» добавил
+  третью вкладку и преобразовал дерево в фиксированную форму: сверху ряд
+  из прежних сессий, снизу новая активная. Потерь сессий нет.
+- **3-е и 4-е окно.** В обычном workspace «+ Terminal» довёл число окон до
+  четырёх (2 → 3 → 4 вкладки); пятое добавление отклонено, осталось
+  четыре. Дерево — фиксированная форма, вкладки не потеряны.
+- **DnD сервера.** В legacy-workspace отправлен payload
+  `application/x-fernruf-server` с реальным alias `178`; `dragover` и
+  `drop` приняты, появилась третья вкладка (32), сообщения о лимите нет.
+  Drop проходит `canAddWindow` и запускает проверку хоста; состояние
+  восстановлено.
+- **Список по фокусу.** В `%USERPROFILE%\.ssh\config` временно добавлен
+  `Host zz-focus-probe`; после переключения фокуса на пробное окно и
+  обратно хост появился в sidebar без перезапуска. Конфиг восстановлен
+  побайтно (SHA-256 `F6A8…A171`), повторный фокус убрал хост из списка.
+- **Консольные окна.** Watcher на `SetWinEventHook` в сессии 1 фиксировал
+  появление окон `ConsoleWindowClass`/`CASCADIA_HOSTING_WINDOW_CLASS`.
+  36 синхронных `ssh -G` из приложения (`ssh_host_details`, 3 раунда ×
+  12 хостов) не дали ни одного окна. Парный контроль: GUI-exe без
+  `CREATE_NO_WINDOW` при запуске `ssh -G` создал окно Windows Terminal в
+  то же время; с `CreateNoWindow` — ни одного. Механизм исправления
+  подтверждён.
+- **JS-тесты на стенде.** `node --test tests/workspaces.test.mjs
+  tests/split-terminals.test.mjs tests/drag-payload.test.mjs` — **25/25**
+  (0.56 s), дополнительно к прогону на macOS.
+
 ### Нативные тесты
 
 Ниже — срез Stage 1.2. Актуальный полный прогон Windows — **83/83** (см.
 раздел Stage 1.3 выше).
+
+12.12.2026 suite повторён с `TEMP`/`TMP` на NTFS
+(`E:\Development\Fernruf\tmp`), чтобы DACL-тесты не скипались: **83/83**
+за 69.33 s. Отдельно `platform::windows::file::tests -- --nocapture` —
+**6/6**, без сообщений «skipping … filesystem does not store DACLs»;
+видны реальные чтения `std read: Ok("old"/"new")`, `secure read: "new"`.
+Том `E:` подтверждает «Preserves & Enforces ACL's».
 
 Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
 финальная проверка после переноса коммита:
@@ -1104,7 +1174,9 @@ outputs. Они не являются исходниками и не входя�
 - OpenSSH probe не читает приватные ключи и не печатает ключевой материал
   агента.
 - На `C:` ничего не устанавливалось; инструменты, кэши, temp и build outputs
-  на `D:`.
+  на `D:`. По разрешению владельца `E:` использован только как NTFS-temp
+  для DACL-тестов (`E:\Development\Fernruf\tmp`); исходники остаются на
+  `D:\Development\Fernruf`.
 - SSH-конфиг, ключи, WireGuard и firewall не менялись.
 - Служба `ssh-agent` не включалась и не перенастраивалась.
 - Чужие данные не удалялись; удалялись только task-created temp/build
@@ -1132,6 +1204,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo run --locked --bin fernruf-conpty-poc
 ```
+
+Для DACL-тестов продукта (не lab) temp обязан быть на NTFS:
+`set TEMP=E:\Development\Fernruf\tmp` и `set TMP=%TEMP%` перед `cargo test`
+из `src-tauri`; иначе ACL-тесты корректно скипаются на exFAT.
 
 Ожидаемо: 9 unit, 8 integration, `degraded=false`, `active_processes=0`,
 `errors=[]`, чистое рабочее дерево (кроме ignored `target/`).
