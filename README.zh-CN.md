@@ -17,7 +17,7 @@ macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 ![平台](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.6 RC** — 支持 Apple Silicon (ARM64) 和 macOS 13 或更高版本。[变更和待完成的原生验证](CHANGELOG.md)。
+> **v0.8.6 RC** — 支持 Apple Silicon (ARM64) 和 macOS 13 或更高版本。[变更与原生验收结果](CHANGELOG.md)。
 
 ## 界面截图
 
@@ -60,7 +60,7 @@ macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 ### 0.8.6 RC 版的变更
 
 - 在受支持的 OpenSSH 服务器上提高 SFTP 重命名的安全性，改进中断传输恢复、备份和同步的可靠性，加强 App Lock、SSH 进程清理及 macOS 打包检查。
-- 仍有三项 macOS 原生验证尚未完成。参见[更新日志](CHANGELOG.md)。
+- AST-01、AST-10 和 R-02 已在 macOS 27.3 上通过隔离测试 APP 的原生验收，发行版产品代码保持不变。根据验收结果，Astra 的全部 16 项问题均已关闭。参见[更新日志](CHANGELOG.md)。
 
 ### 0.8.5 版的变更
 
