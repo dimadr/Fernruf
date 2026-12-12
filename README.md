@@ -17,7 +17,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.6 RC** — Apple Silicon (ARM64), macOS 13 or later. [Changes and pending native checks](CHANGELOG.md).
+> **v0.8.6 RC** — Apple Silicon (ARM64), macOS 13 or later. [Changes and native acceptance results](CHANGELOG.md).
 
 ## Screenshot
 
@@ -60,7 +60,7 @@ Monitoring depends on the commands available on the remote host. SFTP has docume
 ### Changes in 0.8.6 RC
 
 - Safer SFTP rename on supported OpenSSH servers, improved interrupted transfer recovery, backup and synchronization reliability, App Lock and SSH process cleanup, and macOS packaging checks.
-- Three native macOS checks remain pending. See the [changelog](CHANGELOG.md).
+- AST-01, AST-10 and R-02 passed native acceptance on macOS 27.3 using an isolated test APP with the release's unchanged product code. All 16 Astra findings are closed according to the completed acceptance. See the [changelog](CHANGELOG.md).
 
 ### Changes in 0.8.5
 
