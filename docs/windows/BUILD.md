@@ -150,13 +150,26 @@ line; two unit tests cover the buffer, and the resize tests exercise it.
 
 ## 3. Product: current state
 
-Do **not** expect `npm run tauri build` to work yet. Stage 0 delivers the
-primitives, not the port. The intended native commands, once Stage 1 lands, are:
+Status 2026-12-12: the Windows product compiles and passes its native suites.
+Upstream 0.8.5 is merged (`91e2deb`). Stage 1.1-1.3 are done for SecureFs,
+ConPTY/Job, `backup`, `host_setup` and `workspace_snapshot`; `sftp`, `sync`,
+`applock`, FR-011/FR-012 and NSIS remain. The portable exe was last built
+before the merge and must be rebuilt after the remaining stages.
+
+Use only `D:` for the Windows checkout and build output, and NTFS only for the
+DACL tests:
 
 ```bat
+cd /d D:\Development\Fernruf
+set PATH=D:\Development\tools\rust\bin;%PATH%
+set CARGO_HOME=D:\Development\tools\cargo-home
+set CARGO_TARGET_DIR=D:\Development\Fernruf\.build\product-target
+set TEMP=E:\Development\Fernruf\tmp
+set TMP=%TEMP%
+
 npm ci
 npm run check
-node --test tests/
+node --test "tests/*.test.mjs"
 npm run build
 
 cd src-tauri
@@ -165,63 +178,29 @@ cd ..
 npm run tauri build
 ```
 
-Actual native product check:
+`npm test` does not exist in this repository; use `node --test` directly.
+Run the full Rust suite before any build. The DACL tests need `TEMP`/`TMP` on
+NTFS; on exFAT they are skipped by design.
 
-```bat
-cd /d D:\Development\Fernruf\src-tauri
-set PATH=D:\Development\tools\rust\bin;%PATH%
-set CARGO_HOME=D:\Development\tools\cargo-home
-set CARGO_TARGET_DIR=D:\Development\Fernruf\.build\product-target
-set TEMP=D:\Development\tmp
-set TMP=D:\Development\tmp
-cargo check --locked --lib
-```
-
-Dependencies, including bundled SQLite, built with MSVC. The check then failed
-in the product crate with two errors:
+Verified after the 0.8.5 merge:
 
 ```text
-error[E0425]: cannot find function `private_file` in module `local`
-  --> src\window_geometry.rs:57:27
-  --> src\window_geometry.rs:64:27
-note: found an item that was configured out
-  --> src\local.rs:75:8
-   | #[cfg(unix)]
-   | pub fn private_file(path: &Path, create: bool) -> std::io::Result<std::fs::File>
+cargo test --lib                    89 passed
+node --test "tests/*.test.mjs"     117 passed
+npm run check                       0 errors, 0 warnings
+macOS cargo check --lib             clean
 ```
 
-and two warnings:
+Current Windows blockers:
 
-```text
-warning: unused import: `fs::File`            src\terminal.rs:4
-warning: variable does not need to be mutable src\terminal.rs:393
-```
-
-The earlier code-reading prediction that `host_error.rs` would fail first was
-wrong: `host_error.rs` compiles, and `window_geometry.rs`/
-`local::private_file` is the actual first product blocker. The former
-cross-target `libsqlite3-sys` failure (`stdlib.h` not found) was a host-clang
-issue; native MSVC handled bundled SQLite.
-
-Known Windows blockers in this branch:
-
-- `window_geometry.rs` calls Unix-only `local::private_file`; it needs a
-  Windows-safe file with a private DACL, reparse/symlink rejection and atomic
-  replacement, or a platform adapter.
-- `backup`, `host_setup`, `sftp`, `sync` and `workspace_snapshot` are
-  `#[cfg(unix)]`; their commands disappear from the Windows build rather than
-  being ported.
-- `process_group.rs` is a no-op outside Unix; terminal termination currently
-  relies on `portable-pty` and must move to the Job Object wrapper.
-- `terminal.rs` still uses `portable-pty`; on Windows it must be replaced by the
-  ConPTY `PtySystem` implementation proven in the lab.
-- `applock.rs` has a non-macOS `PlatformStore` stub; its Windows credential and
-  biometric behaviour is not implemented.
-- The Tauri/WebView2 bundle, icons and NSIS packaging require a native run.
-- `GlobalKnownHostsFile=/dev/null`, `/usr/bin/ssh` and `$HOME` assumptions are
-  still present in Unix-gated code and in test fixtures.
-- OpenSSH `ssh-agent` is disabled on the bench; FR-011/FR-012 runtime checks
-  have not been run. Do not start or enable the service without owner approval.
+- `sftp` and `sync` are still `#[cfg(unix)]` in `lib.rs`; their commands are
+  absent from the Windows build. The upstream SFTP upload journal and the
+  local filesystem adapter need Windows implementations.
+- `applock.rs` still uses the non-macOS `PlatformStore` stub; Windows
+  Credential Manager/Hello is not implemented.
+- FR-011/FR-012 and the system ssh-agent matrix are not run on Windows.
+- The Tauri/WebView2 bundle, icons and NSIS packaging require a native run;
+  the portable exe predates the merge.
 
 ## 4. What was actually run
 
