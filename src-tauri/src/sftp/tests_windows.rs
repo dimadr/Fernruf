@@ -350,3 +350,40 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
     })
 }
 
+
+#[test]
+#[ignore = "requires the local fernruf-test SFTP alias"]
+fn ssh_alias_handshake() {
+    check(async {
+        use russh_sftp::client::RawSftpSession;
+        use std::process::Stdio;
+        let mut command = server();
+        command.creation_flags(0x0800_0000);
+        let mut child = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let pipes = tokio::io::join(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+        );
+        let wire = RawSftpSession::new(pipes);
+        let version = tokio::time::timeout(Duration::from_secs(5), wire.init())
+            .await
+            .map_err(|_| "init timeout")??;
+        assert_eq!(version.version, 3);
+        let real = tokio::time::timeout(Duration::from_secs(5), wire.realpath("C:/"))
+            .await
+            .map_err(|_| "realpath timeout")??;
+        let name = real.files[0].filename.clone().into_string().unwrap();
+        assert!(name.starts_with("/C:/"), "unexpected realpath: {name}");
+        let attrs = tokio::time::timeout(Duration::from_secs(5), wire.lstat("C:/"))
+            .await
+            .map_err(|_| "lstat timeout")??;
+        assert!(attrs.attrs.is_dir());
+        let _ = child.kill().await;
+        Ok(())
+    })
+}
