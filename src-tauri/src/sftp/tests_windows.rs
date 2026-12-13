@@ -246,7 +246,13 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
             a.to_str().unwrap().to_string(),
             c.to_str().unwrap().to_string(),
         );
-        let remote_b = b.to_str().unwrap().replace('\\', "/");
+        // `canonicalize` returns an extended-length path on Windows. The SFTP
+        // server expects a normal drive path, not the `\\?\` namespace.
+        let remote_b = b
+            .to_str()
+            .unwrap()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
         let (mut job, _stop) = harness(temp.0.join("journal"));
 
         step("copy out", perform(
