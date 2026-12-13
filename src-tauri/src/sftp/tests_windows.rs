@@ -436,6 +436,7 @@ fn ssh_alias_sync_pipe() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
     stdin
         .write_all(&[0, 0, 0, 5, 1, 0, 0, 0, 3])
         .unwrap();
