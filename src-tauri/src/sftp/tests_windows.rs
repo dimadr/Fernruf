@@ -364,7 +364,8 @@ fn native_sftp_server_handshake() {
         )
         .await??;
         assert_eq!(real.files.len(), 1);
-        assert!(real.files[0].filename.as_str().starts_with("/C:/"));
+        let name = real.files[0].filename.clone().into_string().unwrap();
+        assert!(name.starts_with("/C:/"), "unexpected realpath: {name}");
         let _ = child.kill().await;
         Ok(())
     })
