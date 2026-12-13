@@ -128,13 +128,7 @@ impl Service {
     }
     fn operation(
         &self,
-    ) -> Result<
-        (
-            tokio::sync::SemaphorePermit<'_>,
-            nix::fcntl::Flock<std::fs::File>,
-        ),
-        String,
-    > {
+    ) -> Result<(tokio::sync::SemaphorePermit<'_>, store::OperationGuard), String> {
         let permit = self
             .slot
             .try_acquire()

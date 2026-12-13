@@ -110,6 +110,16 @@ pub struct Store {
     guard_path: PathBuf,
 }
 
+/// The operation lock is held for as long as this value lives. Unix keeps the
+/// `flock` owner; Windows keeps the `LockFileEx` handle, which releases the
+/// byte-range lock when the `File` is dropped.
+pub struct OperationGuard {
+    #[cfg(unix)]
+    _flock: nix::fcntl::Flock<std::fs::File>,
+    #[cfg(windows)]
+    _file: std::fs::File,
+}
+
 fn bool_meta(value: Option<String>) -> bool {
     value.as_deref() == Some("1")
 }
@@ -275,12 +285,22 @@ impl Store {
     }
 
     // Separate opens contend even between two instances of the desktop app. The OS
-    // releases flock on process exit; the guard inode must never be unlinked.
-    pub fn operation(&self) -> Result<nix::fcntl::Flock<std::fs::File>, String> {
-        use nix::fcntl::{Flock, FlockArg};
+    // releases the lock on process exit; the guard file must never be unlinked.
+    pub fn operation(&self) -> Result<OperationGuard, String> {
         let file = crate::local::private_file(&self.guard_path, true).map_err(|e| e.to_string())?;
-        Flock::lock(file, FlockArg::LockExclusiveNonblock)
-            .map_err(|(_, e)| format!("Локальная операция синхронизации занята: {e}"))
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{Flock, FlockArg};
+            let _flock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+                .map_err(|(_, e)| format!("Локальная операция синхронизации занята: {e}"))?;
+            Ok(OperationGuard { _flock })
+        }
+        #[cfg(windows)]
+        {
+            let _file = crate::platform::windows::file::lock_exclusive_nonblock(file)
+                .map_err(|e| format!("Локальная операция синхронизации занята: {e}"))?;
+            Ok(OperationGuard { _file })
+        }
     }
 
     pub async fn load(&self) -> Result<LocalData, String> {
