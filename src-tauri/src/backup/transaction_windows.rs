@@ -192,3 +192,64 @@ pub(crate) async fn backup_reconcile(app: tauri::AppHandle) -> Result<(), String
     lock.with_unlocked_epoch(|_| Ok(()))?;
     access().map(|_| ())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    struct Home(PathBuf);
+    impl Home {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "omny-journal-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn private_journal_lifecycle_matches_the_sftp_recovery_flow() {
+        let home = Home::new();
+        let root = Dir::home(&home.0).unwrap().ensure("sftp-recovery").unwrap();
+        root.private().unwrap();
+        let id = "00000000-0000-4000-8000-000000000000";
+        root.mkdir(id).unwrap();
+        let dir = root.dir(id).unwrap();
+        dir.private().unwrap();
+        dir.lock(true).unwrap();
+
+        // A second journal instance cannot take the same exclusive lock.
+        let contender = root.dir(id).unwrap();
+        assert!(contender.lock(true).is_err());
+        drop(contender);
+
+        dir.write("next", b"receipt", 0o600).unwrap();
+        dir.replace_private("next", "receipt").unwrap();
+        let mut stored = Vec::new();
+        dir.file("receipt").unwrap().read_to_end(&mut stored).unwrap();
+        assert_eq!(stored, b"receipt");
+
+        // `Journal::retire` releases the byte-range lock before deleting the
+        // lock file; the directory can only be removed after both are gone.
+        dir.unlock();
+        for name in ["next", "receipt", "lock"] {
+            dir.discard(name, false).unwrap();
+        }
+        assert!(dir.file("lock").is_err());
+        drop(dir);
+        root.discard(id, true).unwrap();
+        assert!(!home.0.join("sftp-recovery").join(id).exists());
+    }
+}
