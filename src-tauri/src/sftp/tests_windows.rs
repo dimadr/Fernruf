@@ -4,6 +4,8 @@
 //! confirmed-destination replacement.
 
 use super::filesystem::Directory;
+use super::transfer::{Job, Update};
+use super::{Action, Request, perform};
 use super::*;
 use std::{
     fs,
@@ -11,7 +13,9 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
+use tokio::sync::{mpsc, watch};
 
 struct Temp(PathBuf);
 impl Temp {
@@ -174,4 +178,163 @@ fn subsystem_uses_the_absolute_windows_openssh_client() {
     }
     assert_eq!(command.get_envs().count(), 0, "keep the agent environment");
     assert!(subsystem_command("-oProxyCommand=x", false).is_err());
+}
+
+fn server() -> tokio::process::Command {
+    tokio::process::Command::new(crate::platform::openssh::program("sftp-server"))
+}
+
+fn harness(data_dir: PathBuf) -> (Job, watch::Sender<bool>) {
+    let (stop, receiver) = watch::channel(false);
+    let (answers, replies) = mpsc::channel(1);
+    let job = Job {
+        host: "windows-local".into(),
+        data_dir,
+        stop: receiver,
+        answers: replies,
+        partial: None,
+        visited: 0,
+        ticket: 0,
+        last_update: Instant::now() - Duration::from_secs(2),
+        notify: Box::new(move |update| {
+            if let Update::Overwrite { ticket, .. } = update {
+                answers.try_send((ticket, true))?;
+            }
+            Ok(())
+        }),
+    };
+    (job, stop)
+}
+
+fn request(side: Side, path: &str, action: Action) -> Request {
+    Request {
+        side,
+        path: Some(path.into()),
+        action,
+    }
+}
+
+#[test]
+fn real_sftp_server_round_trip_overwrite_and_delete() {
+    check(async {
+        let temp = Temp::new();
+        let (a, b, c) = (temp.0.join("a"), temp.0.join("b"), temp.0.join("c"));
+        for path in [&a, &b, &c, &temp.0.join("journal")] {
+            fs::create_dir(path)?;
+        }
+        // Win32 names cannot contain the control characters and trailing
+        // spaces that the Unix test deliberately uses; the rest still covers
+        // spaces, Cyrillic, brackets and shell metacharacters.
+        let dir = " -папка [x]";
+        let name = "ü ' $ ; # (1).txt";
+        fs::create_dir(a.join(dir))?;
+        let data: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        fs::write(a.join(dir).join(name), &data)?;
+
+        let (local_a, local_c) = (
+            a.to_str().unwrap().to_string(),
+            c.to_str().unwrap().to_string(),
+        );
+        let remote_b = b.to_str().unwrap().replace('\\', "/");
+        let (mut job, _stop) = harness(temp.0.join("journal"));
+
+        perform(
+            Some(server()),
+            request(
+                Side::Local,
+                &local_a,
+                Action::Copy {
+                    names: vec![dir.into()],
+                    destination: remote_b.clone(),
+                },
+            ),
+            &mut job,
+        )
+        .await?;
+
+        let remote_dir = format!("{remote_b}/{dir}");
+        let listing = perform(
+            Some(server()),
+            request(Side::Remote, &remote_dir, Action::List),
+            &mut job,
+        )
+        .await?
+        .unwrap();
+        let entry = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("copied file is listed");
+        assert_eq!(entry.size, Some(data.len() as u64));
+
+        perform(
+            Some(server()),
+            request(
+                Side::Remote,
+                &remote_dir,
+                Action::Copy {
+                    names: vec![name.into()],
+                    destination: local_c.clone(),
+                },
+            ),
+            &mut job,
+        )
+        .await?;
+        assert_eq!(fs::read(c.join(name))?, data);
+
+        // Remote overwrite goes through the recovery journal and
+        // `posix-rename`; the journal directory must be empty afterwards.
+        fs::write(a.join(dir).join(name), b"changed")?;
+        perform(
+            Some(server()),
+            request(
+                Side::Local,
+                &local_a,
+                Action::Copy {
+                    names: vec![dir.into()],
+                    destination: remote_b.clone(),
+                },
+            ),
+            &mut job,
+        )
+        .await?;
+        perform(
+            Some(server()),
+            request(
+                Side::Remote,
+                &remote_dir,
+                Action::Copy {
+                    names: vec![name.into()],
+                    destination: local_c,
+                },
+            ),
+            &mut job,
+        )
+        .await?;
+        assert_eq!(fs::read(c.join(name))?, b"changed");
+        let journal = temp.0.join("journal").join("sftp-recovery");
+        if journal.exists() {
+            assert_eq!(
+                fs::read_dir(&journal)?.count(),
+                0,
+                "retired journals must not leave files behind"
+            );
+        }
+
+        perform(
+            Some(server()),
+            request(
+                Side::Remote,
+                &remote_b,
+                Action::Delete {
+                    names: vec![dir.into()],
+                    confirmed: true,
+                },
+            ),
+            &mut job,
+        )
+        .await?;
+        assert!(!b.join(dir).exists());
+        Ok(())
+    })
 }
