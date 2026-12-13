@@ -428,7 +428,7 @@ fn ssh_alias_sync_pipe() {
         time::Duration,
     };
     let mut child = Command::new(crate::platform::openssh::program("ssh"))
-        .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "fernruf-test", "sftp"])
+        .args(["-T", "-s", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", "fernruf-test", "sftp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
