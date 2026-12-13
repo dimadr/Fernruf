@@ -61,6 +61,28 @@ async fn probe(
     Ok(data.trim().to_string())
 }
 
+/// Builds the window declared in the configuration. Tauri does not create it
+/// on startup (`create: false`), so an isolated profile can choose where the
+/// webview keeps its data before the first page is loaded.
+fn main_window(app: &tauri::AppHandle) -> Result<(), String> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or("The configuration has no main window")?;
+    #[allow(unused_mut)]
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, &config)
+        .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    if let Some(dir) = platform::paths::webview_dir() {
+        builder = builder.data_directory(dir);
+    }
+    builder.build().map(|_| ()).map_err(|error| error.to_string())
+}
+
 fn check_pending_restore(app: &tauri::AppHandle) {
     #[cfg(unix)]
     {
@@ -88,16 +110,17 @@ pub fn run() {
     let builder = builder.manage(sftp::Manager::default());
     builder
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
+            let data_dir = platform::paths::data_dir(app.handle());
             app.manage(applock::AppLock::new(data_dir.as_deref())?);
             app.manage(history::History::new(data_dir.clone()));
             #[cfg(unix)]
-            app.manage(sync::Service::at(data_dir));
+            app.manage(sync::Service::at(data_dir.clone()));
             app.manage(backup::Backup::default());
             app.manage(host_setup::Confirmations::default());
             check_pending_restore(app.handle());
             applock::spawn_watcher(app.handle().clone());
-            if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), app.path().app_data_dir()) {
+            main_window(app.handle())?;
+            if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), data_dir.clone()) {
                 window_geometry::restore(&window, &dir);
             }
             Ok(())
@@ -115,7 +138,7 @@ pub fn run() {
             if window.label() == "main" {
                 match event {
                     tauri::WindowEvent::Resized(_) => {
-                        if let Ok(dir) = window.app_handle().path().app_data_dir() {
+                        if let Ok(dir) = platform::paths::data_dir(window.app_handle()) {
                             window_geometry::remember(window, event, &dir);
                         }
                     }

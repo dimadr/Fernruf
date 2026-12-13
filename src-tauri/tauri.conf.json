@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "Fernruf",
         "dragDropEnabled": false,
         "width": 960,

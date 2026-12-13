@@ -372,8 +372,7 @@ pub async fn sftp_run(
         });
         (permit, host, rx, answers)
     };
-    use tauri::Manager as _;
-    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
+    let data_dir = crate::platform::paths::data_dir(&app);
     let runtime = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;

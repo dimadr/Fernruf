@@ -20,6 +20,39 @@ pub fn home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{name} not set"))
 }
 
+/// Name of the variable that selects an isolated profile on Windows.
+pub const DATA_DIR_VAR: &str = "FERNRUF_DATA_DIR";
+
+/// The application's data directory: settings, history and window state.
+///
+/// Windows reads `FERNRUF_DATA_DIR` first. An absolute path there is the data
+/// root of an isolated profile, which keeps a verification run or a portable
+/// copy out of the account profile. The directory must hold the private DACL of
+/// every Fernruf file; one that cannot be made private is refused.
+pub fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os(DATA_DIR_VAR) {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(format!("{DATA_DIR_VAR} must be an absolute path"));
+        }
+        crate::platform::windows::file::create_private_dir(&dir)
+            .map_err(|error| error.to_string())?;
+        return Ok(dir);
+    }
+    app.path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())
+}
+
+/// Windows: where the webview keeps its data in an isolated profile. Without
+/// the variable the webview uses the account profile, as before.
+#[cfg(windows)]
+pub fn webview_dir() -> Option<PathBuf> {
+    std::env::var_os(DATA_DIR_VAR).map(|dir| PathBuf::from(dir).join("webview"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
