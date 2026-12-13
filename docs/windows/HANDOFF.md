@@ -1,6 +1,6 @@
 # HANDOFF — Windows Stage 0 (foundation + PoC)
 
-Дата: 2026-12-07; обновлено: 2026-12-12
+Дата: 2026-12-07; обновлено: 2026-12-13
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2); поверх — merge upstream `v0.8.5` (`fe9c5ac`, коммит `91e2deb`)
 Worktree: `/Volumes/WORK1/Development/Windows`
@@ -8,14 +8,16 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь `dimadr`, компьютер `DMITRY`, русская локаль; рабочая копия `D:\Development\Fernruf`.
 Подробный журнал работ, ошибок и проверок: `docs/windows/WORKLOG.md`.
 
-Статус на 2026-12-12: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
+Статус на 2026-12-13: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
 `degraded=false`). В продукте готовы Windows SecureFs, ConPTY/Job,
-`backup`, `host_setup` и `workspace_snapshot`; upstream 0.8.5 влит.
-Windows: `cargo test --lib` 89/89, `node --test` 117/117, `svelte-check`
-чист; macOS `cargo check --lib` чист. Остаются `sftp`/`sync`, `applock`,
+`backup`, `host_setup`, `workspace_snapshot` и `sftp`; upstream 0.8.5
+влит. Windows: `backup::` 20/20, `sftp::tests_windows` 5 passed + 1
+ignored, `node --test` 117/117, `npm run check` без ошибок; macOS
+`cargo check --lib` и Unix-SFTP 11/11 чисты. Остаются `sync`, `applock`,
 FR-011/FR-012, NSIS и пересборка exe. Актуальный статус и история —
-`WORKLOG.md`, раздел «Stage 1 — Current Status» и §18. Push, tag, release
-и GitHub Actions не выполнялись; `main` и macOS-worktree не изменялись.
+`WORKLOG.md`, раздел «Stage 1 — Current Status», §18 и §19. Push, tag,
+release и GitHub Actions не выполнялись; `main` и macOS-worktree не
+изменялись.
 
 ## 1. Цель этапа
 
@@ -46,9 +48,13 @@ PoC не является продуктовой интеграцией и не 
   сериализует чтение через `transaction::access`; Windows нормализует
   обратные слэши в Include-путях. Проверка `ssh -G` в тесте — `cfg(unix)`.
 - `terminal.rs`: Windows ConPTY/Job; Unix `portable-pty` и lease.
-- `lib.rs`: `sftp`/`sync` остаются `cfg(unix)`; `backup_export`,
-  `backup_preview`, `backup_import` и `backup_reconcile` доступны на обеих
-  платформах.
+- `sftp`: общий транспорт и UI; `filesystem.rs` разделён на общий слой,
+  Unix descriptor-relative backend и Windows native backend (pinned
+  directory handles, `LocalStamp`, no-replace `MoveFileExW`, DACL/reparse
+  checks). Ключ журнала — Credential Manager, блокировка журнала — lock
+  file + byte-range lock, `retire` снимает lock до удаления файлов.
+- `lib.rs`: `sync` остаётся `cfg(unix)`; `sftp` и backup-команды доступны
+  на обеих платформах.
 
 ## 2. Что сделано
 
@@ -388,27 +394,26 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
 - доставка Job-сообщений через IOCP под нагрузкой (проверены базовые
   `new_processes`/`exit_processes`);
 - OpenSSH-сценарии FR-011/FR-012, агент и ключевые ACL на реальном `ssh.exe`;
-- продуктовый Windows-порт: `terminal.rs`, `Paths`, `SecureFs`, `OpenSsh`,
-  `applock`, Tauri bundle.
+- удалённый SFTP к Windows OpenSSH server: сервер сообщает синтетические
+  `0666`/`0777`, поэтому клиент fail-closed не подтверждает `0600`;
+- `sync`, `applock`, Tauri bundle и NSIS.
 
 ## 7. Блокеры
 
-1. **`window_geometry.rs` / `local::private_file`.** Фактическая нативная
-   ошибка `E0425`: `window_geometry` вызывает Unix-only `private_file`.
-   Нужен Windows-безопасный файл (private DACL, отказ от reparse/симлинков,
-   атомарная замена) или платформенный адаптер. Это первый product-блокер.
-2. **Unix-gated функциональность.** `backup`, `host_setup`, `sftp`, `sync`,
-   `workspace_snapshot` отсутствуют на Windows; их команды исчезают.
-3. **`terminal.rs` всё ещё на `portable-pty`.** Job Object и ConPTY из lab
-   ещё не подключены к продукту.
-4. **`applock.rs`:** вне macOS стоит заглушка `PlatformStore`; Windows
+1. **`sync` всё ещё Unix-only.** Модуль и его команды вырезаны на Windows;
+   это следующий порт после SFTP.
+2. **`applock.rs`:** вне macOS стоит заглушка `PlatformStore`; Windows
    Credential Manager/Hello не реализованы.
-5. **OpenSSH-агент выключен.** Служба `ssh-agent` — `Stopped`/`Disabled`;
+3. **OpenSSH-агент выключен.** Служба `ssh-agent` — `Stopped`/`Disabled`;
    FR-011/FR-012 и key-agent сценарии не проверены. Включать службу без
    разрешения владельца нельзя.
-6. **Tauri/WebView2/NSIS** требуют нативной сборки; иконки, ресурсы и
+4. **Windows OpenSSH как SFTP-сервер.** Синтетические Unix-права не
+   позволяют подтвердить `0600`; клиент отказывает, это осознанный
+   fail-closed. Для Fernruf-клиента это не блокер, но ограничение нужно
+   указать в документации.
+5. **Tauri/WebView2/NSIS** требуют нативной сборки; иконки, ресурсы и
    installer не проверялись.
-7. **Среда сборки на exFAT.** `rustup` не работает из-за hardlink; нужен
+6. **Среда сборки на exFAT.** `rustup` не работает из-за hardlink; нужен
    standalone Rust или NTFS-раздел. Cargo не распаковывает некоторые crates
    с mtime 1970 (`os error 87`); помогает предварительная распаковка
    `tar.exe -xmf` и `.cargo-ok`. Это ограничение стенда, не продукта.
@@ -488,7 +493,8 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
 
 Актуальный статус Stage 1 ведётся в `WORKLOG.md`, раздел
 «Stage 1 — Current Status». Stage 1.1 (SecureFs, system OpenSSH paths) и
-Stage 1.2 (ConPTY + Job Object) закрыты; отдельная незакрытая задача —
+Stage 1.2 (ConPTY + Job Object) и Stage 1.3 в части `backup`/`host_setup`/
+`workspace_snapshot`/`sftp` закрыты; отдельная незакрытая задача —
 native `ssh -G`-тест с корректным private DACL, а не исключение из
 Windows-тестов.
 
@@ -497,9 +503,10 @@ Windows-тестов.
 2. ~~Заменить `portable-pty` в `terminal.rs` на ConPTY; подключить Job
    Object и bounded close~~ — выполнено в Stage 1.2 (`4f5f2a9`); macOS
    остался на `portable-pty`.
-3. Stage 1.3: портировать Unix-gated `backup` и `host_setup`, затем `sftp`,
-   `sync`, `workspace_snapshot`; после каждого модуля — нативные тесты и
-   запись в `WORKLOG.md`.
+3. ~~Stage 1.3: портировать `backup`, `host_setup`, `workspace_snapshot` и
+   `sftp`~~ — выполнено; `backup::` 20/20, SFTP 5 local + gate, см. §19.
+   Следующий модуль — `sync`; после него — нативные тесты и запись в
+   `WORKLOG.md`.
 4. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код
    и снять матрицу ошибок на реальном `ssh.exe`.
 5. Реализовать `Paths` (Known Folders), `OpenSsh` (resolver/trust/agent) и

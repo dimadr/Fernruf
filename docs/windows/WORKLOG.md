@@ -1271,3 +1271,79 @@ Upstream `v0.8.5` (`fe9c5ac`) влит в `windows-foundation` merge-комми�
 Остаётся: `sftp` и `sync` в `lib.rs` всё ещё `cfg(unix)`; `applock` —
 macOS-хранилище; FR-011/FR-012 и системный ssh-agent не проверены;
 portable exe и NSIS не пересобирались после merge.
+
+---
+
+## 19. Stage 1.3 — SFTP на Windows — 2026-12-13
+
+SFTP-панель портирована и больше не вырезается на Windows: основные
+коммиты `b74b5c8` (порт) и `9d344df` (общие зависимости). `russh-sftp` и
+tokio `macros` перенесены в общие зависимости; `portable-pty` и `nix`
+остались Unix-only.
+
+Что изменено:
+
+- `sftp/filesystem.rs` разделён на общий слой (`Entry`, `Remote`,
+  `absolute`, `child_path`) и backend'ы `filesystem/unix.rs` /
+  `filesystem/windows.rs`.
+- Windows local backend открывает каталоги с
+  `FILE_SHARE_READ|FILE_SHARE_WRITE` (без delete), чтобы удерживать
+  предков, и с `FILE_FLAG_OPEN_REPARSE_POINT`; дочерние объекты
+  проверяются на reparse point. Перезапись идёт через private slot,
+  повторную проверку `LocalStamp` (volume id/index/size/mtime) и
+  no-replace `MoveFileExW`; если гонщик занял цель, исходный файл
+  восстанавливается.
+- Имена проверяются `local_name`: запрещены `<>:"\|?*`, управляющие
+  символы, завершающие `.`/пробел, длина >255 UTF-16 units и
+  зарезервированные device names. Удалённые POSIX-имена не ограничиваются.
+- Ключ журнала SFTP хранится в Credential Manager:
+  `com.dimadr.fernruf.sftp-upload/<uuid>`; тесты используют in-memory
+  store.
+- Блокировка `Dir` в журнале на Windows — byte-range lock в приватном
+  файле `lock`; `retire` сначала вызывает `dir.unlock()`, затем удаляет
+  файлы журнала и только после этого отпускает pinned handle каталога.
+- `transfer.rs`: Windows stderr/kill handling, приватный temp, проверка
+  `0600` через `verify_private`, `sync_all` перед снятием `file_stamp`,
+  контекст операции в ошибках копирования.
+- `platform/windows/file.rs`: `open_directory` теперь запрашивает
+  `READ_CONTROL`. Без этого `GetSecurityInfo` на pinned handle падал с
+  `os error 5`; это обнаружил прямой тест журнала, а не UI.
+
+Проверка:
+
+- Windows `cargo test --lib sftp::tests_windows` — **5 passed, 1 ignored**:
+  native listing/file ops, overwrite с восстановлением при смене версии,
+  отказ от reparse point, абсолютный путь `ssh.exe` для subsystem и
+  duplex-handshake клиента. Ignored-тест требует локальный alias
+  `fernruf-test` к Windows OpenSSH server.
+- Windows `cargo test --lib backup::` — **20/20**, включая новый
+  `private_journal_lifecycle_matches_the_sftp_recovery_flow` (private lock,
+  вторая блокировка, `replace_private`, `unlock`/`retire`).
+- JS `node --test tests/sftp.test.mjs` — **3/3** после separator-aware
+  `parent()`/`join()` (drive root и UNC).
+- macOS `cargo test --lib sftp` — **11/11** Unix-тестов после разделения
+  backend'ов.
+- Windows `cargo check --lib --tests` — только известные warnings
+  (`host_setup` imports, `check_pending_restore`, App Lock constants,
+  `transaction_windows::pending`).
+
+Найденные ограничения:
+
+1. **Session 0 не передаёт piped stdin в `ssh.exe`.** Тест `sort` через
+   SSH в session 0 зависает, а запущенный через Task Scheduler в
+   интерактивной session 1 возвращает `hello`. Приложение работает в
+   session 1, поэтому e2e SFTP запускается так же. Это объясняло
+   `copy out: Timeout`, а не дефект `sftp-server.exe`.
+2. **Windows OpenSSH server не проходит gate `0600`.** Сервер сообщает
+   синтетические Unix-права (`0666`/`0777`) для временного файла, поэтому
+   клиент не может подтвердить приватность и обязан отказать. Тест
+   `windows_openssh_server_is_rejected_by_the_private_file_gate` проверяет
+   именно fail-closed; ослаблять проверку нельзя.
+3. **`canonicalize` на Windows возвращает `\\?\`-путь.** Его нельзя
+   отправлять SFTP-серверу: e2e-тест снимает префикс перед запросом.
+4. **`GetSecurityInfo` требует `READ_CONTROL`.** Pinned directory handle
+   без этого права не позволяет перепроверить DACL; исправлено в
+   `open_directory`, покрыто тестом журнала.
+
+Остаётся: `sync`, `applock`, FR-011/FR-012, полный suite, portable exe и
+NSIS.

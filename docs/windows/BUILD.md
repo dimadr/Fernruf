@@ -3,9 +3,9 @@
 Status: the Stage 0 lab has run natively on Windows 11 x64 (build 26300)
 through `ssh 102`: 9 unit tests, 8 integration tests, `cargo fmt` and
 `cargo clippy -D warnings` pass, and the smoke run reports `degraded: false`.
-The product is still not ported: a native `cargo check --lib` fails in
-`window_geometry.rs` because `local::private_file` is Unix-only. Do not read a
-cross-target `cargo check` as runtime proof.
+The product now compiles natively; `backup`, `host_setup`, `workspace_snapshot`
+and `sftp` are ported. `sync`, App Lock, FR-011/FR-012 and packaging remain.
+Do not read a cross-target `cargo check` as runtime proof.
 
 ## 1. Native prerequisites
 
@@ -150,9 +150,9 @@ line; two unit tests cover the buffer, and the resize tests exercise it.
 
 ## 3. Product: current state
 
-Status 2026-12-12: the Windows product compiles and passes its native suites.
+Status 2026-12-13: the Windows product compiles and passes its native suites.
 Upstream 0.8.5 is merged (`91e2deb`). Stage 1.1-1.3 are done for SecureFs,
-ConPTY/Job, `backup`, `host_setup` and `workspace_snapshot`; `sftp`, `sync`,
+ConPTY/Job, `backup`, `host_setup`, `workspace_snapshot` and `sftp`; `sync`,
 `applock`, FR-011/FR-012 and NSIS remain. The portable exe was last built
 before the merge and must be rebuilt after the remaining stages.
 
@@ -182,23 +182,59 @@ npm run tauri build
 Run the full Rust suite before any build. The DACL tests need `TEMP`/`TMP` on
 NTFS; on exFAT they are skipped by design.
 
-Verified after the 0.8.5 merge:
+### SFTP tests
+
+The local backend tests need no server and run in any session:
+
+```bat
+cd /d D:\Development\Fernruf\src-tauri
+cargo test --lib sftp::tests_windows -- --test-threads=1
+```
+
+Expected: 5 passed, 1 ignored. The ignored
+`windows_openssh_server_is_rejected_by_the_private_file_gate` test drives
+`ssh.exe` and needs a local alias (for example `fernruf-test`) to a working
+OpenSSH server. It must run in the interactive desktop session: session 0
+does not forward piped stdin to `ssh.exe` (a plain `sort` over SSH also
+hangs there), while Task Scheduler in session 1 works. This is a bench
+limitation, not an SFTP-server failure. The test expects the copy to fail
+closed because Windows OpenSSH reports a synthetic `0666`/`0777` mode for
+the staging file, so the client cannot confirm the required `0600`.
+
+The journal lifecycle is covered separately:
+
+```bat
+cargo test --lib backup::transaction::tests -- --test-threads=1
+```
+
+Verified after the SFTP port (targeted, 2026-12-13):
 
 ```text
-cargo test --lib                    89 passed
+cargo test --lib backup::           20 passed
+cargo test --lib sftp::tests_windows
+                                     5 passed, 1 ignored
+node --test tests/sftp.test.mjs      3 passed
 node --test "tests/*.test.mjs"     117 passed
 npm run check                       0 errors, 0 warnings
+macOS cargo test --lib sftp        11 passed
 macOS cargo check --lib             clean
 ```
 
+The ignored SFTP test needs a local `fernruf-test` alias to a Windows
+OpenSSH server; it asserts that such a server is rejected by the `0600`
+gate. The rest of the SFTP local backend runs without a server. Run the full
+Rust suite before packaging.
+
 Current Windows blockers:
 
-- `sftp` and `sync` are still `#[cfg(unix)]` in `lib.rs`; their commands are
-  absent from the Windows build. The upstream SFTP upload journal and the
-  local filesystem adapter need Windows implementations.
+- `sync` is still `#[cfg(unix)]` in `lib.rs`; its commands are absent from
+  the Windows build.
 - `applock.rs` still uses the non-macOS `PlatformStore` stub; Windows
   Credential Manager/Hello is not implemented.
 - FR-011/FR-012 and the system ssh-agent matrix are not run on Windows.
+- Windows OpenSSH reports synthetic Unix modes, so a Fernruf client rejects
+  it as an SFTP server at the private-temp gate. This is fail-closed, not a
+  client defect; document it as a compatibility limit.
 - The Tauri/WebView2 bundle, icons and NSIS packaging require a native run;
   the portable exe predates the merge.
 
@@ -294,6 +330,15 @@ the stopped/disabled agent and no weak ACLs on `.ssh`.
   failure.
 - **`ssh-add -l` exits 2** — on this bench the agent service is stopped and
   disabled. That is a valid state to report, not a reason to start the service.
+- **`GetSecurityInfo` fails with access denied on a pinned directory** — the
+  handle was opened without `READ_CONTROL`. `open_directory` requests it now;
+  do not drop the DACL recheck on the same handle.
+- **`ssh.exe` hangs only under an SSH-launched test** — session 0 does not
+  forward piped stdin. Run SFTP e2e through Task Scheduler in interactive
+  session 1, where the product also runs.
+- **SFTP rejects a Windows OpenSSH server with `Временный файл требует права
+  0600`** — the server reports synthetic Unix permissions. Keep the
+  fail-closed gate; use a server that exposes real POSIX modes for SFTP.
 - **Antivirus slows process creation** — collect timings before changing
   deadlines; a slow machine is not a correctness failure.
 
