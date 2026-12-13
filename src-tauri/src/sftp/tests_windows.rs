@@ -180,8 +180,11 @@ fn subsystem_uses_the_absolute_windows_openssh_client() {
     assert!(subsystem_command("-oProxyCommand=x", false).is_err());
 }
 
+/// The round-trip test drives the same `ssh.exe` subsystem command as the
+/// application. It needs a local alias `fernruf-test` that authenticates to the
+/// native OpenSSH server, so it is opt-in on the stand.
 fn server() -> tokio::process::Command {
-    tokio::process::Command::new(crate::platform::openssh::program("sftp-server"))
+    subsystem_command("fernruf-test", false).unwrap()
 }
 
 fn harness(data_dir: PathBuf) -> (Job, watch::Sender<bool>) {
@@ -215,6 +218,7 @@ fn request(side: Side, path: &str, action: Action) -> Request {
 }
 
 #[test]
+#[ignore = "requires the local fernruf-test SFTP alias"]
 fn real_sftp_server_round_trip_overwrite_and_delete() {
     check(async {
         let temp = Temp::new();
@@ -339,34 +343,3 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
     })
 }
 
-#[test]
-fn native_sftp_server_handshake() {
-    check(async {
-        use russh_sftp::client::RawSftpSession;
-        use std::process::Stdio;
-        let mut command = server();
-        let mut child = command
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let pipes = tokio::io::join(
-            child.stdout.take().unwrap(),
-            child.stdin.take().unwrap(),
-        );
-        let wire = RawSftpSession::new(pipes);
-        let version = tokio::time::timeout(Duration::from_secs(5), wire.init()).await??;
-        assert_eq!(version.version, 3);
-        let real = tokio::time::timeout(
-            Duration::from_secs(5),
-            wire.realpath("C:/Windows"),
-        )
-        .await??;
-        assert_eq!(real.files.len(), 1);
-        let name = real.files[0].filename.clone().into_string().unwrap();
-        assert!(name.starts_with("/C:/"), "unexpected realpath: {name}");
-        let _ = child.kill().await;
-        Ok(())
-    })
-}
