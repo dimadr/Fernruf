@@ -18,8 +18,8 @@
 //!   existence check and directory-entry move are a single kernel operation.
 //!
 //! The journal exchange itself is Unix-only; Windows restore import stays
-//! staged with a version recheck before commit. The private lock still
-//! serializes SSH operations across instances.
+//! staged with a version recheck before commit. The private lock is the lease
+//! of every SSH operation: shared for them, exclusive for a restore.
 
 use super::home;
 use crate::platform::windows::file;
@@ -28,21 +28,46 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
 pub(crate) struct Access {
     _lock: File,
 }
 
+/// How long an operation waits for an exclusive holder, such as a restore that
+/// is publishing files, before it is told to try again.
+const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// Reported instead of a system error while another holder keeps the gate.
+pub(crate) const BUSY: &str =
+    "Fernruf восстанавливает SSH config из резервной копии. Повторите попытку.";
+
 pub(crate) fn access() -> Result<Access, String> {
-    let root = home()?.join(".fernruf-restore-v1");
+    access_at(&home()?, GATE_WAIT)
+}
+
+/// The lease of one Fernruf operation, the counterpart of the Unix `LOCK_SH`
+/// on the restore root. It is shared on purpose. An operation takes it nested:
+/// `ssh_host_test` holds it while each of its probes takes it again, and
+/// `run_in` holds it while its command does. The probes of the dashboard also
+/// run next to a connection the user starts. An exclusive lock, which a
+/// restore takes to publish files, excludes every lease.
+pub(crate) fn access_at(home: &Path, wait: Duration) -> Result<Access, String> {
+    let root = home.join(".fernruf-restore-v1");
     match file::create_private_dir(&root) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.to_string()),
     }
     let lock = file::private_file(&root.join("access"), true).map_err(|e| e.to_string())?;
-    let lock = file::lock_exclusive_nonblock(lock).map_err(|e| e.to_string())?;
+    let lock = file::lock_shared(lock, wait).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            BUSY.to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
     Ok(Access { _lock: lock })
 }
 
@@ -217,6 +242,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn operation_lease_is_shared_by_nested_and_concurrent_operations() {
+        // The regression of 0.8.5: the lease was exclusive, so a nested or
+        // parallel operation met its own lock as ERROR_LOCK_VIOLATION.
+        let home = Home::new();
+        let outer = access_at(&home.0, Duration::ZERO).unwrap();
+        let inner = access_at(&home.0, Duration::ZERO).unwrap();
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = home.0.clone();
+                std::thread::spawn(move || access_at(&path, Duration::ZERO).map(|_| ()))
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        drop((outer, inner));
+        assert!(access_at(&home.0, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn exclusive_holder_delays_the_lease_and_outlives_it_as_busy() {
+        let home = Home::new();
+        access_at(&home.0, Duration::ZERO).unwrap();
+        let restore = home.0.join(".fernruf-restore-v1/access");
+        let restore = file::lock_exclusive_nonblock(file::private_file(&restore, true).unwrap())
+            .unwrap();
+        assert!(matches!(
+            access_at(&home.0, Duration::ZERO),
+            Err(ref detail) if detail == BUSY
+        ));
+
+        let path = home.0.clone();
+        let waiting = std::thread::spawn(move || {
+            access_at(&path, Duration::from_secs(5)).map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "the lease waits for a running restore");
+        drop(restore);
+        waiting.join().unwrap().unwrap();
+        assert!(access_at(&home.0, Duration::ZERO).is_ok());
     }
 
     #[test]

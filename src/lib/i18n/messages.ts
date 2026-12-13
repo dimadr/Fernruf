@@ -542,6 +542,7 @@ export const messages = {
   // Разблокировка ключей
   'backend.agentDisabled': ['AddKeysToAgent=no запрещает добавление ключа', 'AddKeysToAgent=no prevents adding the key', 'AddKeysToAgent=no verhindert das Hinzufügen des Schlüssels', 'AddKeysToAgent=no 阻止添加密钥'],
   'backend.opensshConfig': ['OpenSSH не смог прочитать конфигурацию', 'OpenSSH could not read the configuration', 'OpenSSH konnte die Konfiguration nicht lesen', 'OpenSSH 无法读取配置'],
+  'backend.restoreBusy': ['Fernruf восстанавливает SSH config из резервной копии. Повторите попытку.', 'Fernruf is restoring the SSH configuration from a backup. Try again.', 'Fernruf stellt die SSH-Konfiguration aus einer Sicherung wieder her. Versuchen Sie es erneut.', 'Fernruf 正在从备份恢复 SSH 配置，请重试。'],
   'backend.agentUnavailable': ['SSH Agent недоступен', 'SSH Agent is unavailable', 'Der SSH-Agent ist nicht verfügbar', 'SSH Agent 不可用'],
   'backend.otherAgent': ['Для этого хоста настроен другой SSH Agent. Разблокируйте ключ в его интерфейсе.', 'Another SSH Agent is configured for this host. Unlock the key in its interface.', 'Für diesen Host ist ein anderer SSH-Agent konfiguriert. Entsperren Sie den Schlüssel in dessen Oberfläche.', '此主机配置了其他 SSH Agent，请在其界面中解锁密钥。'],
   'backend.noIdentity': ['Доступные файловые IdentityFile не найдены', 'No usable IdentityFile was found', 'Keine verwendbare IdentityFile gefunden', '未找到可用的 IdentityFile 文件'],

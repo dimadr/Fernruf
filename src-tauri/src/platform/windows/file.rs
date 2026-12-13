@@ -31,12 +31,16 @@ use std::{
     path::Path,
     ptr,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree, WIN32_ERROR},
+        Foundation::{
+            CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
+            WIN32_ERROR,
+        },
         Security::{
             ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, ACE_FLAGS,
             AclSizeInformation, AddAccessAllowedAceEx, CheckTokenMembership,
@@ -56,8 +60,8 @@ use windows::{
             FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, READ_CONTROL,
-            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
+            FILE_SHARE_WRITE, GetFileInformationByHandle, LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK,
+            READ_CONTROL, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
             MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
         },
         System::{
@@ -430,22 +434,58 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     Ok((u64::from(info.dwVolumeSerialNumber), index))
 }
 
-/// Takes an exclusive non-blocking lock on the whole file. The returned handle
-/// keeps the lock until it is dropped or closed.
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// Takes an exclusive lock on the whole file or fails at once. The returned
+/// handle keeps the lock until it is dropped or closed.
 pub fn lock_exclusive_nonblock(file: File) -> io::Result<File> {
-    let mut overlapped = OVERLAPPED::default();
-    unsafe {
-        LockFileEx(
-            HANDLE(file.as_raw_handle()),
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            None,
-            u32::MAX,
-            u32::MAX,
-            &mut overlapped,
-        )
+    lock(file, LOCKFILE_EXCLUSIVE_LOCK, Duration::ZERO, "LockFileEx")
+}
+
+/// Takes a shared lock on the whole file, waiting up to `wait` for an exclusive
+/// holder. Shared leases do not exclude each other, neither the nested ones of
+/// a single operation nor those of concurrent operations; only the holder of
+/// the exclusive lock, such as a restore, does. A byte-range lock belongs to
+/// the handle, so every lease is taken on a file opened for it.
+pub fn lock_shared(file: File, wait: Duration) -> io::Result<File> {
+    lock(file, LOCK_FILE_FLAGS(0), wait, "LockFileEx(shared)")
+}
+
+/// Contention is reported as [`io::ErrorKind::WouldBlock`]: it is a state to
+/// wait out or to tell the user about, not a damaged or inaccessible file.
+fn lock(file: File, mode: LOCK_FILE_FLAGS, wait: Duration, context: &str) -> io::Result<File> {
+    let handle = HANDLE(file.as_raw_handle());
+    let started = Instant::now();
+    loop {
+        let mut overlapped = OVERLAPPED::default();
+        let result = unsafe {
+            LockFileEx(
+                handle,
+                mode | LOCKFILE_FAIL_IMMEDIATELY,
+                None,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        match result {
+            Ok(()) => return Ok(file),
+            Err(error) if is_lock_violation(&error) => {}
+            Err(error) => return Err(win_error(context, error)),
+        }
+        if started.elapsed() >= wait {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{context}: locked by another operation"),
+            ));
+        }
+        thread::sleep(LOCK_RETRY);
     }
-    .map_err(|error| win_error("LockFileEx", error))?;
-    Ok(file)
+}
+
+fn is_lock_violation(error: &windows::core::Error) -> bool {
+    let hresult = error.code().0 as u32;
+    hresult & 0xffff_0000 == 0x8007_0000 && hresult & 0xffff == ERROR_LOCK_VIOLATION.0
 }
 
 /// Returns the owner SID, DACL and the security descriptor allocation that
