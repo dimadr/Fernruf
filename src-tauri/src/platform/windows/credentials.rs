@@ -69,7 +69,7 @@ pub fn load(target: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         let bytes = unsafe {
             std::slice::from_raw_parts(credential.CredentialBlob, size).to_vec()
         };
-        Ok(Zeroizing::new(bytes))
+        Ok(Some(Zeroizing::new(bytes)))
     })();
     unsafe { CredFree(credential.cast::<c_void>()) };
     result

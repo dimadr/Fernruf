@@ -19,7 +19,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false }
-tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,6 +32,7 @@ uuid = { version = "1", features = ["v4", "v5"] }
 zeroize = "1"
 sha2 = "0.11"
 tauri-plugin-dialog = "2"
+russh-sftp = { version = "4.0.0", default-features = false, features = ["raw-string"] }
 
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -42,10 +43,8 @@ objc2-foundation = "0.3"
 objc2-local-authentication = { version = "0.3", features = ["block2"] }
 security-framework = "3"
 
-
 [target.'cfg(unix)'.dependencies]
 portable-pty = "0.9.0"
-russh-sftp = { version = "4.0.0", default-features = false, features = ["raw-string"] }
 nix = { version = "0.28", features = ["signal", "process", "poll", "fs", "dir"] }
 
 [target.'cfg(windows)'.dependencies]
