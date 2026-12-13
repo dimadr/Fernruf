@@ -431,7 +431,7 @@ fn ssh_alias_sync_pipe() {
         .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "fernruf-test", "sftp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -447,7 +447,10 @@ fn ssh_alias_sync_pipe() {
     });
     match receiver.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(header)) => assert_eq!(header, [0, 0, 0, 40]),
-        Ok(Err(error)) => panic!("sync init failed: {error}"),
+        Ok(Err(error)) => {
+            let status = child.wait().unwrap();
+            panic!("sync init failed: {error}, ssh exit {status}");
+        }
         Err(_) => {
             let _ = child.kill();
             panic!("sync init timeout");
