@@ -458,3 +458,38 @@ fn ssh_alias_sync_pipe() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires the local fernruf-test SFTP alias"]
+fn ssh_forwards_piped_stdin() {
+    use std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+    let mut child = Command::new(crate::platform::openssh::program("ssh"))
+        .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "fernruf-test", "sort"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"hello\n").unwrap();
+    drop(stdin);
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        sender.send(stdout.read_to_string(&mut text).map(|_| text)).ok();
+    });
+    match receiver.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(text)) => assert_eq!(text, "hello\r\n"),
+        Ok(Err(error)) => panic!("stdin relay failed: {error}"),
+        Err(_) => {
+            let _ = child.kill();
+            panic!("stdin relay timeout");
+        }
+    }
+}
