@@ -100,6 +100,10 @@ test('backend messages with parameters are recognised and keep their values', ()
     { key: 'backend.bOverwriteRequired', params: { detail: '/tmp/config', detail2: undefined } });
   assert.deepEqual(matchBackend('Нет прав. Изменения откатаны'),
     { key: 'backend.bRolledBack', params: { detail: 'Нет прав', detail2: undefined } });
+  assert.deepEqual(matchBackend('Зарезервированное имя Windows: "CON"'),
+    { key: 'backend.winReserved', params: { detail: '"CON"', detail2: undefined } });
+  assert.deepEqual(matchBackend('Запись log.txt на смещении 512: disk full'),
+    { key: 'backend.sftpWriteOffset', params: { detail: 'log.txt', detail2: '512', detail3: 'disk full' } });
   const recovery = matchBackend('Требуется проверка /tmp/sftp; ключ отката service/id: lost connection');
   assert.equal(recovery.key, 'backend.sftpUndoRequired');
   assert.deepEqual(recovery.params, { detail: '/tmp/sftp', detail2: 'service', detail3: 'id', detail4: 'lost connection' });

@@ -7,7 +7,7 @@ export type BackendMatch = { key: MessageKey; params: Record<string, string> };
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const templateRules = backendTemplates.map(([template, key]) => ({
   key,
-  pattern: new RegExp('^' + template.split(/\{\w*\}/).map(escapeRegExp).join('(.+?)') + '$')
+  pattern: new RegExp('^' + template.split(/\{\w*(?::\?)?\}/).map(escapeRegExp).join('(.+?)') + '$')
 }));
 
 export function matchBackend(text: string): BackendMatch | null {
