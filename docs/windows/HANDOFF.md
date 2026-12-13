@@ -1,4 +1,4 @@
-# HANDOFF — Windows Stage 0 (foundation + PoC)
+# HANDOFF — Windows Stage 1 (0.8.5)
 
 Дата: 2026-12-07; обновлено: 2026-12-13
 Ветка: `windows-foundation`
@@ -9,13 +9,13 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 Подробный журнал работ, ошибок и проверок: `docs/windows/WORKLOG.md`.
 
 Статус на 2026-12-13: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
-`degraded=false`). В продукте готовы Windows SecureFs, ConPTY/Job,
+`degraded=false`). В Windows включены SecureFs, ConPTY/Job,
 `backup`, `host_setup`, `workspace_snapshot` и `sftp`; upstream 0.8.5
 влит. Windows: `backup::` 20/20, `sftp::tests_windows` 5 passed + 1
 ignored, `node --test` 117/117, `npm run check` без ошибок; macOS
 `cargo check --lib` и Unix-SFTP 11/11 чисты. Остаются `sync`, `applock`,
 FR-011/FR-012, NSIS и пересборка exe. Актуальный статус и история —
-`WORKLOG.md`, раздел «Stage 1 — Current Status», §18 и §19. Push, tag,
+`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–21. Push, tag,
 release и GitHub Actions не выполнялись; `main` и macOS-worktree не
 изменялись.
 
@@ -401,7 +401,8 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
 ## 7. Блокеры
 
 1. **`sync` всё ещё Unix-only.** Модуль и его команды вырезаны на Windows;
-   это следующий порт после SFTP.
+   адаптация OperationGuard начата, см. §20. Для backup остаются гонки
+   при замене и откате, а также восстановление после аварии.
 2. **`applock.rs`:** вне macOS стоит заглушка `PlatformStore`; Windows
    Credential Manager/Hello не реализованы.
 3. **OpenSSH-агент выключен.** Служба `ssh-agent` — `Stopped`/`Disabled`;

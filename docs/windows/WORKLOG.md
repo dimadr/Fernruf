@@ -1,7 +1,7 @@
-# Fernruf Windows Stage 0 — полный журнал работ
+# Fernruf Windows Stage 0–1 — полный журнал работ
 
-Дата работы: 2026-12-07 — 2026-12-12
-Последнее обновление: 2026-12-12
+Дата работы: 2026-12-07 — 2026-12-13
+Последнее обновление: 2026-12-13
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2); поверх — merge upstream `v0.8.5` (`fe9c5ac`)
 Коммиты Stage 0: `00d1f69`, `cf7a22d`
@@ -33,21 +33,23 @@ Windows 11 x64:
 
 Продукт портируется: Stage 1.1 (SecureFs, system OpenSSH paths) и Stage 1.2
 (ConPTY + Job Object) завершены и проверены нативно; актуальный статус и
-открытые блокеры — в разделе «Stage 1 — Current Status». Push, merge, tag,
+открытые блокеры — в разделе «Stage 1 — Current Status». Push, tag,
 release и GitHub Actions не выполнялись.
 
 ---
 
 ## Stage 1 — Current Status
 
-Обновлено: 2026-12-12T16:30:00+03:00, upstream 0.8.5 влит в `windows-foundation` (`91e2deb`); Windows-backup получил проверку версий целей, общий restore gate и no-op `backup_reconcile`. Полный suite 89/89, JS 117/117, `svelte-check` чист, macOS `cargo check --lib` чист. Остаются `sftp`/`sync` на Windows, `applock`, FR-011/FR-012 и NSIS.
+Обновлено 2026-12-13. Ветка включает upstream 0.8.5 (`91e2deb`) и Windows SFTP (§19).
+Начата адаптация блокировки Sync (§20). Результаты 89/89 Rust и 117/117 JS
+относятся к merge (§18). Проверки portable 0.8.5 приведены отдельно в §21.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Unix-gated модули | в работе (`backup`, `host_setup`, `workspace_snapshot` готовы) | `backup` — 19/19 с проверкой версий целей; `host_setup` включён; полный suite 89/89; `sftp` и `sync` остаются Unix-only |
+| 1.3 Портирование модулей | в работе | Windows SFTP 5 passed, 1 ignored, backup 20/20. Команды Sync отключены. Восстановление backup после аварии не реализовано |
 | 1.4 `applock` | не начат | Windows Credential Manager/Hello |
 | 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
 | 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` 15:21 (7 982 080 байт, `e35cd25`) собран и запущен; падение по кнопке SSH исправлено (`Confirmations`); legacy-раскладки, список серверов только из SSH-конфига, refresh по фокусу и `CREATE_NO_WINDOW` проверены интерактивно 12.12; upstream 0.8.5 влит; остаётся NSIS и пересборка exe после merge |
@@ -402,11 +404,10 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
   конфиге с корректным private DACL (не `%TEMP%` с чужим ACE). Unix-only
   сравнение не закрывает этот пункт; сейчас проверен только резолвер
   `System32\OpenSSH\ssh.exe` через `ssh -V`.
-- `sftp` и `sync` остаются Unix-gated; `workspace_snapshot` компилируется
-  на Windows.
-- Интеграция upstream 0.8.4: `host_setup`, `backup`, `sftp`, `sync`,
-  `ssh_config` и фронтенд изменены в `258b6ab`/`e0cb904`; требуется merge и
-  перепорт затронутых модулей до портирования SFTP.
+- Sync на Windows пока включает только `crypto` и `model`. Нужны проверка
+  SQLite и файлов WAL/SHM на NTFS, подключение команд и тесты восстановления.
+- Для backup остаются окно между проверкой версии и заменой, безопасный
+  откат и журнал восстановления после аварии (§20).
 - `applock.rs` — Windows stub без Credential Manager/Hello.
 - NSIS-инсталлятор не собран; portable exe проверен.
 - FR-011/FR-012 не проверены в runtime на Windows.
@@ -414,13 +415,10 @@ Windows 11 Pro `10.0.26300`, Rust `1.100.1`, ветка `windows-foundation`,
 
 ### Следующий шаг
 
-- После входа пользователя в сессию стенда повторить интерактивную проверку:
-  кнопка SSH на исправленном `D:\Development\Fernruf.exe` не должна ронять
-  приложение, консольные окна не должны мелькать.
-- Интегрировать upstream 0.8.4 в `windows-foundation` (merge и перепорт
-  затронутых модулей), затем портировать `sftp`, `sync` и `applock`.
-- На каждом шаге — 3 нативных теста модуля и запись в журнал; полный suite
-  и NSIS — перед сборкой/релизом.
+- Проверить portable 0.8.5 на Windows в изолированном профиле.
+- Продолжить §20, затем App Lock, ssh-agent и FR-011/FR-012.
+- На модуль — 3–4 целевых теста. Полные наборы — перед финальной сборкой.
+  Для NSIS проверить установку и удаление без изменения пользовательских данных.
 
 ---
 
@@ -1347,3 +1345,54 @@ tokio `macros` перенесены в общие зависимости; `porta
 
 Остаётся: `sync`, `applock`, FR-011/FR-012, полный suite, portable exe и
 NSIS.
+
+## 20. Sync и границы восстановления — 2026-12-13
+
+В `7aa4488` согласованы типы `Store::operation` и `Service::operation`.
+Сервис удерживает разрешение семафора и `OperationGuard`. На Unix guard
+владеет `Flock`, на Windows предусмотрен файловый дескриптор с блокировкой
+`LockFileEx`. В Windows-сборке `lib.rs` пока исключает хранилище и сервис.
+Windows-ветка guard ещё не проверена компилятором и на NTFS.
+
+На macOS три сценария Sync (блокировка при повторном открытии, повторяемое
+восстановление и отмена операции) прошли в общем прогоне с временным
+каталогом вне Git. При первом запуске с TMPDIR в worktree защита каталога
+данных отвергла все три фикстуры. Проверку не ослабляли.
+
+**Backup и TOCTOU.** По коду `commit_staged` повторно сравнивает
+`FileVersion`, затем отдельно вызывает `replace_temp`. Между проверкой
+и заменой возможна внешняя запись. При откате `rollback` не сверяет
+версию уже опубликованного файла перед перезаписью или удалением.
+Блокировка сериализует участников, которые её соблюдают. На Windows
+`pending()` возвращает false, а `backup_reconcile` не восстанавливает
+прерванный импорт. Журнал загрузки SFTP этот случай не покрывает.
+Эквивалентность upstream не подтверждена. Нужны проверки изменений
+перед заменой и откатом, аварийного выхода между публикациями и
+повторного восстановления без потери внешних правок.
+
+## 21. Portable 0.8.5 — 2026-12-13
+
+Исходники `3809aa6`. При подготовке сборки Windows проверка i18n нашла
+22 сообщения без перевода. Добавлены переводы SFTP и Credential Manager
+для четырёх языков, распознавание `{name:?}` и проверки передачи параметров.
+Список исключений теста не расширялся.
+
+- На Mac в worktree Windows прошли 118/118 JS, Svelte без ошибок и
+  предупреждений, статический фронтенд собран.
+- macOS Rust — 153 passed, 1 failed, 4 ignored. Тест
+  `release_deadline_leaves_a_lock_the_next_operation_can_recover`
+  превысил внешний таймаут. Изолированный повтор прошёл без правок.
+- На Windows в интерактивной сессии 96 passed, 1 failed, 1 ignored.
+  В `refuses_symlinked_destinations` система отказала в создании тестовой
+  ссылки (1314) до проверки импорта. Задача планировщика удалена.
+- После восстановления SSH стенд обновлён до `3809aa6` через bundle.
+  Обе проверки i18n прошли, svelte-check 0/0, фронтенд собран.
+  Скрипт `D:\Development\Fernruf\.build\portable085\native085.cmd`
+  повторяет проверку symlink на NTFS из SSH и при успехе запускает MSVC.
+  Выходной файл — `.build\portable085\Fernruf.exe`. Старый
+  `D:\Development\Fernruf.exe` — 0.8.2, его не заменять.
+- Резервная кросс-сборка GNU на Mac остановилась при линковке из-за
+  отсутствия gcc_eh и gcc. Готового EXE от неё нет.
+- Повтор `backup::tests::refuses_symlinked_destinations` из SSH на NTFS
+  прошёл (1/1, 7,62 с). Запущена нативная сборка release с
+  `tauri/custom-protocol`. Готовность EXE и запуск пока не подтверждены.
