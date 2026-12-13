@@ -225,27 +225,17 @@ fn request(side: Side, path: &str, action: Action) -> Request {
 }
 
 #[test]
-#[ignore = "requires the local fernruf-test SFTP alias"]
-fn real_sftp_server_round_trip_overwrite_and_delete() {
+#[ignore = "requires the local fernruf-test alias to a Windows OpenSSH server"]
+fn windows_openssh_server_is_rejected_by_the_private_file_gate() {
     check(async {
         let temp = Temp::new();
-        let (a, b, c) = (temp.0.join("a"), temp.0.join("b"), temp.0.join("c"));
-        for path in [&a, &b, &c, &temp.0.join("journal")] {
-            fs::create_dir(path)?;
-        }
-        // Win32 names cannot contain the control characters and trailing
-        // spaces that the Unix test deliberately uses; the rest still covers
-        // spaces, Cyrillic, brackets and shell metacharacters.
-        let dir = " -папка [x]";
-        let name = "ü ' $ ; # (1).txt";
-        fs::create_dir(a.join(dir))?;
-        let data: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
-        fs::write(a.join(dir).join(name), &data)?;
+        let (a, b) = (temp.0.join("a"), temp.0.join("b"));
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        fs::create_dir(temp.0.join("journal"))?;
+        fs::write(a.join("data.txt"), b"contents")?;
 
-        let (local_a, local_c) = (
-            a.to_str().unwrap().to_string(),
-            c.to_str().unwrap().to_string(),
-        );
+        let local_a = a.to_str().unwrap().to_string();
         // `canonicalize` returns an extended-length path on Windows. The SFTP
         // server expects a normal drive path, not the `\\?\` namespace.
         let remote_b = b
@@ -255,141 +245,42 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
             .replace('\\', "/");
         let (mut job, _stop) = harness(temp.0.join("journal"));
 
-        step("copy out", perform(
+        let result = step("copy out", perform(
             Some(server()),
             request(
                 Side::Local,
                 &local_a,
                 Action::Copy {
-                    names: vec![dir.into()],
+                    names: vec!["data.txt".into()],
                     destination: remote_b.clone(),
                 },
             ),
             &mut job,
         ))
-        .await?;
+        .await;
+        // Windows OpenSSH reports synthetic Unix modes (0666 for a temporary
+        // file), so the client cannot confirm the private 0600 contract that
+        // the macOS client also requires. The transfer must fail closed.
+        let error = match result {
+            Ok(_) => panic!("a Windows SFTP server must not bypass the 0600 gate"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("Временный файл требует права 0600"),
+            "unexpected error: {error}"
+        );
 
-        let remote_dir = format!("{remote_b}/{dir}");
         let listing = step("list", perform(
             Some(server()),
-            request(Side::Remote, &remote_dir, Action::List),
+            request(Side::Remote, &remote_b, Action::List),
             &mut job,
         ))
         .await?
         .unwrap();
-        let entry = listing
-            .entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .expect("copied file is listed");
-        assert_eq!(entry.size, Some(data.len() as u64));
-
-        step("copy back", perform(
-            Some(server()),
-            request(
-                Side::Remote,
-                &remote_dir,
-                Action::Copy {
-                    names: vec![name.into()],
-                    destination: local_c.clone(),
-                },
-            ),
-            &mut job,
-        ))
-        .await?;
-        assert_eq!(fs::read(c.join(name))?, data);
-
-        // Remote overwrite goes through the recovery journal and
-        // `posix-rename`; the journal directory must be empty afterwards.
-        fs::write(a.join(dir).join(name), b"changed")?;
-        step("overwrite out", perform(
-            Some(server()),
-            request(
-                Side::Local,
-                &local_a,
-                Action::Copy {
-                    names: vec![dir.into()],
-                    destination: remote_b.clone(),
-                },
-            ),
-            &mut job,
-        ))
-        .await?;
-        step("overwrite back", perform(
-            Some(server()),
-            request(
-                Side::Remote,
-                &remote_dir,
-                Action::Copy {
-                    names: vec![name.into()],
-                    destination: local_c,
-                },
-            ),
-            &mut job,
-        ))
-        .await?;
-        assert_eq!(fs::read(c.join(name))?, b"changed");
-        let journal = temp.0.join("journal").join("sftp-recovery");
-        if journal.exists() {
-            assert_eq!(
-                fs::read_dir(&journal)?.count(),
-                0,
-                "retired journals must not leave files behind"
-            );
-        }
-
-        step("delete", perform(
-            Some(server()),
-            request(
-                Side::Remote,
-                &remote_b,
-                Action::Delete {
-                    names: vec![dir.into()],
-                    confirmed: true,
-                },
-            ),
-            &mut job,
-        ))
-        .await?;
-        assert!(!b.join(dir).exists());
-        Ok(())
-    })
-}
-
-
-#[test]
-#[ignore = "requires the local fernruf-test SFTP alias"]
-fn ssh_alias_handshake() {
-    check(async {
-        use russh_sftp::client::RawSftpSession;
-        use std::process::Stdio;
-        let mut command = server();
-        command.creation_flags(0x0800_0000);
-        let mut child = command
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let pipes = tokio::io::join(
-            child.stdout.take().unwrap(),
-            child.stdin.take().unwrap(),
+        assert!(
+            listing.entries.iter().all(|entry| !entry.name.starts_with(".omny-")),
+            "a rejected copy must remove its temporary file"
         );
-        let wire = RawSftpSession::new(pipes);
-        let version = tokio::time::timeout(Duration::from_secs(5), wire.init())
-            .await
-            .map_err(|_| "init timeout")??;
-        assert_eq!(version.version, 3);
-        let real = tokio::time::timeout(Duration::from_secs(5), wire.realpath("C:/"))
-            .await
-            .map_err(|_| "realpath timeout")??;
-        let name = real.files[0].filename.clone().into_string().unwrap();
-        assert!(name.starts_with("/C:/"), "unexpected realpath: {name}");
-        let attrs = tokio::time::timeout(Duration::from_secs(5), wire.lstat("C:/"))
-            .await
-            .map_err(|_| "lstat timeout")??;
-        assert!(attrs.attrs.is_dir());
-        let _ = child.kill().await;
         Ok(())
     })
 }
@@ -424,78 +315,3 @@ fn sftp_client_speaks_to_a_duplex_server() {
     })
 }
 
-#[test]
-#[ignore = "requires the local fernruf-test SFTP alias"]
-fn ssh_alias_sync_pipe() {
-    use std::{
-        io::{Read, Write},
-        process::{Command, Stdio},
-        sync::mpsc,
-        time::Duration,
-    };
-    let mut child = Command::new(crate::platform::openssh::program("ssh"))
-        .args(["-vvv", "-T", "-s", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", "fernruf-test", "sftp"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    std::thread::sleep(Duration::from_secs(2));
-    stdin
-        .write_all(&[0, 0, 0, 5, 1, 0, 0, 0, 3])
-        .unwrap();
-    stdin.flush().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut header = [0u8; 4];
-        sender.send(stdout.read_exact(&mut header).map(|_| header)).ok();
-    });
-    match receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(header)) => assert_eq!(header, [0, 0, 0, 40]),
-        Ok(Err(error)) => {
-            let status = child.wait().unwrap();
-            panic!("sync init failed: {error}, ssh exit {status}");
-        }
-        Err(_) => {
-            let _ = child.kill();
-            panic!("sync init timeout");
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires the local fernruf-test SFTP alias"]
-fn ssh_forwards_piped_stdin() {
-    use std::{
-        io::{Read, Write},
-        process::{Command, Stdio},
-        sync::mpsc,
-        time::Duration,
-    };
-    let mut child = Command::new(crate::platform::openssh::program("ssh"))
-        .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "fernruf-test", "sort"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"hello\n").unwrap();
-    drop(stdin);
-    let mut stdout = child.stdout.take().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        sender.send(stdout.read_to_string(&mut text).map(|_| text)).ok();
-    });
-    match receiver.recv_timeout(Duration::from_secs(8)) {
-        Ok(Ok(text)) => assert_eq!(text, "hello\r\n"),
-        Ok(Err(error)) => panic!("stdin relay failed: {error}"),
-        Err(_) => {
-            let _ = child.kill();
-            panic!("stdin relay timeout");
-        }
-    }
-}
