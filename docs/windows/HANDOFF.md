@@ -15,7 +15,13 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 ignored, `node --test` 117/117, `npm run check` без ошибок; macOS
 `cargo check --lib` и Unix-SFTP 11/11 чисты. Остаются `sync`, `applock`,
 FR-011/FR-012, NSIS и пересборка exe. Актуальный статус и история —
-`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–21. Push, tag,
+`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–22.
+
+Добавлено 13.12, вечер: причина регрессии SSH 0.8.5 установлена и
+исправлена (`49410ca`: пропуск операций стал разделяемым, как на Unix);
+добавлен изолированный профиль `FERNRUF_DATA_DIR` (`5a07729`); собран
+`.build\glm\Fernruf.exe`. Успешное подключение в интерфейсе не
+подтверждено, паритет с 0.8.6 RC не начат — `WORKLOG.md`, §22. Push, tag,
 release и GitHub Actions не выполнялись; `main` и macOS-worktree не
 изменялись.
 

@@ -225,6 +225,35 @@ OpenSSH server; it asserts that such a server is rejected by the `0600`
 gate. The rest of the SFTP local backend runs without a server. Run the full
 Rust suite before packaging.
 
+### Isolated profile
+
+A run in the account profile keeps the database, window state, the SFTP
+journal and the webview data under `C:\Users\<account>\AppData`. An
+isolated profile puts them on another volume. It needs NTFS: the data root
+gets the private DACL and is refused without one.
+
+```bat
+set "USERPROFILE=E:\Development\Fernruf\glm\profile"
+set "HOME=%USERPROFILE%"
+set "FERNRUF_DATA_DIR=E:\Development\Fernruf\glm\data"
+set "TEMP=E:\Development\Fernruf\tmp"
+set "TMP=%TEMP%"
+Fernruf.exe
+```
+
+`USERPROFILE` is the home of OpenSSH: put the test `config` and
+`known_hosts` into `%USERPROFILE%\.ssh`. The webview keeps its data in
+`%FERNRUF_DATA_DIR%\webview`. Without `FERNRUF_DATA_DIR` nothing changes.
+
+The operation lease (`backup::transaction::access`) is shared on Windows as
+on Unix. Its tests need NTFS:
+
+```bat
+cargo test --lib backup::transaction::tests -- --test-threads=1
+```
+
+Expected: 3 passed.
+
 Current Windows blockers:
 
 - `sync` is still `#[cfg(unix)]` in `lib.rs`; its commands are absent from
