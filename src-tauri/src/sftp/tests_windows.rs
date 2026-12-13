@@ -338,3 +338,34 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
         Ok(())
     })
 }
+
+#[test]
+fn native_sftp_server_handshake() {
+    check(async {
+        use russh_sftp::client::RawSftpSession;
+        use std::process::Stdio;
+        let mut command = server();
+        let mut child = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let pipes = tokio::io::join(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+        );
+        let wire = RawSftpSession::new(pipes);
+        let version = tokio::time::timeout(Duration::from_secs(5), wire.init()).await??;
+        assert_eq!(version.version, 3);
+        let real = tokio::time::timeout(
+            Duration::from_secs(5),
+            wire.realpath("C:/Windows"),
+        )
+        .await??;
+        assert_eq!(real.files.len(), 1);
+        assert!(real.files[0].filename.as_str().starts_with("/C:/"));
+        let _ = child.kill().await;
+        Ok(())
+    })
+}
