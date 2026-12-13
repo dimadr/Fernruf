@@ -14,8 +14,30 @@ export function ordered(entries: Entry[], hidden: boolean, key: Sort, descending
     return (cmp || a.name.localeCompare(b.name)) * (descending ? -1 : 1);
   });
 }
-export function parent(path: string) { return path.slice(0, path.lastIndexOf('/')) || '/'; }
-export function join(path: string, name: string) { return (path === '/' ? '' : path) + '/' + name; }
+// The local side uses native separators on Windows, the remote side always
+// uses `/`. Only a drive path or a UNC path is a Windows path; a remote Unix
+// path always starts with `/`, even when a filename contains a backslash.
+function separator(path: string) {
+  if (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) {
+    return path.lastIndexOf('\\') >= path.lastIndexOf('/') ? '\\' : '/';
+  }
+  return '/';
+}
+export function parent(path: string) {
+  const sep = separator(path);
+  if (path === sep) return sep;
+  if (/^[A-Za-z]:$/.test(path)) return path + sep;
+  if (sep === '\\' && /^\\\\[^\\]+\\[^\\]+$/.test(path)) return path;
+  const cut = path.lastIndexOf(sep);
+  if (cut < 0) return path;
+  if (cut === 0) return sep;
+  const up = path.slice(0, cut);
+  return /^[A-Za-z]:$/.test(up) ? up + sep : up;
+}
+export function join(path: string, name: string) {
+  const sep = separator(path);
+  return path.replace(/[\\/]+$/, '') + sep + name;
+}
 // Подписи единиц можно передать на языке интерфейса; по умолчанию — русские.
 export function bytes(n: number | null, units: readonly string[] = ['Б','КиБ','МиБ','ГиБ','ТиБ']) {
   if (n === null) return '—';

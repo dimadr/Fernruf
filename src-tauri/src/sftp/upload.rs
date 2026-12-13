@@ -60,9 +60,24 @@ fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
         security_framework::passwords::get_generic_password(SERVICE, id)?,
     ))
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(windows, not(test)))]
+fn keep_key(id: &str, key: &[u8]) -> Result<()> {
+    crate::platform::windows::credentials::store(&format!("{SERVICE}/{id}"), key)?;
+    Ok(())
+}
+#[cfg(all(windows, not(test)))]
+fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
+    crate::platform::windows::credentials::load(&format!("{SERVICE}/{id}"))?
+        .ok_or_else(|| "Ключ восстановления SFTP не найден".into())
+}
+#[cfg(all(windows, not(test)))]
+fn forget_key(id: &str) -> Result<()> {
+    crate::platform::windows::credentials::delete(&format!("{SERVICE}/{id}"))?;
+    Ok(())
+}
+#[cfg(all(not(target_os = "macos"), not(windows), not(test)))]
 fn load_key(_: &str) -> Result<Zeroizing<Vec<u8>>> {
-    Err("Recovery requires Keychain".into())
+    Err("Recovery requires a platform secret store".into())
 }
 
 #[cfg(test)]
@@ -70,11 +85,11 @@ fn forget_key(id: &str) -> Result<()> {
     keys().lock().unwrap().remove(id);
     Ok(())
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(not(target_os = "macos"), not(windows), not(test)))]
 fn keep_key(_: &str, _: &[u8]) -> Result<()> {
     Err("Недоступно защищённое хранилище ключа отката".into())
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(not(target_os = "macos"), not(windows), not(test)))]
 fn forget_key(_: &str) -> Result<()> {
     Ok(())
 }
@@ -251,11 +266,21 @@ impl Journal {
         self.save("receipt", &serde_json::to_vec(receipt)?)
     }
     fn retire(self) -> Result<()> {
-        for name in ["next", "original", "receipt"] {
-            self.dir.discard(name, false)?;
+        let Self { root, dir, id, key } = self;
+        drop(key);
+        // Windows keeps the lock file undeletable while the byte-range lock
+        // handle is open, so release it before removing the journal files.
+        // On Unix `unlock` is a no-op and `flock` closes with the handle.
+        dir.unlock();
+        for name in ["next", "original", "receipt", "lock"] {
+            dir.discard(name, false)?;
         }
-        self.root.discard(&self.id, true)?;
-        forget_key(&self.id)
+        // Windows cannot remove a directory while its lock handle is open.
+        // Closing first is harmless on Unix, where unlink of an open directory
+        // is already forbidden.
+        drop(dir);
+        root.discard(&id, true)?;
+        forget_key(&id)
     }
 }
 

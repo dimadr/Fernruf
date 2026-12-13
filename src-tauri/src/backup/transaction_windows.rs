@@ -1,9 +1,34 @@
-//! Windows side of the restore gate. The journaled exchange itself is Unix-only;
-//! on Windows the private restore root still serializes SSH operations across
-//! instances and keeps the same on-disk name so a future journal can reuse it.
+//! Windows side of the restore gate and the private directory API used by the
+//! SFTP recovery journal.
+//!
+//! The Unix transaction journal uses `openat`/`renameat` with owned directory
+//! descriptors. Windows has no descriptor-relative API in Win32, so the same
+//! guarantees are expressed with native objects:
+//!
+//! - every directory handle is opened without `FILE_SHARE_DELETE`, which pins
+//!   the name: while the handle is open the directory cannot be renamed or
+//!   removed, so a path built from it cannot be redirected to another object;
+//!   the journal's exclusive lock is a byte-range lock in a private `lock`
+//!   file because Windows has no `flock` for directory handles;
+//! - children are opened with `FILE_FLAG_OPEN_REPARSE_POINT` and rejected when
+//!   they are reparse points, so a symlink or junction is never followed;
+//! - private directories and files use a protected DACL for the current token
+//!   user and are re-verified before use ([`file::verify_private`]);
+//! - publication uses `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, whose
+//!   existence check and directory-entry move are a single kernel operation.
+//!
+//! The journal exchange itself is Unix-only; Windows restore import stays
+//! staged with a version recheck before commit. The private lock still
+//! serializes SSH operations across instances.
+
 use super::home;
 use crate::platform::windows::file;
-use std::fs::File;
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub(crate) struct Access {
     _lock: File,
@@ -23,6 +48,138 @@ pub(crate) fn access() -> Result<Access, String> {
 
 pub(crate) fn pending() -> Result<bool, String> {
     Ok(false)
+}
+
+/// A directory held open for the lifetime of the value. The handle carries no
+/// data access: it anchors the name, and [`Self::lock`] can add a stricter
+/// share-mode lock on top.
+pub(crate) struct Dir {
+    path: PathBuf,
+    handle: File,
+    lock: Mutex<Option<File>>,
+}
+
+impl Dir {
+    pub(crate) fn home(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            handle: file::open_directory(path)?,
+            lock: Mutex::new(None),
+        })
+    }
+
+    fn child(&self, name: &str) -> io::Result<PathBuf> {
+        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+            return Err(io::Error::other("Invalid restore component"));
+        }
+        Ok(self.path.join(name))
+    }
+
+    pub(crate) fn dir(&self, name: &str) -> io::Result<Self> {
+        let path = self.child(name)?;
+        Ok(Self {
+            handle: file::open_directory(&path)?,
+            path,
+            lock: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn mkdir(&self, name: &str) -> io::Result<()> {
+        file::create_private_dir(&self.child(name)?)
+    }
+
+    pub(crate) fn ensure(&self, name: &str) -> io::Result<Self> {
+        let path = self.child(name)?;
+        file::create_private_dir(&path)?;
+        let dir = Self {
+            handle: file::open_directory(&path)?,
+            path,
+            lock: Mutex::new(None),
+        };
+        dir.private()?;
+        Ok(dir)
+    }
+
+    pub(crate) fn private(&self) -> io::Result<()> {
+        file::verify_private_dir(&self.handle)
+    }
+
+    /// Takes the journal's exclusive byte-range lock.
+    ///
+    /// Win32 cannot `flock` a directory handle, so the lock lives in a private
+    /// `lock` file inside the directory. The directory handle still pins the
+    /// name, and `retire` removes the lock file before the directory itself.
+    pub(crate) fn lock(&self, exclusive: bool) -> io::Result<()> {
+        if !exclusive {
+            return Err(io::Error::other("Shared directory locks are unsupported"));
+        }
+        let mut slot = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Ok(());
+        }
+        let file = file::private_file(&self.path.join("lock"), true)?;
+        *slot = Some(file::lock_exclusive_nonblock(file)?);
+        Ok(())
+    }
+
+    /// Closes the journal lock handle so the lock file can be removed.
+    pub(crate) fn unlock(&self) {
+        let mut slot = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.take();
+    }
+
+    pub(crate) fn file(&self, name: &str) -> io::Result<File> {
+        let file = file::private_file(&self.child(name)?, false)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Restore requires a regular file"));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn write(&self, name: &str, bytes: &[u8], _mode: u32) -> io::Result<()> {
+        let mut file = file::private_file_new(&self.child(name)?)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    pub(crate) fn replace_private(&self, from: &str, to: &str) -> io::Result<()> {
+        let from = self.child(from)?;
+        let to = self.child(to)?;
+        match file::is_reparse_point(&to) {
+            Ok(true) => return Err(io::Error::other("Restore destination is a reparse point")),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        file::replace_file(&from, &to)
+    }
+
+    pub(crate) fn discard(&self, name: &str, dir: bool) -> io::Result<()> {
+        let path = self.child(name)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if file::is_reparse_point(&path)? {
+                    return Err(io::Error::other("Refusing to discard a reparse point"));
+                }
+                if metadata.is_dir() != dir {
+                    return Err(io::Error::other("Restore entry has an unexpected type"));
+                }
+                if dir {
+                    fs::remove_dir(&path)
+                } else {
+                    fs::remove_file(&path)
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Windows restores are staged and rolled back inside one call, so no journal

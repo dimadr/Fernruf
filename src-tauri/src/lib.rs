@@ -9,7 +9,6 @@ mod local;
 mod metrics;
 mod platform;
 mod process_group;
-#[cfg(unix)]
 mod sftp;
 mod ssh_config;
 #[cfg(unix)]
@@ -86,7 +85,6 @@ fn check_pending_restore(app: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
-    #[cfg(unix)]
     let builder = builder.manage(sftp::Manager::default());
     builder
         .setup(|app| {
@@ -136,11 +134,8 @@ pub fn run() {
             applock::applock_disable,
             applock::applock_lock,
             ssh_probe,
-            #[cfg(unix)]
             sftp::sftp_open,
-            #[cfg(unix)]
             sftp::sftp_run,
-            #[cfg(unix)]
             sftp::sftp_control,
             auth::ssh_unlock_keys,
             auth::ssh_unlock,

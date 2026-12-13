@@ -1,6 +1,8 @@
 mod filesystem;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_windows;
 mod transfer;
 mod upload;
 
@@ -136,7 +138,7 @@ pub(crate) fn subsystem_command(host: &str, evaluate: bool) -> Result<Command> {
     if !crate::ssh_runner::valid_alias(host) {
         return Err("Invalid SSH alias".into());
     }
-    let mut c = Command::new("/usr/bin/ssh");
+    let mut c = Command::new(crate::platform::openssh::program("ssh"));
     if evaluate { c.arg("-G"); }
     c.args([
         "-T",
@@ -181,8 +183,11 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
     let mut stderr_task = None;
     let mut wire = None;
     if let Some(mut c) = command {
+        #[cfg(unix)]
+        c.process_group(0);
+        #[cfg(windows)]
+        c.creation_flags(0x0800_0000);
         let mut p = c
-            .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

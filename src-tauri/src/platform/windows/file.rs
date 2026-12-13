@@ -124,6 +124,75 @@ pub fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Opens a directory as a name anchor for path-based child operations.
+///
+/// Delete sharing is deliberately omitted: while this handle is open the
+/// directory cannot be renamed or removed, so paths built from it cannot be
+/// redirected to another directory by replacing an ancestor. The handle grants
+/// no data access; it only pins the name and proves the object is a real
+/// directory, not a reparse point.
+pub fn open_directory(path: &Path) -> io::Result<File> {
+    let label = path.display().to_string();
+    let path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| {
+        let error = win_error("CreateFileW(directory)", error);
+        io::Error::new(error.kind(), format!("{error} [{label}]"))
+    })?;
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("directory is a reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(unsafe_file("not a directory"));
+    }
+    Ok(file)
+}
+
+/// Re-verifies that an open file still has the private properties required for
+/// Fernruf data: regular file, no reparse point, one link, current user and a
+/// protected DACL for that user.
+pub fn verify_private(file: &File) -> io::Result<()> {
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return Err(unsafe_file("not a regular file"));
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(unsafe_file("hard link count is not one"));
+    }
+    let user = CurrentUser::new()?;
+    let acl = AclStorage::private_for(user.sid(), false)?;
+    ensure_private_security(HANDLE(file.as_raw_handle()), &user, &acl, false)
+}
+
+/// Directory counterpart of [`verify_private`].
+pub fn verify_private_dir(file: &File) -> io::Result<()> {
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("directory is a reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(unsafe_file("not a directory"));
+    }
+    let user = CurrentUser::new()?;
+    let acl = AclStorage::private_for(user.sid(), true)?;
+    ensure_private_security(HANDLE(file.as_raw_handle()), &user, &acl, true)
+}
+
 /// Reports whether the path itself is a reparse point (symlink, junction or
 /// another tagged reparse). `std`'s `is_symlink` only recognises symlinks.
 pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
@@ -333,6 +402,17 @@ pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
         )
     }
     .map_err(|error| win_error("MoveFileExW", error))
+}
+
+/// Moves a directory entry without replacing an existing destination.
+/// `MoveFileExW` without flags fails with `ERROR_ALREADY_EXISTS`, which is the
+/// Windows counterpart of `renameat` without `RENAME_EXCHANGE`/`RENAME_NOREPLACE`
+/// semantics: the check and the move are one kernel operation.
+pub(crate) fn replace_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    let from = wide(from);
+    let to = wide(to);
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH) }
+        .map_err(|error| win_error("MoveFileExW(exclusive)", error))
 }
 
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {

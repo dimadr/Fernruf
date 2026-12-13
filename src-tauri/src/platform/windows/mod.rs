@@ -11,6 +11,7 @@
 //! tested.
 
 pub mod conpty;
+pub mod credentials;
 pub mod file;
 
 /// A GUI process owns no console. Without `CREATE_NO_WINDOW`, every synchronous

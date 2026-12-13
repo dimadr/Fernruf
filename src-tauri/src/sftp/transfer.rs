@@ -69,7 +69,7 @@ impl Job {
         }
         self.ticket += 1;
         (self.notify)(Update::Overwrite {
-            path: child_path(target.path(), name),
+            path: target.child(name),
             ticket: self.ticket,
         })?;
         while let Some((ticket, yes)) = tokio::select! {
@@ -120,11 +120,17 @@ impl Job {
         Ok(())
     }
     async fn copy_file(&mut self, src: &Directory, dst: &Directory, name: &str) -> Result<()> {
+        #[cfg(unix)]
         let local_original = match dst {
             Directory::Local { .. } if dst.stat(name).await?.is_some() => {
                 let old = dst.local_file(name, false)?.metadata()?;
                 Some(old)
             }
+            _ => None,
+        };
+        #[cfg(windows)]
+        let local_original = match dst {
+            Directory::Local { .. } if dst.stat(name).await?.is_some() => dst.local_stamp(name)?,
             _ => None,
         };
         let confirmed = self.replace(dst, name).await?;
@@ -138,8 +144,7 @@ impl Job {
                     size, existing, self).await;
             }
         }
-        let mut random = [0u8; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let random = crate::sync::crypto::random::<16>()?;
         let temp = format!(".omny-{:032x}.part", u128::from_ne_bytes(random));
         let mut flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
         if replace && matches!(dst, Directory::Remote { .. }) { flags |= OpenFlags::READ; }
@@ -178,7 +183,7 @@ impl Job {
             done += n as u64;
             if self.last_update.elapsed() >= Duration::from_millis(150) {
                 (self.notify)(Update::Progress {
-                    path: child_path(src.path(), name),
+                    path: src.child(name),
                     done,
                     total: size,
                     speed: (done as f64 / start.elapsed().as_secs_f64().max(0.001)) as u64,
@@ -202,6 +207,17 @@ impl Job {
             output.close(false).await?;
             return Ok(());
         }
+        #[cfg(windows)]
+        let incoming = match &output {
+            Stream::Local(file) => {
+                // Windows may defer the last-write timestamp update until the
+                // data is flushed; stamp the file after the flush.
+                file.sync_all()?;
+                Some(Directory::file_stamp(file)?)
+            }
+            _ => None,
+        };
+        #[cfg(unix)]
         let incoming = match &output {
             Stream::Local(file) => Some(file.metadata()?),
             _ => None,
@@ -213,7 +229,12 @@ impl Job {
                 self.partial = None;
                 replace_local(fd, &temp, name, old, new)?;
             } else { return Err("Безопасная замена недоступна".into()); }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            if let (Some(old), Some(new)) = (local_original, incoming) {
+                self.partial = None;
+                dst.local_replace(&temp, name, &old, &new)?;
+            } else { return Err("Безопасная замена недоступна".into()); }
+            #[cfg(not(any(target_os = "macos", windows)))]
             return Err("Безопасная замена недоступна".into());
         } else {
             dst.rename(&temp, name, false).await?;
@@ -299,14 +320,24 @@ impl Stream {
     async fn ensure_private(&self) -> Result<()> {
         let mode = match self {
             Self::Local(file) => {
-                use std::os::unix::fs::MetadataExt;
-                let attrs = file.metadata()?;
-                if attrs.uid() != unsafe { nix::libc::geteuid() } {
-                    return Err("Неожиданный владелец временного файла".into());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let attrs = file.metadata()?;
+                    if attrs.uid() != unsafe { nix::libc::geteuid() } {
+                        return Err("Неожиданный владелец временного файла".into());
+                    }
+                    #[cfg(target_os = "macos")]
+                    require_private_acl(file)?;
+                    attrs.mode()
                 }
-                #[cfg(target_os = "macos")]
-                require_private_acl(file)?;
-                attrs.mode()
+                // `private_file_new` created the temporary file with a
+                // protected current-user DACL; re-verify it on the open handle.
+                #[cfg(windows)]
+                {
+                    crate::platform::windows::file::verify_private(file)?;
+                    0o600
+                }
             }
             Self::Remote(server, handle) => {
                 let attrs = server.wire.fstat(handle).await?.attrs;

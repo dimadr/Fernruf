@@ -98,6 +98,9 @@ impl Dir {
         status(unsafe { libc::flock(self.0.as_raw_fd(), op | libc::LOCK_NB) })
             .map_err(|e| error(format!("Restore directory lock: {e}")))
     }
+    /// Windows releases a separate lock-file handle before retiring a journal.
+    /// On Unix the lock lives on the directory descriptor and closes with it.
+    pub fn unlock(&self) {}
     pub fn id(&self) -> Result<(u64, u64)> {
         let m = self.0.metadata()?;
         Ok((m.dev(), m.ino()))

@@ -28,11 +28,9 @@ impl Lifecycle {
 // locks below are held during filesystem, network or process work.
 fn revoke(app: &AppHandle, closing: bool) {
     crate::ssh_runner::stop_requests(closing);
+    app.state::<crate::sftp::Manager>().invalidate(closing);
     #[cfg(unix)]
-    {
-        app.state::<crate::sftp::Manager>().invalidate(closing);
-        app.state::<crate::sync::Service>().invalidate(closing);
-    }
+    app.state::<crate::sync::Service>().invalidate(closing);
     app.state::<crate::backup::Backup>().invalidate(closing);
     app.state::<crate::terminal::TerminalState>()
         .revoke_document(closing);
@@ -63,10 +61,11 @@ async fn drain(app: &AppHandle) {
         app.state::<crate::backup::Backup>().inner().drain(),
     );
     #[cfg(not(unix))]
-    {
-        crate::ssh_runner::drain().await;
-        app.state::<crate::backup::Backup>().inner().drain().await;
-    }
+    tokio::join!(
+        crate::ssh_runner::drain(),
+        app.state::<crate::sftp::Manager>().inner().drain(),
+        app.state::<crate::backup::Backup>().inner().drain(),
+    );
 }
 
 pub fn run_event(app: &AppHandle, event: tauri::RunEvent) {
