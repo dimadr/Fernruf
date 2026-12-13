@@ -387,3 +387,70 @@ fn ssh_alias_handshake() {
         Ok(())
     })
 }
+
+#[test]
+fn sftp_client_speaks_to_a_duplex_server() {
+    check(async {
+        use russh_sftp::client::RawSftpSession;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(1024);
+        let wire = RawSftpSession::new(client);
+        let reply = async {
+            let mut header = [0u8; 4];
+            server.read_exact(&mut header).await?;
+            let size = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; size];
+            server.read_exact(&mut body).await?;
+            assert_eq!(body[0], 1, "INIT");
+            server
+                .write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3])
+                .await?;
+            Ok::<_, std::io::Error>(())
+        };
+        let (version, reply) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), wire.init()),
+            reply
+        );
+        reply?;
+        let version = version.map_err(|_| "duplex init timeout")??;
+        assert_eq!(version.version, 3);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires the local fernruf-test SFTP alias"]
+fn ssh_alias_sync_pipe() {
+    use std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+    let mut child = Command::new(crate::platform::openssh::program("ssh"))
+        .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "fernruf-test", "sftp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdin
+        .write_all(&[0, 0, 0, 5, 1, 0, 0, 0, 3])
+        .unwrap();
+    stdin.flush().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut header = [0u8; 4];
+        sender.send(stdout.read_exact(&mut header).map(|_| header)).ok();
+    });
+    match receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(header)) => assert_eq!(header, [0, 0, 0, 40]),
+        Ok(Err(error)) => panic!("sync init failed: {error}"),
+        Err(_) => {
+            let _ = child.kill();
+            panic!("sync init timeout");
+        }
+    }
+}
