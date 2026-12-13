@@ -56,7 +56,11 @@ impl Job {
         Ok(())
     }
     pub async fn replace(&mut self, target: &Directory, name: &str) -> Result<Option<Entry>> {
-        let Some(existing) = target.stat(name).await? else {
+        let Some(existing) = target
+            .stat(name)
+            .await
+            .map_err(|error| format!("Проверка назначения {name}: {error}"))?
+        else {
             return Ok(None);
         };
         if existing.kind != Kind::File {
@@ -94,18 +98,32 @@ impl Job {
         depth: usize,
     ) -> Result<()> {
         self.visit(depth)?;
-        let item = src.stat(name).await?.ok_or("Источник исчез")?;
+        let item = src
+            .stat(name)
+            .await
+            .map_err(|error| format!("Проверка источника {name}: {error}"))?
+            .ok_or("Источник исчез")?;
         match item.kind {
             Kind::Directory => {
-                match dst.stat(name).await? {
-                    None => dst.mkdir(name).await?,
+                match dst
+                    .stat(name)
+                    .await
+                    .map_err(|error| format!("Проверка назначения {name}: {error}"))?
+                {
+                    None => dst
+                        .mkdir(name)
+                        .await
+                        .map_err(|error| format!("Создание каталога {name}: {error}"))?,
                     Some(e) if e.kind == Kind::Directory => {}
                     Some(_) => {
                         return Err(format!("Назначение не является каталогом: {name}").into());
                     }
                 }
                 let source = src.descend(name).await?;
-                let dest = dst.descend(name).await?;
+                let dest = dst
+                    .descend(name)
+                    .await
+                    .map_err(|error| format!("Вход в каталог {name}: {error}"))?;
                 for entry in source.entries().await? {
                     Box::pin(self.copy(&source, &dest, &entry.name, depth + 1)).await?;
                 }
@@ -135,7 +153,9 @@ impl Job {
         };
         let confirmed = self.replace(dst, name).await?;
         let replace = confirmed.is_some();
-        let mut input = Stream::open(src, name, OpenFlags::READ).await?;
+        let mut input = Stream::open(src, name, OpenFlags::READ)
+            .await
+            .map_err(|error| format!("Открытие источника {name}: {error}"))?;
         let size = input.size().await?;
         if let (Directory::Remote { path, server }, Some(existing)) = (dst, confirmed.as_ref()) {
             if !server.copy_data {
@@ -148,9 +168,14 @@ impl Job {
         let temp = format!(".omny-{:032x}.part", u128::from_ne_bytes(random));
         let mut flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
         if replace && matches!(dst, Directory::Remote { .. }) { flags |= OpenFlags::READ; }
-        let mut output = Stream::open(dst, &temp, flags).await?;
+        let mut output = Stream::open(dst, &temp, flags)
+            .await
+            .map_err(|error| format!("Создание временного файла {name}: {error}"))?;
         self.partial = Some((dst.clone(), temp.clone()));
-        output.ensure_private().await?;
+        output
+            .ensure_private()
+            .await
+            .map_err(|error| format!("Проверка временного файла {name}: {error}"))?;
         if let (Directory::Remote { path, server }, Some(existing)) = (dst, confirmed.as_ref()) {
             // An unlinked staging handle survives long enough for copy-data,
             // but no uploaded bytes remain under a temporary name after a crash.
@@ -179,7 +204,10 @@ impl Job {
                 return Err("Размер источника изменился".into());
             }
             if let Some(hash) = &mut digest { hash.update(&buf[..n]); }
-            output.write(done, &buf[..n]).await?;
+            output
+                .write(done, &buf[..n])
+                .await
+                .map_err(|error| format!("Запись {name} на смещении {done}: {error}"))?;
             done += n as u64;
             if self.last_update.elapsed() >= Duration::from_millis(150) {
                 (self.notify)(Update::Progress {
@@ -237,7 +265,9 @@ impl Job {
             #[cfg(not(any(target_os = "macos", windows)))]
             return Err("Безопасная замена недоступна".into());
         } else {
-            dst.rename(&temp, name, false).await?;
+            dst.rename(&temp, name, false)
+                .await
+                .map_err(|error| format!("Публикация {name}: {error}"))?;
         }
         self.partial = None;
         Ok(())
