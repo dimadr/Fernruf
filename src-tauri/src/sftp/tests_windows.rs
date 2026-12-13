@@ -209,6 +209,13 @@ fn harness(data_dir: PathBuf) -> (Job, watch::Sender<bool>) {
     (job, stop)
 }
 
+async fn step<T>(
+    label: &str,
+    future: impl Future<Output = super::Result<T>>,
+) -> super::Result<T> {
+    future.await.map_err(|error| format!("{label}: {error}").into())
+}
+
 fn request(side: Side, path: &str, action: Action) -> Request {
     Request {
         side,
@@ -242,7 +249,7 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
         let remote_b = b.to_str().unwrap().replace('\\', "/");
         let (mut job, _stop) = harness(temp.0.join("journal"));
 
-        perform(
+        step("copy out", perform(
             Some(server()),
             request(
                 Side::Local,
@@ -253,15 +260,15 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
                 },
             ),
             &mut job,
-        )
+        ))
         .await?;
 
         let remote_dir = format!("{remote_b}/{dir}");
-        let listing = perform(
+        let listing = step("list", perform(
             Some(server()),
             request(Side::Remote, &remote_dir, Action::List),
             &mut job,
-        )
+        ))
         .await?
         .unwrap();
         let entry = listing
@@ -271,7 +278,7 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
             .expect("copied file is listed");
         assert_eq!(entry.size, Some(data.len() as u64));
 
-        perform(
+        step("copy back", perform(
             Some(server()),
             request(
                 Side::Remote,
@@ -282,14 +289,14 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
                 },
             ),
             &mut job,
-        )
+        ))
         .await?;
         assert_eq!(fs::read(c.join(name))?, data);
 
         // Remote overwrite goes through the recovery journal and
         // `posix-rename`; the journal directory must be empty afterwards.
         fs::write(a.join(dir).join(name), b"changed")?;
-        perform(
+        step("overwrite out", perform(
             Some(server()),
             request(
                 Side::Local,
@@ -300,9 +307,9 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
                 },
             ),
             &mut job,
-        )
+        ))
         .await?;
-        perform(
+        step("overwrite back", perform(
             Some(server()),
             request(
                 Side::Remote,
@@ -313,7 +320,7 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
                 },
             ),
             &mut job,
-        )
+        ))
         .await?;
         assert_eq!(fs::read(c.join(name))?, b"changed");
         let journal = temp.0.join("journal").join("sftp-recovery");
@@ -325,7 +332,7 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
             );
         }
 
-        perform(
+        step("delete", perform(
             Some(server()),
             request(
                 Side::Remote,
@@ -336,7 +343,7 @@ fn real_sftp_server_round_trip_overwrite_and_delete() {
                 },
             ),
             &mut job,
-        )
+        ))
         .await?;
         assert!(!b.join(dir).exists());
         Ok(())
