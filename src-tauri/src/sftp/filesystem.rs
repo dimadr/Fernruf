@@ -81,9 +81,9 @@ impl Entry {
 
 #[derive(Clone)]
 pub struct Remote {
+    pub checked_rename: bool,
     pub copy_data: bool,
     pub wire: Arc<RawSftpSession>,
-    pub replace: bool,
 }
 
 pub(super) fn utf8_path(value: russh_sftp::protocol::SftpString) -> Result<String> {

@@ -109,7 +109,7 @@ impl Document {
 
 struct Session {
     #[cfg(unix)]
-    restore_lease: std::sync::OnceLock<crate::backup::transaction::Access>,
+    restore_lease: Arc<Mutex<Option<crate::backup::transaction::Access>>>,
     document: Option<Document>,
     #[cfg(unix)]
     // `MasterPty` is `Send` but not `Sync`; the mutex keeps `Session` shareable
@@ -128,6 +128,14 @@ struct Session {
 }
 
 impl Session {
+    #[cfg(unix)]
+    fn attach_lease(&self, access: crate::backup::transaction::Access) {
+        let mut slot = self.restore_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.finished.load(Ordering::Acquire) {
+            *slot = Some(access);
+        }
+    }
+
     /// Stops the process with signals only, so it is safe to call from any thread.
     fn signal(&self) {
         self.flow.close();
@@ -370,6 +378,7 @@ fn drain(reader: &mut Reader, limit: Duration) {
 /// Forwards PTY output to the WebView one acknowledged frame at a time and reaps the process.
 #[cfg(unix)]
 fn pump(
+    lease: Arc<Mutex<Option<crate::backup::transaction::Access>>>,
     id: u32,
     mut reader: Reader,
     flow: Arc<Flow>,
@@ -433,7 +442,11 @@ fn pump(
         .and_then(|mut slot| slot.take())
         .map_or(255, |mut child| stop(&mut child));
 
-    finished.store(true, Ordering::Release);
+    {
+        let mut slot = lease.lock().unwrap_or_else(|e| e.into_inner());
+        drop(slot.take());
+        finished.store(true, Ordering::Release);
+    }
     if !document.as_ref().is_some_and(Document::revoked) {
         let _ = channel.send(TerminalEvent::Exit { code });
     }
@@ -685,7 +698,11 @@ impl TerminalState {
     }
 
     fn full(&self) -> bool {
-        self.read().len() >= MAX_SESSIONS
+        self.read()
+            .values()
+            .filter(|s| !s.finished.load(Ordering::Acquire))
+            .count()
+            >= MAX_SESSIONS
     }
 
     /// Registers a started session. Finished ones are reaped here: their ids cannot be
@@ -710,16 +727,18 @@ impl TerminalState {
             .filter(|(_, s)| s.finished.load(Ordering::Acquire))
             .map(|(id, _)| *id)
             .collect();
-        drop(
-            done.into_iter()
-                .filter_map(|id| sessions.remove(&id)),
-        );
+        let retired: Vec<_> = done
+            .into_iter()
+            .filter_map(|id| sessions.remove(&id))
+            .collect();
         if sessions.len() >= MAX_SESSIONS {
             return Err(format!(
                 "Открыто слишком много сессий (максимум {MAX_SESSIONS})"
             ));
         }
         sessions.insert(id, session);
+        drop(sessions);
+        drop(retired);
         Ok(())
     }
 }
@@ -856,8 +875,9 @@ fn start(
     let child = Arc::new(Mutex::new(Some(child)));
     let finished = Arc::new(AtomicBool::new(false));
     let flow = Arc::new(Flow::default());
+    let lease = Arc::new(Mutex::new(None));
     let session = Arc::new(Session {
-        restore_lease: std::sync::OnceLock::new(),
+        restore_lease: lease.clone(),
         document: document.clone(),
         flow: flow.clone(),
         master: Mutex::new(master),
@@ -868,7 +888,7 @@ fn start(
 
     let worker = std::thread::Builder::new()
         .name("terminal-output".into())
-        .spawn(move || pump(id, reader, flow, child, finished, channel, document));
+        .spawn(move || pump(lease, id, reader, flow, child, finished, channel, document));
     if worker.is_err() {
         // Dropping the session stops its process without blocking.
         return Err("Cannot start the terminal output thread".to_string());
@@ -982,7 +1002,7 @@ pub async fn terminal_open(
                     drop(pair.slave);
                     let session = start(id, pair.master, child, channel, Some(document))?;
                     if let Some(lease) = lease {
-                        let _ = session.restore_lease.set(lease);
+                        session.attach_lease(lease);
                     }
                     Ok(session)
                 })

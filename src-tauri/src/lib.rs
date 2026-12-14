@@ -11,14 +11,7 @@ mod platform;
 mod process_group;
 mod sftp;
 mod ssh_config;
-#[cfg(unix)]
 mod sync;
-#[cfg(windows)]
-#[allow(dead_code)]
-mod sync {
-    pub(crate) mod crypto;
-    pub(crate) mod model;
-}
 use tauri::Manager;
 mod ssh_runner;
 mod terminal;
@@ -104,6 +97,24 @@ fn check_pending_restore(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(test)]
+mod astra_fault {
+    thread_local! {
+        static POINT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    }
+    pub fn arm(at: &'static str) {
+        POINT.set(at);
+    }
+    pub fn check(at: &str) -> std::io::Result<()> {
+        if POINT.get() == at {
+            POINT.set("");
+            Err(std::io::Error::from_raw_os_error(5))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
@@ -113,7 +124,6 @@ pub fn run() {
             let data_dir = platform::paths::data_dir(app.handle());
             app.manage(applock::AppLock::new(data_dir.as_deref())?);
             app.manage(history::History::new(data_dir.clone()));
-            #[cfg(unix)]
             app.manage(sync::Service::at(data_dir.clone()));
             app.manage(backup::Backup::default());
             app.manage(host_setup::Confirmations::default());
@@ -176,21 +186,16 @@ pub fn run() {
             metrics::ssh_metrics,
             history::history_series,
             history::history_set_retention,
-            #[cfg(unix)]
             sync::sync_status,
-            #[cfg(unix)]
             sync::sync_save_config,
-            #[cfg(unix)]
             sync::sync_forget_passphrase,
-            #[cfg(unix)]
             sync::sync_test_connection,
-            #[cfg(unix)]
             sync::sync_now,
-            #[cfg(unix)]
             sync::sync_resolve_conflict,
             backup::backup_export,
             backup::transaction::backup_reconcile,
             backup::backup_preview,
+            backup::backup_discard_preview,
             backup::backup_import,
             terminal::terminal_generation,
             terminal::terminal_ack,

@@ -270,17 +270,16 @@ impl Journal {
         drop(key);
         // Windows keeps the lock file undeletable while the byte-range lock
         // handle is open, so release it before removing the journal files.
-        // On Unix `unlock` is a no-op and `flock` closes with the handle.
         dir.unlock();
         for name in ["next", "original", "receipt", "lock"] {
             dir.discard(name, false)?;
         }
-        // Windows cannot remove a directory while its lock handle is open.
-        // Closing first is harmless on Unix, where unlink of an open directory
-        // is already forbidden.
+        // The atomic private rename records a verified outcome before key deletion.
+        // On restart the tombstone alone suffices to finish, even if the key is gone.
         drop(dir);
-        root.discard(&id, true)?;
-        forget_key(&id)
+        let done = format!("completed-{id}");
+        root.publish(&id, &done)?;
+        finish_local(&root, &done, &id)
     }
 }
 
@@ -289,7 +288,7 @@ pub(super) enum Source<'a> {
     Staged(&'a SftpHandle, [u8; 32]),
 }
 
-async fn attrs(s: &RawSftpSession, path: &str) -> Result<Option<FileAttributes>> {
+pub(super) async fn attrs(s: &RawSftpSession, path: &str) -> Result<Option<FileAttributes>> {
     match s.lstat(path).await {
         Ok(reply) => Ok(Some(reply.attrs)),
         Err(Error::Status(e)) if e.status_code == StatusCode::NoSuchFile => Ok(None),
@@ -617,4 +616,88 @@ pub(super) async fn recover(server: &Remote, parent: &str, folder: &str, job: &J
     }
     rollback(&server.wire, &child_path(parent, folder), &journal).await?;
     journal.retire()
+}
+
+fn finish_local(root: &Dir, slot: &str, id: &str) -> Result<()> {
+    forget_key(id)?;
+    let dir = root.dir(slot)?;
+    dir.private()?;
+    dir.lock(true)?;
+    // The tombstone is ours; release the byte-range lock before removing it.
+    dir.unlock();
+    for name in ["next", "original", "receipt", "lock"] {
+        dir.discard(name, false)?;
+    }
+    drop(dir);
+    root.discard(slot, true)?;
+    Ok(())
+}
+
+// Reconcile even if rmdir succeeded but the server acknowledgement never arrived.
+// No server writes. A missing directory by itself is never proof of publication.
+pub(super) async fn finalize(server: &Remote, parent: &str, job: &Job) -> Result<()> {
+    let path = job.data_dir.join(LOCAL);
+    let entries = match std::fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let root = Journal::root(job)?;
+    let mut pending = false;
+    for entry in entries {
+        job.check()?;
+        let name = entry?.file_name();
+        let Some(slot) = name.to_str() else { continue };
+        let id = slot.strip_prefix("completed-").unwrap_or(slot);
+        if !uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id) {
+            continue;
+        }
+        let result: Result<()> = async {
+            if id != slot {
+                let dir = root.dir(slot)?;
+                dir.private()?;
+                dir.lock(true)?;
+                dir.unlock();
+                drop(dir);
+                // Never retire a key if a live receipt of that ID still exists.
+                match root.dir(id) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err("Conflicting SFTP receipts".into()),
+                }
+                return finish_local(&root, slot, id);
+            }
+            let journal = Journal::open(job, id)?;
+            let receipt: Receipt = serde_json::from_slice(&journal.read("receipt", 65536)?)?;
+            if receipt.host != job.host || receipt.parent != parent {
+                return Ok(());
+            }
+            let wire = &server.wire;
+            if attrs(wire, &child_path(parent, &format!("{PREFIX}{id}")))
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let Phase::Publishing { size, ref digest } = receipt.phase else {
+                return Err("Missing transaction directory".into());
+            };
+            verify_public(
+                wire,
+                &child_path(parent, &receipt.name),
+                &receipt,
+                size,
+                digest,
+            )
+            .await?;
+            journal.retire()
+        }
+        .await;
+        if result.is_err() {
+            pending = true;
+        }
+    }
+    if pending {
+        return Err("Восстановление SFTP не завершено. Проверьте назначение и хранилище ключей.".into());
+    }
+    Ok(())
 }

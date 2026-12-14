@@ -162,6 +162,7 @@ pub(super) enum Verified {
 }
 
 pub(super) struct Pending {
+    document: ssh_runner::Document,
     candidate: Candidate,
     issued: Instant,
     epoch: u64,
@@ -179,6 +180,7 @@ impl Confirmations {
     pub(super) fn report(
         &self,
         checked: Verified,
+        document: &ssh_runner::Document,
         epoch: u64,
         now: Instant,
     ) -> Result<TestReport, Failure> {
@@ -187,8 +189,10 @@ impl Confirmations {
             Verified::Unknown(candidate) => candidate,
         };
         let mut pending = self.0.lock().map_err(|_| stale())?;
+        document.check().map_err(|_| stale())?;
         pending.retain(|_, entry| {
-            entry.epoch == epoch
+            entry.document.check().is_ok()
+                && entry.epoch == epoch
                 && now.saturating_duration_since(entry.issued) < TTL
                 && entry.candidate.route.alias != candidate.route.alias
         });
@@ -206,6 +210,7 @@ impl Confirmations {
         pending.insert(
             token,
             Pending {
+                document: document.clone(),
                 candidate,
                 issued: now,
                 epoch,
@@ -259,6 +264,7 @@ impl Confirmations {
 
 impl Pending {
     fn check(&self, epoch: u64, now: Instant) -> Result<(), Failure> {
+        self.document.check().map_err(|_| stale())?;
         if self.epoch != epoch || now.saturating_duration_since(self.issued) >= TTL {
             return Err(stale());
         }

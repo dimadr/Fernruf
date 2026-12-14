@@ -185,6 +185,19 @@ impl Dir {
         file::replace_file(&from, &to)
     }
 
+    pub(crate) fn publish(&self, from: &str, to: &str) -> io::Result<()> {
+        let from = self.child(from)?;
+        let to = self.child(to)?;
+        match fs::symlink_metadata(&from) {
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return Err(io::Error::other("Restore journal is missing")),
+        }
+        if file::is_reparse_point(&from)? {
+            return Err(io::Error::other("Restore journal is a reparse point"));
+        }
+        file::replace_exclusive(&from, &to)
+    }
+
     pub(crate) fn discard(&self, name: &str, dir: bool) -> io::Result<()> {
         let path = self.child(name)?;
         match fs::symlink_metadata(&path) {

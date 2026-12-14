@@ -3,7 +3,7 @@
 //! fresh names, the config is appended to after a backup, and a server key is written to
 //! `known_hosts` only after the user has seen and confirmed its fingerprint.
 use crate::{
-    applock::AppLock, local, platform::openssh::program, process_group::kill_owned, ssh_runner,
+    applock::AppLock, local, platform::openssh::program, ssh_runner,
 };
 #[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
@@ -16,13 +16,17 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
-    time::{Duration, Instant},
 };
+#[cfg(any(unix, test))]
+use std::thread;
 use tauri::State;
 
 const PROMPT_LIMIT: Duration = Duration::from_secs(30);
@@ -1074,11 +1078,8 @@ fn replace_config_checked(
         publish_config(config, &staging, original)
     })();
     let _ = fs::remove_file(staging);
-    if result.is_err() {
-        if let Some(copy) = &backup {
-            let _ = fs::remove_file(copy);
-        }
-    }
+    // A rename can succeed even when a following directory sync fails.
+    // Keep the snapshot on any ambiguous publication outcome.
     result?;
     // The configuration is already committed. A pruning failure must never
     // be reported as a failed write or remove the just-created recovery copy.
@@ -1236,20 +1237,24 @@ pub async fn ssh_host_test(
     verify_only: Option<bool>,
 ) -> Result<tofu::TestReport, Failure> {
     use tauri::Manager;
+    let document = ssh_runner::document().map_err(|e| Failure::new("closed", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         let lock = app.state::<AppLock>();
         let epoch = unlocked(&lock, Ok)?;
         let _access = restore_access()?;
         let ssh = tofu::OpenSsh::default();
         let checked = ssh.verify(&home()?, &alias)?;
+        document.check().map_err(|_| tofu::stale())?;
         let report = unlocked(&lock, |current| {
             if current != epoch {
                 return Err(tofu::stale());
             }
-            app.state::<Confirmations>().report(checked, epoch, Instant::now())
+            app.state::<Confirmations>()
+                .report(checked, &document, epoch, Instant::now())
         })?;
         if report.status == "ok" && verify_only != Some(true) {
             let result = ssh.test_connection(&alias)?;
+            document.check().map_err(|_| tofu::stale())?;
             return unlocked(&lock, |current| {
                 if current != epoch {
                     return Err(tofu::stale());
@@ -1257,6 +1262,7 @@ pub async fn ssh_host_test(
                 Ok(result)
             });
         }
+        document.check().map_err(|_| tofu::stale())?;
         Ok(report)
     })
     .await
@@ -1269,6 +1275,7 @@ pub async fn ssh_host_accept(
     confirmation: tofu::ConfirmationInput,
 ) -> Result<String, Failure> {
     use tauri::Manager;
+    let document = ssh_runner::document().map_err(|e| Failure::new("closed", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         let lock = app.state::<AppLock>();
         let confirmations = app.state::<Confirmations>();
@@ -1276,6 +1283,7 @@ pub async fn ssh_host_accept(
         let _access = restore_access()?;
         let original_home = home()?;
         let checked = tofu::OpenSsh::default().recheck(&original_home, &pending)?;
+        document.check().map_err(|_| tofu::stale())?;
         unlocked(&lock, |epoch| confirmations.commit(&original_home, pending, checked, epoch, Instant::now()))
             .map(|path| path.display().to_string())
     })

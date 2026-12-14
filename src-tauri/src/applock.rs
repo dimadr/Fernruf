@@ -90,10 +90,45 @@ impl RecordStore for PlatformStore {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 struct PlatformStore;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const CREDENTIAL_TARGET: &str = "com.dimadr.sshmanager.applock/pin";
+
+#[cfg(windows)]
+impl RecordStore for PlatformStore {
+    fn load(&self) -> Result<Option<Record>, String> {
+        let Some(bytes) = crate::platform::windows::credentials::load(CREDENTIAL_TARGET)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| "Данные App Lock в Credential Manager повреждены".to_string())
+    }
+
+    fn create(&self, record: &Record) -> Result<(), String> {
+        if self.load()?.is_some() {
+            return Err("PIN уже настроен".to_string());
+        }
+        let bytes = serde_json::to_vec(record).map_err(|_| "Не удалось подготовить данные PIN")?;
+        crate::platform::windows::credentials::store(CREDENTIAL_TARGET, &bytes)
+    }
+
+    fn save(&self, record: &Record) -> Result<(), String> {
+        let bytes = serde_json::to_vec(record).map_err(|_| "Не удалось подготовить данные PIN")?;
+        crate::platform::windows::credentials::store(CREDENTIAL_TARGET, &bytes)
+    }
+
+    fn delete(&self) -> Result<(), String> {
+        crate::platform::windows::credentials::delete(CREDENTIAL_TARGET)
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+struct PlatformStore;
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 impl RecordStore for PlatformStore {
     fn load(&self) -> Result<Option<Record>, String> {
         Ok(None)
@@ -102,7 +137,7 @@ impl RecordStore for PlatformStore {
         self.save(record)
     }
     fn save(&self, _: &Record) -> Result<(), String> {
-        Err("App Lock пока поддерживается только на macOS".into())
+        Err("App Lock пока поддерживается только на macOS и Windows".into())
     }
     fn delete(&self) -> Result<(), String> {
         Ok(())
@@ -524,24 +559,17 @@ impl AppLock {
 
     pub fn disable(&self, current_pin: &str, now: Instant) -> Result<LockStatus, String> {
         let _operation = self.credential_operation()?;
-        let (record, epoch) = self.verified_pin(current_pin, now)?;
+        let (_, epoch) = self.verified_pin(current_pin, now)?;
         self.check_epoch(epoch)?;
+        // A verified, epoch-checked request owns this mutation under credentials_gate.
+        // Deletion is the single durable commit. Locks arriving during the call
+        // revoke the old epoch but must never trigger a fallible compensating create.
         self.store.delete()?;
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.lock_epoch == epoch {
-                inner.credentials = Ok(None);
-                inner.mark_unlocked(now);
-                return Ok(inner.status(now, inner.biometric_available));
-            }
-        }
-        // A lock arrived while the authorized deletion was in flight. Restore
-        // the challenge and leave the current epoch locked.
-        self.store.create(&record)?;
         let mut inner = self.inner.lock().unwrap();
-        inner.credentials = Ok(Some(record));
+        inner.credentials = Ok(None);
         inner.retry_after = None;
-        Err("Приложение заблокировано".into())
+        inner.mark_unlocked(now);
+        Ok(inner.status(now, inner.biometric_available))
     }
 
     fn enter_lock(
@@ -862,7 +890,7 @@ pub async fn applock_lock(app: AppHandle) -> Result<LockStatus, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct MemoryStore(Mutex<Option<Record>>);
@@ -896,7 +924,17 @@ mod tests {
         }
     }
 
-    fn app() -> AppLock {
+    pub(crate) fn lock(app: &AppLock, source: usize) {
+        let at = Instant::now() + Duration::from_secs(1800);
+        app.enter_lock(
+            [LockSource::Manual, LockSource::System, LockSource::Idle][source],
+            at,
+            || {},
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn app() -> AppLock {
         AppLock::from_parts(
             Box::new(MemoryStore(Mutex::new(None))),
             Arc::new(NoBiometrics),

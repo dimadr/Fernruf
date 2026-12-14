@@ -1029,6 +1029,7 @@ pub struct ImportJournalEntry {
 
 #[derive(Debug, Serialize)]
 pub struct ImportResult {
+    pub cleanup_pending: bool,
     pub profiles: Vec<ProfileInput>,
     pub groups: Vec<GroupInput>,
     /// Favourites whose server is part of the imported selection.
@@ -1590,6 +1591,7 @@ fn import_inner(
         .cloned()
         .collect();
     Ok(ImportResult {
+        cleanup_pending: false,
         profiles: selected_profiles,
         groups: selected_groups,
         favourites,
@@ -1701,6 +1703,23 @@ impl Backup {
         drop(previous);
         self.check(generation)?;
         Ok(preview)
+    }
+
+    fn discard_preview(&self, token: &str) -> Result<(), String> {
+        let removed = {
+            let mut slot = self
+                .0
+                .pending
+                .lock()
+                .map_err(|_| "Состояние архива недоступно")?;
+            if slot.as_ref().is_some_and(|p| p.token == token) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+        Ok(())
     }
 
     fn take(&self, generation: u64, token: &str) -> Result<Pending, String> {
@@ -1841,6 +1860,16 @@ pub async fn backup_preview(
             read_preview(&home()?, &path, &passphrase)
         })
         .await
+}
+
+#[tauri::command]
+pub async fn backup_discard_preview(
+    state: State<'_, Backup>,
+    token: String,
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<(), String> {
+    lock.guard(Instant::now())?;
+    state.discard_preview(&token)
 }
 
 #[tauri::command]

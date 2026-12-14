@@ -1,4 +1,5 @@
 mod filesystem;
+mod rename;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(all(test, windows))]
@@ -67,6 +68,7 @@ pub struct Request {
 pub struct Listing {
     path: String,
     entries: Vec<Entry>,
+    warning: Option<String>,
 }
 impl Request {
     async fn execute(self, remote: Option<&Remote>, job: &mut Job) -> Result<Option<Listing>> {
@@ -74,9 +76,18 @@ impl Request {
         let source = Directory::root(self.side, self.path.as_deref(), remote).await?;
         match self.action {
             Action::List => {
+                let entries = source.entries().await?;
+                let warning = match &source {
+                    Directory::Remote { path, server } => upload::finalize(server, path, job)
+                        .await
+                        .err()
+                        .map(|e| e.to_string()),
+                    Directory::Local { .. } => None,
+                };
                 return Ok(Some(Listing {
                     path: source.path().into(),
-                    entries: source.entries().await?,
+                    entries,
+                    warning,
                 }));
             }
             Action::Recover { name } => {
@@ -91,6 +102,18 @@ impl Request {
                 check_name(&to)?;
                 if name != to {
                     let source_kind = source.stat(&name).await?.ok_or("Источник исчез")?.kind;
+                    if let Directory::Remote { server, .. } = &source {
+                        if let Some(dest) = source.stat(&to).await? {
+                            if source_kind != Kind::File || dest.kind != Kind::File {
+                                return Err("Замена допускается только для обычных файлов".into());
+                            }
+                            rename::replace(server, &source, &name, &to, job).await?;
+                        } else {
+                            job.check()?;
+                            source.rename(&name, &to, false).await?;
+                        }
+                        return Ok(None);
+                    }
                     let replace = job.replace(&source, &to).await?.is_some();
                     if replace && source_kind != Kind::File {
                         return Err("Заменить файл можно только обычным файлом".into());
@@ -204,7 +227,8 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
         wire = Some(Arc::new(RawSftpSession::new(pipes)));
         child = Some(p);
     }
-    let cooperative = matches!(req.action, Action::Recover { .. }) || req.side == Side::Local && matches!(req.action, Action::Copy { .. });
+    let cooperative = matches!(req.action, Action::Recover { .. } | Action::Rename { .. })
+        || req.side == Side::Local && matches!(req.action, Action::Copy { .. });
     let work = async {
         let server = if let Some(w) = &wire {
             let v = tokio::time::timeout(Duration::from_secs(20), w.init()).await??;
@@ -213,11 +237,10 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
             }
             Some(Remote {
                 wire: w.clone(),
+                checked_rename: ["hardlink@openssh.com", "posix-rename@openssh.com"]
+                    .iter()
+                    .all(|ext| v.extensions.get(*ext).is_some_and(|version| version == "1")),
                 copy_data: v.extensions.get("copy-data").is_some_and(|version| version == "1"),
-                replace: v
-                    .extensions
-                    .get("posix-rename@openssh.com")
-                    .is_some_and(|v| v == "1"),
             })
         } else {
             None

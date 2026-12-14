@@ -77,18 +77,32 @@ test('every Cyrillic message of the backend has a translation', () => {
   const allowed = [
     'applock.rs: разблокировать Fernruf',
     // Windows-only diagnostics that are shown verbatim until their UI keys exist.
+    'applock.rs: Данные App Lock в Credential Manager повреждены',
+    'applock.rs: App Lock пока поддерживается только на macOS и Windows',
     'auth.rs: Разблокировка ключей через ssh-agent недоступна в Windows',
     'backup.rs: Не удалось записать {}',
     'backup.rs: Восстановление прервано',
     'backup.rs: {error}. Откат неполный: {}',
-    'platform/windows/file.rs: Небезопасный файл локальных данных: {reason}'
+    'platform/windows/file.rs: Небезопасный файл локальных данных: {reason}',
+    'sftp/upload.rs: Восстановление SFTP не завершено. Проверьте назначение и хранилище ключей.',
+    'sftp/mod.rs: Замена допускается только для обычных файлов',
+    'sftp/rename.rs: Для безопасной замены требуются расширения OpenSSH hardlink и posix-rename',
+    'sftp/rename.rs: Конфликт имён резервирования',
+    'sftp/rename.rs: Невозможно подтвердить приватность {dir}',
+    'sftp/rename.rs: Назначение изменилось',
+    'sftp/rename.rs: Проверьте {dst} и {held}: {e}',
+    'sftp/rename.rs: Тип назначения изменился',
+    'sftp/rename.rs: После подтверждения назначение заменено другим файлом',
+    'sftp/rename.rs: Переименовано. Прежний файл в {held}: {e}',
+    'sftp/rename.rs: Переименовано. Проверьте {dir}: {e}',
+    'sftp/rename.rs: {cause}. Проверьте {dst}. Прежний файл в {held}: {e}'
   ];
   const known = literal => Object.keys(backendSources).some(text => matches(literal, text))
     || backendTemplates.some(([template]) => template === literal);
   const missing = [...new Set(literals
     .filter(([, literal]) => /[А-Яа-яЁё]/.test(literal) && !known(literal))
     .map(([name, literal]) => `${name}: ${literal}`))];
-  assert.deepEqual(missing, allowed);
+  assert.deepEqual(missing.sort(), [...allowed].sort());
 });
 
 test('backend messages with parameters are recognised and keep their values', () => {

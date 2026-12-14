@@ -71,6 +71,11 @@ impl Job {
         {
             return Err("Цель изменилась или превышает предел отката 32 МиБ".into());
         }
+        self.confirm(target, name).await?;
+        Ok(Some(existing))
+    }
+    pub async fn confirm(&mut self, target: &Directory, name: &str) -> Result<()> {
+        self.check()?;
         self.ticket += 1;
         (self.notify)(Update::Overwrite {
             path: target.child(name),
@@ -82,7 +87,7 @@ impl Job {
         } {
             if ticket == self.ticket {
                 return if yes {
-                    Ok(Some(existing))
+                    Ok(())
                 } else {
                     Err("Перезапись отменена".into())
                 };

@@ -78,6 +78,15 @@ fn temp_path(path: &str) -> String {
 }
 
 pub fn valid_remote_path(path: &str) -> bool {
+    // Sync tests use the local transport with native Windows paths; production
+    // still requires an absolute POSIX path on the remote server.
+    #[cfg(all(test, windows))]
+    if std::path::Path::new(path).is_absolute()
+        && (path.starts_with(r"\\?\")
+            || (path.len() > 2 && path.as_bytes()[1] == b':'))
+    {
+        return true;
+    }
     path.len() > 1
         && path.len() <= 4096
         && path.starts_with('/')
@@ -152,8 +161,9 @@ impl SftpRemote {
     }
 
     async fn spawn(mut command: Command) -> Result<Self, String> {
+        #[cfg(unix)]
+        let command = command.process_group(0);
         let mut child = command
-            .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -699,6 +709,15 @@ impl Transport {
 
     // Only the device which durably recorded this random marker can recover
     // its previous operation. Its local process lock is held throughout recovery.
+    pub async fn owns_recovery(&self, path: &str, token: &str) -> Result<bool, String> {
+        let lock = RemoteLock::new(path, token)?;
+        Ok(matches!(
+            self.owner(&lock).await?,
+            LockOwner::Current | LockOwner::Legacy
+        ) || self.owner_file(&lock.acquire_stage, &lock.owner).await?
+            || self.retired_marker(&lock).await?)
+    }
+
     pub async fn recover_lock(&mut self, path: &str, token: &str) -> Result<(), String> {
         self.release_lock(path, token).await
     }

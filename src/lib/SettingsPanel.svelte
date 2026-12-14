@@ -66,6 +66,7 @@
     settings: number;
   };
   type BackupImportResult = {
+    cleanup_pending: boolean;
     profiles: { alias: string; group?: string }[];
     groups: { id?: string; name: string; parent?: string | null }[];
     favourites: string[];
@@ -345,6 +346,23 @@
     }
   }
 
+  function setImportPath(value: string) {
+    if (pendingImport || backupBusy) return;
+    const token = preview?.token;
+    importPath = value;
+    checkedPath = '';
+    preview = undefined;
+    previewSelection = { profiles: [], group_ids: [], settings: [], config: [], keys: [], workspaces: false };
+    overwriteConfig = overwriteKeys = false;
+    completedImportSections.clear();
+    importMessage = importError = '';
+    if (token) {
+      void invoke('backup_discard_preview', { token }).catch(e => {
+        if (!locked && !preview) importError = String(e);
+      });
+    }
+  }
+
   async function chooseImportPath() {
     importError = '';
     try {
@@ -356,12 +374,8 @@
         filters: [{ name: t('settings.backupFilter'), extensions: ['fernbackup'] }]
       });
       if (typeof selected === 'string') {
-        importPath = selected;
+        setImportPath(selected);
         rememberDirectory(selected);
-        preview = undefined;
-        pendingImport = undefined;
-        completedImportSections.clear();
-        importMessage = '';
       }
     } catch (e) {
       importError = String(e);
@@ -383,6 +397,7 @@
   let exportMessage = $state('');
   let exportError = $state('');
   let importPath = $state('');
+  let checkedPath = $state('');
   let importPassphrase = $state('');
   let recoveryStatus = $state('');
   async function recoverSshFiles() {
@@ -455,6 +470,8 @@
   }
 
   async function inspectArchive() {
+    if (pendingImport || backupBusy) return;
+    setImportPath(importPath);
     backupBusy = true;
     importError = '';
     importMessage = '';
@@ -466,6 +483,7 @@
         path: importPath.trim(), passphrase: importPassphrase
       });
       rememberDirectory(importPath);
+      checkedPath = importPath;
       preview = next;
       previewSelection = {
         profiles: [...next.profiles],
@@ -486,7 +504,7 @@
   }
 
   async function runImport() {
-    if (!preview || busy || backupBusy || (!pendingImport && previewSelection.workspaces && dashboard.pendingWorkspaces)) return;
+    if (!preview || checkedPath !== importPath || busy || backupBusy || (!pendingImport && previewSelection.workspaces && dashboard.pendingWorkspaces)) return;
     backupBusy = true;
     importError = '';
     importMessage = '';
@@ -500,6 +518,7 @@
       pendingImport = result;
       applyImport(result, completedImportSections);
       importMessage = t('settings.imported', { profiles: result.profiles.length, groups: result.groups.length, files: result.written.length, keys: result.keys_written.length, journal: result.journal.length });
+      if (result.cleanup_pending) importMessage += ' ' + t('settings.cleanupPending');
       preview = undefined;
       pendingImport = undefined;
       completedImportSections.clear();
@@ -722,9 +741,9 @@
     <div class="grid">
       <label class="wide">{t('settings.archiveInput')}
         <div class="path-row">
-          <input disabled={backupBusy} bind:value={importPath} placeholder="~/fernruf-backup.fernbackup"
+          <input disabled={backupBusy || !!pendingImport} value={importPath} oninput={e => setImportPath(e.currentTarget.value)} placeholder="~/fernruf-backup.fernbackup"
             autocomplete="off" spellcheck="false" />
-          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-settings-path" disabled={backupBusy || busy} onclick={chooseImportPath}>{t('settings.choose')}</Button>
+          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-settings-path" disabled={backupBusy || busy || !!pendingImport} onclick={chooseImportPath}>{t('settings.choose')}</Button>
         </div>
       </label>
       <label class="wide">{t('settings.passphrase')}
@@ -733,7 +752,7 @@
       </label>
     </div>
     <div class="actions">
-      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={backupBusy || busy || !importPath.trim() || importPassphrase.length < 20} onclick={inspectArchive}>
+      <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={backupBusy || busy || !!pendingImport || !importPath.trim() || importPassphrase.length < 20} onclick={inspectArchive}>
         {t('settings.checkArchive')}
       </Button>
     </div>
@@ -742,7 +761,7 @@
 
     {#if preview}
       <div class="preview">
-        <p class="note">{t('settings.importPick')}</p>
+        <p class="note">{checkedPath} · {t('settings.importPick')}</p>
         {#if preview.workspaces?.length}
           <label class="check">
             <input disabled={!!pendingImport || backupBusy || !!dashboard.pendingWorkspaces} type="checkbox" bind:checked={previewSelection.workspaces} />

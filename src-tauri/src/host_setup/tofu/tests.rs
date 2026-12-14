@@ -164,8 +164,9 @@ impl Lab {
 }
 
 fn issue(store: &Confirmations, candidate: Candidate, epoch: u64, now: Instant) -> Uuid {
+    let document = ssh_runner::document().unwrap();
     store
-        .report(Verified::Unknown(candidate), epoch, now)
+        .report(Verified::Unknown(candidate), &document, epoch, now)
         .unwrap()
         .confirmation
         .unwrap()

@@ -23,7 +23,7 @@ use crate::platform::windows::file;
 use crate::sftp::{Result, Side, check_name};
 use russh_sftp::{
     client::error::Error,
-    protocol::{FileAttributes, Packet, StatusCode},
+    protocol::{FileAttributes, StatusCode},
 };
 use std::{
     fs::{self, File},
@@ -409,25 +409,10 @@ impl Directory {
                 }
             }
             Self::Remote { path, server } => {
-                let from = child_path(path, from);
-                let to = child_path(path, to);
-                if replace {
-                    if !server.replace {
-                        return Err("Сервер не поддерживает атомарную замену".into());
-                    }
-                    let data = russh_sftp::ser::to_bytes(&(from, to))?;
-                    match server
-                        .wire
-                        .extended("posix-rename@openssh.com", data.to_vec())
-                        .await?
-                    {
-                        Packet::Status(s) if s.status_code == StatusCode::Ok => {}
-                        Packet::Status(s) => return Err(Error::Status(s).into()),
-                        _ => return Err("Некорректный ответ на переименование".into()),
-                    }
-                } else {
-                    server.wire.rename(from, to).await?;
-                }
+                server
+                    .wire
+                    .rename(child_path(path, from), child_path(path, to))
+                    .await?;
             }
         }
         Ok(())

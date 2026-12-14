@@ -35,6 +35,7 @@ pub async fn drain() {
     let _all = SSH_SLOTS.acquire_many(MAX_PROCESSES as u32).await;
 }
 
+#[derive(Clone)]
 pub struct Document(watch::Receiver<bool>);
 
 impl Document {
