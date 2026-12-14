@@ -1566,3 +1566,25 @@ macOS 0.8.6 RC (исправления ASTRA, `sftp/rename.rs`, `sync`, `applock
   (`transfer::recover_local`, `rename_checked` через `Dir::id/quiesce/publish`)
   — требует Windows-реализации `quiesce` и межкаталожного `publish`.
 
+## 24. Релизная сборка паритетной партии — 2026-12-14
+
+Скрипт `.build\build-release.cmd` (в репозитории): `npm run build`
+(SvelteKit → `build/`), затем `cargo build --release --locked --features
+tauri/custom-protocol` из `src-tauri`, затем копирование
+`product-target\release\ssh-manager.exe` в `.build\glm\Fernruf.exe`.
+Все переменные (`CARGO_HOME`, `CARGO_TARGET_DIR`, `TEMP`, `TMP`) указывают
+на `D:`; ничего на `C:` не размещалось.
+
+- Сборка: `release` за 11 м 46 с, 6 предупреждений (только неудаляемый на
+  Windows код и неиспользуемые поля — не ошибки).
+- Артефакт: `D:\Development\Fernruf\.build\glm\Fernruf.exe`, 14.12.2026
+  12:51:34, 9 029 632 байта.
+- Приёмка: `check-current.cmd --tests` без ошибок, целевые тесты `sync`,
+  `applock`, `sftp::tests_windows`, `host_setup::windows_tests` зелёные,
+  `node --test i18n/permissions` 7/7 и 1/1.
+
+Уборка стенда: временная задача планировщика `FernrufGui` удалена, процесс
+`Fernruf.exe` (PID 8960) остановлен, `tasklist` его не показывает. Скрипты
+проверки `E:\Development\Fernruf\gui\drive*.mjs` оставлены для повторной
+проверки GUI. Дальше: локальное восстановление SFTP, FR-011/FR-012, NSIS.
+

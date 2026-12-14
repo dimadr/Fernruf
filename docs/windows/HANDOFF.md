@@ -35,7 +35,10 @@ Windows Credential Manager, проверяемое переименование 
 документу, освобождение аренды восстановления терминала. Проверено на стенде:
 `sync::tests::` (включая ASTRA), `applock::tests::` 13/13,
 `sftp::tests_windows` 5+1 ignored, `host_setup::windows_tests` 3/3,
-`node --test` i18n 7/7 и permissions 1/1. Подробности — `WORKLOG.md`, §23.
+`node --test` i18n 7/7 и permissions 1/1. Собрана релизная сборка:
+`.build\glm\Fernruf.exe` (14.12.2026 12:51:34, 9 029 632 байта) скриптом
+`.build\build-release.cmd`. Временная задача `FernrufGui` удалена, процесс
+PID 8960 остановлен. Подробности — `WORKLOG.md`, §23–24.
 Push, tag, release не выполнялись; `main` и macOS-worktree не изменялись.
 
 ## 1. Цель этапа
