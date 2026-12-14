@@ -8,22 +8,35 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь `dimadr`, компьютер `DMITRY`, русская локаль; рабочая копия `D:\Development\Fernruf`.
 Подробный журнал работ, ошибок и проверок: `docs/windows/WORKLOG.md`.
 
-Статус на 2026-12-13: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
+Статус на 2026-12-14: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
 `degraded=false`). В Windows включены SecureFs, ConPTY/Job,
-`backup`, `host_setup`, `workspace_snapshot` и `sftp`; upstream 0.8.5
+`backup`, `host_setup`, `workspace_snapshot`, `sftp` и `sync`; upstream 0.8.5
 влит. Windows: `backup::` 20/20, `sftp::tests_windows` 5 passed + 1
-ignored, `node --test` 117/117, `npm run check` без ошибок; macOS
-`cargo check --lib` и Unix-SFTP 11/11 чисты. Остаются `sync`, `applock`,
-FR-011/FR-012, NSIS и пересборка exe. Актуальный статус и история —
-`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–22.
+ignored, `sync::tests::` (включая ASTRA) и `applock::tests::` 13/13 зелёные,
+`node --test` 117/117, `npm run check` без ошибок; macOS
+`cargo check --lib` и Unix-SFTP 11/11 чисты. GUI подтвердил успешное
+SSH-подключение. Остаются локальное восстановление SFTP, FR-011/FR-012,
+NSIS и пересборка exe. Актуальный статус и история —
+`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–23.
 
 Добавлено 13.12, вечер: причина регрессии SSH 0.8.5 установлена и
 исправлена (`49410ca`: пропуск операций стал разделяемым, как на Unix);
 добавлен изолированный профиль `FERNRUF_DATA_DIR` (`5a07729`); собран
-`.build\glm\Fernruf.exe`. Успешное подключение в интерфейсе не
-подтверждено, паритет с 0.8.6 RC не начат — `WORKLOG.md`, §22. Push, tag,
-release и GitHub Actions не выполнялись; `main` и macOS-worktree не
-изменялись.
+`.build\glm\Fernruf.exe`. GUI подтвердил успешное подключение
+(`fernruf-test ☆` → `Terminal`, `terminals=1`, приглашение
+`dimadr@DMITRY C:\Users\dimadr>`); грабли: Win32-OpenSSH берёт домашний
+каталог из токена пользователя, а не из `USERPROFILE`/`HOME`.
+
+Добавлено 14.12: коммит `02c8e09` — первая партия паритета с macOS 0.8.6 RC.
+Включены `sync` на Windows (нативный `LockFileEx`-guard хранилища, endpoint
+`hostname` в ключе блокировки, точки ASTRA и барьер допуска), App Lock через
+Windows Credential Manager, проверяемое переименование SFTP и надгробие
+журнала загрузки, отзыв превью backup, привязка подтверждений TOFU к
+документу, освобождение аренды восстановления терминала. Проверено на стенде:
+`sync::tests::` (включая ASTRA), `applock::tests::` 13/13,
+`sftp::tests_windows` 5+1 ignored, `host_setup::windows_tests` 3/3,
+`node --test` i18n 7/7 и permissions 1/1. Подробности — `WORKLOG.md`, §23.
+Push, tag, release не выполнялись; `main` и macOS-worktree не изменялись.
 
 ## 1. Цель этапа
 

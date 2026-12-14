@@ -1509,3 +1509,60 @@ SSH ещё не было — он пришёл из upstream 0.8.4, поэтом
 - Кросс-проверка типов Windows на Mac: `.build/w/xcheck.sh`
   (`x86_64-pc-windows-gnu`, без линковки).
 
+## 23. Паритет с macOS 0.8.6 RC, партия 1 — 2026-12-14
+
+Коммит `02c8e09`. Перенос представительной части незакоммиченной работы
+macOS 0.8.6 RC (исправления ASTRA, `sftp/rename.rs`, `sync`, `applock`,
+`backup`) на нативные Windows-адаптеры с сохранением семантики.
+
+### Что включено
+
+- **`sync` на Windows.** Модуль собран полностью, а не только `crypto` и
+  `model`. Блокировка хранилища берётся нативной `LockFileEx`
+  (`platform::windows::file::lock_exclusive_nonblock`) на отдельном guard-файле
+  и снимается вместе с дескриптором. Перенос из macOS: `Endpoint.hostname`
+  входит в ключ намерения блокировки (`sync.lock.v2`), добавлены точки
+  отказов ASTRA и барьер допуска. Тесты `sync::tests::` на стенде проходят,
+  включая `astra_alias_switch`, `astra_rotation_cleanup`,
+  `astra_admission_barrier`, `durable_intent_survives_lock_request_failures_...`,
+  `concurrent_edit_is_a_conflict_...`, `two_clients_publish_pull_and_never_store_plaintext`.
+  Для тестового локального транспорта `valid_remote_path` принимает нативные
+  абсолютные Windows-пути, production-путь по-прежнему требует POSIX-путь.
+- **App Lock** использует Windows Credential Manager
+  (`platform/windows/credentials.rs`, цель `com.dimadr.sshmanager.applock/pin`);
+  `disable()` удаляет запись как единственный надёжный коммит и не выполняет
+  компенсирующую запись, которая может отказать.
+- **SFTP проверяемое переименование** (`sftp/rename.rs`): резервирование в
+  приватном каталоге через `hardlink` + `posix-rename@openssh.com`, отказ,
+  если расширений нет; область видимости `Remote` переведена на
+  `checked_rename`. Журнал загрузки получил надгробие `completed-<id>`
+  (`retire` + `finalize` + `finish_local`), а листинг — поле `warning`.
+- **Backup:** превью можно отозвать по токену (`backup_discard_preview`),
+  `ImportResult` сообщает `cleanup_pending`; сохранение резервной копии
+  конфигурации при неоднозначной публикации (`host_setup`), подтверждения
+  TOFU привязаны к документу панели (`ssh_runner::Document: Clone`).
+- **Терминал:** аренда восстановления освобождается до того, как сессия
+  объявляется завершённой (паритет macOS AST-08).
+
+### Проверено на стенде (`ssh 102`)
+
+- `cargo check --locked --lib --tests` — без ошибок.
+- `sync::tests::` — целевые тесты зелёные (см. выше).
+- `applock::tests::` — 13/13.
+- `sftp::tests_windows::` — 5 passed, 1 ignored (нужен внешний
+  Windows-OpenSSH-сервер).
+- `host_setup::windows_tests::` — 3/3.
+- `node --test tests/i18n.test.mjs` — 7/7; `tests/permissions.test.mjs` — 1/1.
+
+### Замечания
+
+- Тесты, требующие приватного DACL, запускаются с `TEMP`/`TMP` на `E:`
+  (`.build\test-e.cmd`): на `D:` (exFAT) приватный DACL недостижим, и это
+  ожидаемый отказ, а не дефект.
+- Тесты Credential Manager требуют интерактивной сессии; в session 0
+  `CredentialWrite` возвращает `0x80070520`, поэтому `applock::tests::`
+  прогоняются в сессии пользователя.
+- Остаётся не перенесённым: локальное восстановление SFTP
+  (`transfer::recover_local`, `rename_checked` через `Dir::id/quiesce/publish`)
+  — требует Windows-реализации `quiesce` и межкаталожного `publish`.
+
