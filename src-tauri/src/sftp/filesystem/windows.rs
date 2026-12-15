@@ -27,6 +27,7 @@ use russh_sftp::{
 };
 use std::{
     fs::{self, File},
+    io::Write,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,12 +35,27 @@ use std::{
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalStamp {
     device: u64,
     index: u64,
     size: u64,
     modified: (i64, i64),
+}
+
+/// The on-disk plan of an interrupted local replacement.
+///
+/// It is written into the private staging directory before the confirmed
+/// destination is moved, so a restart can tell an interrupted preparation (no
+/// `original` yet) from a displaced file that must be restored. `parent` is the
+/// identity of the directory the slot belongs to: a slot carried into another
+/// directory by a rename is never applied there.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LocalPlan {
+    parent: (u64, u64),
+    name: String,
+    original: LocalStamp,
+    incoming: LocalStamp,
 }
 
 impl LocalStamp {
@@ -427,7 +443,7 @@ impl Directory {
         confirmed: &LocalStamp,
         incoming: &LocalStamp,
     ) -> Result<()> {
-        let Self::Local { native, .. } = self else {
+        let Self::Local { native, _handle, .. } = self else {
             return Err("Ожидался локальный каталог".into());
         };
         local_name(name)?;
@@ -446,11 +462,24 @@ impl Directory {
         file::create_private_dir(&slot)?;
         let slot_handle = file::open_directory(&slot)?;
         let original = slot.join("original");
+        let record = slot.join("recovery.json");
+        // The plan makes a crash between the moves recoverable: it names the
+        // displaced object and the version that the user confirmed.
+        write_plan(
+            &record,
+            &LocalPlan {
+                parent: file::file_identity(_handle)?,
+                name: name.into(),
+                original: confirmed.clone(),
+                incoming: incoming.clone(),
+            },
+        )?;
 
         // Move the confirmed destination into the private slot. A failure
         // here leaves the destination untouched.
         if let Err(error) = file::replace_exclusive(&target, &original) {
             drop(slot_handle);
+            let _ = fs::remove_file(&record);
             let _ = fs::remove_dir(&slot);
             return Err(error.into());
         }
@@ -474,6 +503,7 @@ impl Directory {
             match file::replace_exclusive(&original, &target) {
                 Ok(()) => {
                     drop(slot_handle);
+                    let _ = fs::remove_file(&record);
                     let _ = fs::remove_dir(&slot);
                     return Err(cause);
                 }
@@ -487,9 +517,279 @@ impl Directory {
             }
         }
 
-        drop(slot_handle);
         fs::remove_file(&original)?;
+        fs::remove_file(&record)?;
+        drop(slot_handle);
         fs::remove_dir(&slot)?;
         Ok(())
+    }
+
+    /// Reconciles private `.fernruf-sftp-<uuid>` slots left by a crash.
+    ///
+    /// The listing that found them is passed in so no extra directory read is
+    /// needed. A slot without `original` was interrupted before anything was
+    /// displaced and only produces a warning. Otherwise the plan decides:
+    /// the public name already carries the incoming version means publication
+    /// completed and the displaced copy stays available; any other state puts
+    /// the confirmed original back under its name with a no-replace move.
+    /// Returns whether the listing changed and the warnings to show.
+    pub(crate) fn local_recover(&self, entries: &[Entry]) -> Result<(bool, Option<String>)> {
+        let Self::Local { native, _handle, .. } = self else {
+            return Ok((false, None));
+        };
+        let parent = file::file_identity(_handle)?;
+        let mut warnings = Vec::new();
+        let mut changed = false;
+        for entry in entries {
+            let slot = &entry.name;
+            let Some(id) = slot.strip_prefix(".fernruf-sftp-") else {
+                continue;
+            };
+            if entry.kind != Kind::Directory
+                || !uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+            {
+                continue;
+            }
+            let result = (|| -> Result<()> {
+                let dir = native.join(slot);
+                let handle = file::open_directory(&dir)?;
+                file::verify_private_dir(&handle)?;
+                let record = dir.join("recovery.json");
+                let plan: LocalPlan = serde_json::from_slice(
+                    &fs::read(&record).map_err(|e| format!("{slot}: {e}"))?,
+                )?;
+                local_name(&plan.name)?;
+                if plan.parent != parent {
+                    return Err("Recovery parent changed".into());
+                }
+                let original = dir.join("original");
+                let displaced = match fs::symlink_metadata(&original) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    Ok(_) => return Err("Unexpected recovery entry".into()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        warnings.push(format!("{} — {slot} (interrupted preparation)", plan.name));
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                drop(displaced);
+                let moved = file::open_readonly_nofollow(&original)?;
+                if LocalStamp::from_file(&moved)? != plan.original {
+                    return Err("Displaced file changed".into());
+                }
+                drop(moved);
+                let target = native.join(&plan.name);
+                if let Ok(current) = file::open_readonly_nofollow(&target) {
+                    if LocalStamp::from_file(&current)? == plan.incoming {
+                        fs::rename(&record, dir.join("published.json"))?;
+                        warnings.push(format!(
+                            "{} — previous copy in {slot}/original",
+                            plan.name
+                        ));
+                        return Ok(());
+                    }
+                }
+                // Never replace another writer, including one racing recovery.
+                file::replace_exclusive(&original, &target)
+                    .map_err(|e| format!("{} — original in {slot}/original: {e}", plan.name))?;
+                changed = true;
+                fs::rename(&record, dir.join("restored.json"))?;
+                warnings.push(format!("{} — restored, staging in {slot}", plan.name));
+                Ok(())
+            })();
+            if let Err(error) = result {
+                warnings.push(format!("{slot}: {error}"));
+            }
+        }
+        Ok((changed, (!warnings.is_empty()).then(|| warnings.join("\n"))))
+    }
+
+    /// Renames `from` over `to` only if `to` is still the version the user saw.
+    ///
+    /// The pin is taken before the confirmation prompt. The confirmed
+    /// destination is moved into a private slot whole, its identity is
+    /// compared with the pin, and only then is the source published under the
+    /// destination name with a no-replace move. On mismatch the original is
+    /// put back, and the plan makes an interrupted run recoverable.
+    pub(crate) fn local_rename_checked(
+        &self,
+        from: &str,
+        to: &str,
+        pin: &LocalStamp,
+    ) -> Result<()> {
+        let Self::Local { native, _handle, .. } = self else {
+            return Err("Ожидался локальный каталог".into());
+        };
+        local_name(from)?;
+        local_name(to)?;
+        let source = file::open_readonly_nofollow(&native.join(from))?;
+        let incoming = LocalStamp::from_file(&source)?;
+        drop(source);
+
+        let slot_name = format!(".fernruf-sftp-{}", uuid::Uuid::new_v4());
+        let slot = native.join(&slot_name);
+        file::create_private_dir(&slot)?;
+        let slot_handle = file::open_directory(&slot)?;
+        let original = slot.join("original");
+        let record = slot.join("recovery.json");
+        write_plan(
+            &record,
+            &LocalPlan {
+                parent: file::file_identity(_handle)?,
+                name: to.into(),
+                original: pin.clone(),
+                incoming,
+            },
+        )?;
+
+        if let Err(error) = file::replace_exclusive(&native.join(to), &original) {
+            drop(slot_handle);
+            let _ = fs::remove_file(&record);
+            let _ = fs::remove_dir(&slot);
+            return Err(error.into());
+        }
+
+        let published = (|| -> Result<()> {
+            let moved = file::open_readonly_nofollow(&original)?;
+            if LocalStamp::from_file(&moved)? != *pin {
+                return Err("Цель изменилась после подтверждения".into());
+            }
+            drop(moved);
+            file::replace_exclusive(&native.join(from), &native.join(to))?;
+            Ok(())
+        })();
+
+        if let Err(cause) = published {
+            match file::replace_exclusive(&original, &native.join(to)) {
+                Ok(()) => {
+                    drop(slot_handle);
+                    let _ = fs::remove_file(&record);
+                    let _ = fs::remove_dir(&slot);
+                    return Err(cause);
+                }
+                Err(restore) => {
+                    return Err(format!(
+                        "{cause}. Исходный файл сохранён в {}: {restore}",
+                        slot.display()
+                    )
+                    .into());
+                }
+            }
+        }
+
+        fs::remove_file(&original)?;
+        fs::remove_file(&record)?;
+        drop(slot_handle);
+        fs::remove_dir(&slot)?;
+        Ok(())
+    }
+}
+
+fn write_plan(path: &Path, plan: &LocalPlan) -> Result<()> {
+    let mut record = file::private_file_new(path)?;
+    record.write_all(&serde_json::to_vec(plan)?)?;
+    record.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "omny-local-recovery-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn recovery_restores_a_displaced_file_and_keeps_the_plan() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = Temp::new();
+            fs::write(temp.0.join("item"), b"old").unwrap();
+            let root = Directory::root(Side::Local, Some(temp.0.to_str().unwrap()), None)
+                .await
+                .unwrap();
+            let Directory::Local { native, _handle, .. } = &root else {
+                panic!("expected a local directory");
+            };
+            let slot = native.join(format!(".fernruf-sftp-{}", uuid::Uuid::new_v4()));
+            file::create_private_dir(&slot).unwrap();
+            let original = file::open_readonly_nofollow(&native.join("item")).unwrap();
+            let old = LocalStamp::from_file(&original).unwrap();
+            drop(original);
+            write_plan(
+                &slot.join("recovery.json"),
+                &LocalPlan {
+                    parent: file::file_identity(_handle).unwrap(),
+                    name: "item".into(),
+                    original: old.clone(),
+                    incoming: LocalStamp {
+                        device: old.device,
+                        index: old.index,
+                        size: 0,
+                        modified: (0, 0),
+                    },
+                },
+            )
+            .unwrap();
+            file::replace_exclusive(&native.join("item"), &slot.join("original")).unwrap();
+
+            let entries = root.entries().await.unwrap();
+            let (changed, warning) = root.local_recover(&entries).unwrap();
+            assert!(changed);
+            assert!(warning.unwrap().contains("restored"));
+            assert_eq!(fs::read(native.join("item")).unwrap(), b"old");
+            assert!(slot.join("restored.json").is_file());
+            assert!(!slot.join("recovery.json").exists());
+        });
+    }
+
+    #[test]
+    fn checked_rename_verifies_the_pinned_destination() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = Temp::new();
+            fs::write(temp.0.join("src"), b"new").unwrap();
+            fs::write(temp.0.join("dst"), b"old").unwrap();
+            let root = Directory::root(Side::Local, Some(temp.0.to_str().unwrap()), None)
+                .await
+                .unwrap();
+            let pin = root.local_stamp("dst").unwrap().unwrap();
+            root.local_rename_checked("src", "dst", &pin).unwrap();
+            assert!(!temp.0.join("src").exists());
+            assert_eq!(fs::read(temp.0.join("dst")).unwrap(), b"new");
+
+            fs::write(temp.0.join("src2"), b"new2").unwrap();
+            fs::write(temp.0.join("dst2"), b"old2").unwrap();
+            let pin = root.local_stamp("dst2").unwrap().unwrap();
+            fs::write(temp.0.join("dst2"), b"third").unwrap();
+            assert!(root.local_rename_checked("src2", "dst2", &pin).is_err());
+            assert!(temp.0.join("src2").exists());
+            assert_eq!(fs::read(temp.0.join("dst2")).unwrap(), b"third");
+        });
     }
 }

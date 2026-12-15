@@ -159,6 +159,42 @@ impl Dir {
         slot.take();
     }
 
+    /// Identity of the pinned directory: volume serial number and file index,
+    /// the Windows counterpart of `st_dev`/`st_ino` in the SFTP journal.
+    pub(crate) fn id(&self) -> io::Result<(u64, u64)> {
+        file::file_identity(&self.handle)
+    }
+
+    /// Proves that the displaced private file has no open handles left.
+    ///
+    /// Darwin asks the kernel with `AT_NODELETEBUSY`; Win32 answers the same
+    /// question with an empty share mode. [`file::probe_exclusive`] opens the
+    /// private file and closes it again; any other handle makes the open fail
+    /// with a sharing violation, reported as [`io::ErrorKind::WouldBlock`].
+    /// [`Self::file`] has already re-verified the private DACL and one link.
+    pub(crate) fn quiesce(&self, slot: &str) -> io::Result<()> {
+        drop(self.file(slot)?);
+        file::probe_exclusive(&self.child(slot)?)
+    }
+
+    /// Moves a private file to another pinned directory without replacing a
+    /// public entry. The existence check and the directory-entry move are one
+    /// kernel operation (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`).
+    pub(crate) fn move_entry(&self, from: &str, dest: &Self, to: &str) -> io::Result<()> {
+        let from = self.child(from)?;
+        let to = dest.child(to)?;
+        let metadata = fs::symlink_metadata(&from)?;
+        if !metadata.is_file() || file::is_reparse_point(&from)? {
+            return Err(io::Error::other("Restore requires a regular file"));
+        }
+        match fs::symlink_metadata(&to) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        file::replace_exclusive(&from, &to)
+    }
+
     pub(crate) fn file(&self, name: &str) -> io::Result<File> {
         let file = file::private_file(&self.child(name)?, false)?;
         if !file.metadata()?.is_file() {

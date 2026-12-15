@@ -581,7 +581,12 @@ fn locks_exclude_other_clients_even_with_old_timestamps() {
 
         fs::write(&lock, b"legacy-owner").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::open(&lock).unwrap().set_modified(old).unwrap();
+        // Windows rejects FILE_WRITE_ATTRIBUTES on a read-only handle.
+        #[cfg(windows)]
+        let opened = fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        #[cfg(not(windows))]
+        let opened = fs::File::open(&lock).unwrap();
+        opened.set_modified(old).unwrap();
         assert!(
             transport
                 .acquire_lock(path, &other, Duration::ZERO)
@@ -842,6 +847,7 @@ fn recovery_fences_late_acquire_and_late_publication() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn real_sftp_server_round_trip_and_atomic_replace() {
     check(async {

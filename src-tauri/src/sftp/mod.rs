@@ -76,12 +76,21 @@ impl Request {
         let source = Directory::root(self.side, self.path.as_deref(), remote).await?;
         match self.action {
             Action::List => {
-                let entries = source.entries().await?;
+                let mut entries = source.entries().await?;
                 let warning = match &source {
                     Directory::Remote { path, server } => upload::finalize(server, path, job)
                         .await
                         .err()
                         .map(|e| e.to_string()),
+                    #[cfg(windows)]
+                    Directory::Local { .. } => {
+                        let (changed, warning) = source.local_recover(&entries)?;
+                        if changed {
+                            entries = source.entries().await?;
+                        }
+                        warning
+                    }
+                    #[cfg(not(windows))]
                     Directory::Local { .. } => None,
                 };
                 return Ok(Some(Listing {
@@ -114,11 +123,30 @@ impl Request {
                         }
                         return Ok(None);
                     }
+                    #[cfg(windows)]
+                    let pinned = if matches!(source, Directory::Local { .. }) {
+                        match source.stat(&to).await? {
+                            Some(entry) if entry.kind == Kind::File => {
+                                source.local_stamp(&to)?
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let replace = job.replace(&source, &to).await?.is_some();
                     if replace && source_kind != Kind::File {
                         return Err("Заменить файл можно только обычным файлом".into());
                     }
                     job.check()?;
+                    #[cfg(windows)]
+                    if replace {
+                        if let (Directory::Local { .. }, Some(pin)) = (&source, pinned) {
+                            source.local_rename_checked(&name, &to, &pin)?;
+                            return Ok(None);
+                        }
+                        return Err("Назначение изменилось. Выберите свободное имя.".into());
+                    }
                     source.rename(&name, &to, replace).await?;
                 }
             }

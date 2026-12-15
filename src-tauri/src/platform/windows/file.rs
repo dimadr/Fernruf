@@ -38,8 +38,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
-            WIN32_ERROR,
+            CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE,
+            HLOCAL, LocalFree, WIN32_ERROR,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, ACE_FLAGS,
@@ -59,7 +59,7 @@ use windows::{
             FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, GetFileInformationByHandle, LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK,
             READ_CONTROL, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
             MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
@@ -432,6 +432,47 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     let info = file_information(HANDLE(file.as_raw_handle()))?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// Proves that no other handle is open on a regular file.
+///
+/// Win32 sharing is checked against every existing handle: an open with an
+/// empty share mode succeeds only when nobody else holds the file, and fails
+/// with `ERROR_SHARING_VIOLATION` otherwise. This is the Windows counterpart
+/// of the Darwin busy-file probe used to quiesce a displaced file before it is
+/// hashed or restored. The probe itself opens and closes without writing.
+pub fn probe_exclusive(path: &Path) -> io::Result<()> {
+    let label = path.display().to_string();
+    let path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| {
+        let error = win_error("CreateFileW(probe)", error);
+        let kind = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+            io::ErrorKind::WouldBlock
+        } else {
+            error.kind()
+        };
+        io::Error::new(kind, format!("{error} [{label}]"))
+    })?;
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return Err(unsafe_file("not a regular file"));
+    }
+    Ok(())
 }
 
 const LOCK_RETRY: Duration = Duration::from_millis(20);

@@ -35,6 +35,23 @@ fn lock_path(path: &str) -> String {
     format!("{path}.lock")
 }
 
+/// The test transport stores the remote lock namespace in a local directory.
+/// Marker names use `/` because they are remote paths; the Windows filesystem
+/// needs the native separator, and a verbatim `\\?\` path keeps the slash.
+#[cfg(all(test, windows))]
+fn local_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('/') {
+        path.replace('/', "\\").into()
+    } else {
+        path.into()
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn local_path(path: &str) -> std::borrow::Cow<'_, str> {
+    path.into()
+}
+
 // A single exclusive hardlink creates the lock with its complete owner marker.
 struct RemoteLock {
     path: String,
@@ -623,6 +640,8 @@ impl Transport {
     }
 
     async fn owner_file(&self, path: &str, owner: &str) -> Result<bool, String> {
+        #[cfg(test)]
+        let path = &*local_path(path);
         let expected = owner.len() as u64;
         match self {
             Self::Sftp(remote) => {
@@ -692,6 +711,8 @@ impl Transport {
     }
 
     async fn regular_marker(&self, path: &str) -> Result<bool, String> {
+        #[cfg(test)]
+        let path = &*local_path(path);
         match self {
             Self::Sftp(remote) => match remote.connection()?.wire.lstat(path).await {
                 Ok(a) => Ok(a.attrs.is_regular()),
@@ -777,7 +798,8 @@ impl Transport {
                 }
                 #[cfg(test)]
                 Self::Local(remote) => {
-                    std::fs::remove_file(&lock.retired_marker).map_err(|e| e.to_string())?;
+                    std::fs::remove_file(&*local_path(&lock.retired_marker))
+                        .map_err(|e| e.to_string())?;
                     remote.lock_step(LockFault::LegacyRmdir)?;
                     std::fs::remove_dir(&lock.retired).map_err(|e| e.to_string())?;
                 }
