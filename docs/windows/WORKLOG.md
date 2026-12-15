@@ -1741,8 +1741,9 @@ Ignored: `windows_openssh_server_is_rejected_by_the_private_file_gate`
 
 ## 27. NSIS-установщик — 2026-12-15T11:56+03:00
 
-Сборка: `.build/build-installer.cmd` (добавлен в этом же коммите, что и
-§26) — `node scripts/tauri.mjs build --bundles nsis`. Все кэши и профили
+Сборка: `.build/build-installer.cmd` (скрипт стенда; `.build/` в
+`.gitignore`, в репозиторий не входит) —
+`node scripts/tauri.mjs build --bundles nsis`. Все кэши и профили
 сборки выведены на `D:`/`E:`: `CARGO_HOME`, `CARGO_TARGET_DIR`, `TEMP`,
 `TMP`, `USERPROFILE`, `LOCALAPPDATA`, `APPDATA`, `npm_config_cache`.
 Бандлер скачал NSIS 3.13 и `nsis_tauri_utils` 0.6.1 в кэш на `E:`;
