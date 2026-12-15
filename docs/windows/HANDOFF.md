@@ -8,16 +8,14 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 Нативный стенд: `ssh 102`, Windows 11 Pro `10.0.26300` x64, пользователь `dimadr`, компьютер `DMITRY`, русская локаль; рабочая копия `D:\Development\Fernruf`.
 Подробный журнал работ, ошибок и проверок: `docs/windows/WORKLOG.md`.
 
-Статус на 2026-12-14: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
+Статус на 2026-12-15: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
 `degraded=false`). В Windows включены SecureFs, ConPTY/Job,
 `backup`, `host_setup`, `workspace_snapshot`, `sftp` и `sync`; upstream 0.8.5
-влит. Windows: `backup::` 20/20, `sftp::tests_windows` 5 passed + 1
-ignored, `sync::tests::` (включая ASTRA) и `applock::tests::` 13/13 зелёные,
-`node --test` 117/117, `npm run check` без ошибок; macOS
-`cargo check --lib` и Unix-SFTP 11/11 чисты. GUI подтвердил успешное
-SSH-подключение. Остаются локальное восстановление SFTP, FR-011/FR-012,
-NSIS и пересборка exe. Актуальный статус и история —
-`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–23.
+влит. Полный Rust-набор в обычном интерактивном сеансе — 130 passed,
+0 failed, 1 ignored; FR-011/FR-012 проверены на реальном
+`OpenSSH_for_Windows_9.5p2` (`WORKLOG.md` §26). Остаются внешний SFTP E2E к
+Windows OpenSSH, NSIS и финальная пересборка exe. Актуальный статус и
+история — `WORKLOG.md`, раздел «Stage 1 — Current Status», §18–26.
 
 Добавлено 13.12, вечер: причина регрессии SSH 0.8.5 установлена и
 исправлена (`49410ca`: пропуск операций стал разделяемым, как на Unix);
@@ -528,15 +526,21 @@ Windows-тестов.
    остался на `portable-pty`.
 3. ~~Stage 1.3: портировать `backup`, `host_setup`, `workspace_snapshot` и
    `sftp`~~ — выполнено; `backup::` 20/20, SFTP 5 local + gate, см. §19.
-   Следующий модуль — `sync`; после него — нативные тесты и запись в
-   `WORKLOG.md`.
-4. Вынести общие FR-011/FR-012 helpers из `host_setup` в platform-neutral код
-   и снять матрицу ошибок на реальном `ssh.exe`.
-5. Реализовать `Paths` (Known Folders), `OpenSsh` (resolver/trust/agent) и
-   `SecureFs` (ACL/reparse/atomic replace) до портирования host setup/TOFU.
-6. Проверить `ssh -G`, аргументы 9.5p2, ProxyJump/ProxyCommand, CRLF и
-   `known_hosts`.
-7. Собрать Tauri/WebView2/NSIS нативно; проверить иконки, ресурсы и installer.
+4. ~~`sync` и `applock`~~ — выполнено 14.12 (`02c8e09`): `sync` собран на
+   Windows с нативным guard-файлом и ASTRA-тестами, App Lock использует
+   Credential Manager.
+5. ~~Локальное восстановление SFTP~~ — выполнено 15.12 (`6e91066`):
+   `recovery.json` в приватном слоте, `recover_local` при листинге,
+   проверяемое переименование, `probe_exclusive` как аналог
+   `AT_NODELETEBUSY`.
+6. ~~Матрица FR-011/FR-012 на реальном `ssh.exe`~~ — выполнено 15.12:
+   ConPTY-тест пароля (без эха, resize) и классификатор слов Windows
+   OpenSSH, см. §26.
+7. ~~native `ssh -G` с private DACL~~ — покрыто
+   `host_setup::windows_tests::save_remove_and_backup_work_on_windows`
+   (staging-файл с приватным DACL читается `ssh -G`).
+8. Остаются: внешний SFTP E2E к Windows OpenSSH, NSIS и финальная
+   пересборка exe.
 8. Только после зелёных gate'ов добавлять CI-job для продукта.
 
 ## 12. Правила и безопасность

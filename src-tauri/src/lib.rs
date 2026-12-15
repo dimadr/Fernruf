@@ -77,6 +77,8 @@ fn main_window(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 fn check_pending_restore(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    let _ = app;
     #[cfg(unix)]
     {
         use tauri_plugin_dialog::DialogExt;

@@ -2609,7 +2609,10 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, target.path().join(".ssh/id_test")).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&outside, target.path().join(".ssh/id_test")).unwrap();
+        if std::os::windows::fs::symlink_file(&outside, target.path().join(".ssh/id_test")).is_err() {
+            // Creating symlinks needs developer mode or SeCreateSymbolicLinkPrivilege.
+            return;
+        }
         let selection = ImportSelection {
             profiles: Vec::new(),
             groups: Vec::new(),
@@ -2628,7 +2631,10 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target.path().join(".ssh"), home.join(".ssh")).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(target.path().join(".ssh"), home.join(".ssh")).unwrap();
+        if std::os::windows::fs::symlink_dir(target.path().join(".ssh"), home.join(".ssh")).is_err() {
+            let _ = fs::remove_dir_all(home);
+            return;
+        }
         let error = import(&home, &archive, &selection, false, true).unwrap_err();
         assert!(error.contains("Символическая ссылка"));
         let _ = fs::remove_dir_all(home);

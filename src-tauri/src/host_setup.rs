@@ -1903,4 +1903,41 @@ mod windows_tests {
         assert!(status.success(), "junction created");
         assert_eq!(save(&f.0, &entry("x")).unwrap_err().code, "ssh_dir");
     }
+
+    #[test]
+    fn windows_openssh_error_words_are_classified() {
+        // Captured from the system OpenSSH client on Windows 11 10.0.26300.
+        assert_eq!(
+            connection_failure(
+                "banner exchange: Connection to UNKNOWN port -1: Connection refused"
+            ),
+            Some("refused")
+        );
+        assert_eq!(
+            connection_failure("ssh: connect to host 10.255.255.1 port 22: Connection timed out"),
+            Some("timeout")
+        );
+        assert_eq!(
+            connection_failure(
+                "ssh: Could not resolve hostname no-such-host.invalid: \u{041d}\u{0435} \u{0443}\u{0434}\u{0430}\u{043b}\u{043e}\u{0441}\u{044c} \u{043d}\u{0430}\u{0439}\u{0442}\u{0438} \u{0443}\u{0437}\u{0435}\u{043b}."
+            ),
+            Some("dns")
+        );
+        assert_eq!(
+            connection_failure(
+                "dimadr@127.0.0.1: Permission denied (publickey,password,keyboard-interactive)."
+            ),
+            Some("auth")
+        );
+        assert_eq!(
+            connection_failure(
+                "No ED25519 host key is known for 127.0.0.1 and you have requested strict checking.\r\nHost key verification failed."
+            ),
+            Some("hostkey")
+        );
+        // The client prints the Windows known_hosts path with backslashes; only
+        // the reason words are read, never the path.
+        let changed = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\nOffending ED25519 key in E:\\Development\\Fernruf\\fr\\kh_changed:1\r\nHost key verification failed.";
+        assert_eq!(connection_failure(changed), Some("changed"));
+    }
 }

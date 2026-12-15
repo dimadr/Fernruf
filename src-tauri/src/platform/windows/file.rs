@@ -456,8 +456,11 @@ pub fn probe_exclusive(path: &Path) -> io::Result<()> {
         )
     }
     .map_err(|error| {
+        // `win_error` keeps the HRESULT in the message but not as a raw OS
+        // code, so classify the sharing violation before wrapping it.
+        let sharing = (error.code().0 as u32) & 0xffff == ERROR_SHARING_VIOLATION.0;
         let error = win_error("CreateFileW(probe)", error);
-        let kind = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+        let kind = if sharing {
             io::ErrorKind::WouldBlock
         } else {
             error.kind()
@@ -888,6 +891,21 @@ mod tests {
             assert!(private_file(&link, false).is_err());
             let _ = fs::remove_file(&link);
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn probe_exclusive_sees_another_open_handle() {
+        let Some(dir) = acl_test_dir("probe") else {
+            return;
+        };
+        let path = dir.join("data");
+        write_atomic(&path, b"data").unwrap();
+        let held = fs::File::open(&path).unwrap();
+        let error = probe_exclusive(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        drop(held);
+        probe_exclusive(&path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

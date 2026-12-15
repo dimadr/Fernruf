@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
 };
+#[cfg(unix)]
 use tokio::process::Command;
 
 struct Temp(PathBuf);

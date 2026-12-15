@@ -2,9 +2,10 @@
 
 Status: design and probe plan, plus a native read-only probe on Windows 11 x64
 (build 26300). The probe confirmed the system binary, version, signature, PATH,
-`.ssh` layout and the disabled agent. Runtime FR-011/FR-012 checks and the
-product adapter are still **unconfirmed**; each statement marked that way still
-needs the check listed next to it.
+`.ssh` layout and the disabled agent. Runtime FR-011/FR-012 checks were
+confirmed on 2026-12-15 with `OpenSSH_for_Windows_9.5p2` (see the matrix and
+`WORKLOG.md` §26); the remaining product-adapter statements keep their status
+next to them.
 
 Scope: the Windows port of Fernruf's OpenSSH integration. FR-011 (password
 authentication) and FR-012 (SSH error classification) are being implemented for
@@ -286,12 +287,12 @@ code parses and type-checks.
 | 1 | System `ssh.exe` resolved through `GetSystemDirectoryW` | probe script | unconfirmed |
 | 2 | Fake `ssh.exe` in current directory and earlier in `PATH` is not executed | lab harness | unconfirmed |
 | 3 | Authenticode and version recorded; trust failure is rejected before execution | probe + test build | unconfirmed |
-| 4 | `ssh -G` parses the same fixture on Windows | fixture config | unconfirmed |
+| 4 | `ssh -G` parses the same fixture on Windows | fixture config | confirmed: `save_remove_and_backup_work_on_windows` runs `ssh -G -F <private staging>` |
 | 5 | `.ssh\config` and `known_hosts` use the canonical profile, CRLF preserved | fixture | unconfirmed |
 | 6 | Agent stopped/disabled/empty/running are distinguished; no auto-start | service toggles | unconfirmed |
 | 7 | `ssh-add -c` and `-t` are enforced or rejected, never silently dropped | manual lab | unconfirmed |
-| 8 | Password prompt appears in ConPTY, input works, password not echoed | lab SSH server | unconfirmed |
-| 9 | FR-012 classification for refused/timeout/DNS/auth/host-key cases | fixture server | unconfirmed |
+| 8 | Password prompt appears in ConPTY, input works, password not echoed | lab SSH server | confirmed: `ssh_password_prompt_is_not_echoed_and_survives_resize` (opt-in, local sshd; resize checked, Backspace not separately) |
+| 9 | FR-012 classification for refused/timeout/DNS/auth/host-key cases | fixture server | confirmed: real client matrix + `windows_openssh_error_words_are_classified` |
 | 10 | ProxyJump child cannot be hijacked from `PATH` | fake `ssh.exe` | unconfirmed |
 | 11 | ProxyCommand metacharacters and spaces survive quoting | fixture config | unconfirmed |
 | 12 | Private key ACL is accepted by Windows OpenSSH | real `ssh.exe` | unconfirmed |

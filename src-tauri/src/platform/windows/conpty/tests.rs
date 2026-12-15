@@ -129,3 +129,62 @@ fn closing_terminates_the_whole_job() {
     assert!(report.pseudo_console_closed, "{report:?}");
     assert!(!report.degraded, "{report:?}");
 }
+
+/// FR-011 runtime check against the local Windows OpenSSH server.
+///
+/// The test proves that the real `ssh.exe` asks for a password through the
+/// ConPTY, that the typed password is not echoed into the terminal buffer, and
+/// that a resize while the prompt is open does not break the session. It uses
+/// one deliberately wrong password, so the account must allow password
+/// authentication and no lockout after a single failure.
+#[test]
+#[ignore = "requires the local Windows OpenSSH server with password authentication"]
+fn ssh_password_prompt_is_not_echoed_and_survives_resize() {
+    let temp = std::env::temp_dir().join(format!("fernruf-ssh-pw-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let user = std::env::var("USERNAME").unwrap();
+    let config = temp.join("config");
+    std::fs::write(
+        &config,
+        format!(
+            "Host fr-pw\n    HostName 127.0.0.1\n    User {user}\n    Port 22\n    PreferredAuthentications password,keyboard-interactive\n    PubkeyAuthentication no\n    StrictHostKeyChecking no\n    UserKnownHostsFile {}\n    GlobalKnownHostsFile NUL\n    ConnectTimeout 5\n    NumberOfPasswordPrompts 1\n",
+            temp.join("known_hosts").display()
+        ),
+    )
+    .unwrap();
+    let program = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32")
+        .join("OpenSSH")
+        .join("ssh.exe");
+    let pty = ConPty::spawn(&SpawnRequest {
+        program,
+        arguments: vec![
+            "-tt".into(),
+            "-F".into(),
+            config.to_string_lossy().into_owned(),
+            "fr-pw".into(),
+        ],
+        cwd: Some(temp.clone()),
+        environment: Vec::new(),
+        cols: 80,
+        rows: 24,
+    })
+    .unwrap();
+
+    read_until(&pty, "password:", Duration::from_secs(15));
+    pty.resize(120, 40).unwrap();
+    pty.resize(80, 24).unwrap();
+    let secret = "fernruf-wrong-password";
+    pty.write(format!("{secret}\r").as_bytes(), Duration::from_secs(5))
+        .unwrap();
+    let output = read_until(&pty, "Permission denied", Duration::from_secs(20));
+    assert!(
+        !String::from_utf8_lossy(&output).contains(secret),
+        "ssh echoed the password: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(wait_exit(&pty, Duration::from_secs(10)), 255);
+    let report = pty.shutdown(Duration::from_secs(5));
+    assert!(!report.degraded, "{report:?}");
+    let _ = std::fs::remove_dir_all(&temp);
+}

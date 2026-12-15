@@ -40,21 +40,22 @@ release и GitHub Actions не выполнялись.
 
 ## Stage 1 — Current Status
 
-Обновлено 2026-12-13. Ветка включает upstream 0.8.5 (`91e2deb`) и Windows SFTP (§19).
-Начата адаптация блокировки Sync (§20). Результаты 89/89 Rust и 117/117 JS
-относятся к merge (§18). Проверки portable 0.8.5 приведены отдельно в §21.
-Регрессия SSH 0.8.5 (`LockFileEx`) исправлена в `49410ca`; успешное
-подключение в интерфейсе пока не подтверждено — §22.
+Обновлено 2026-12-15. Ветка включает upstream 0.8.5 (`91e2deb`) и
+Windows SFTP/восстановление (§19, §25). Sync и App Lock портированы
+(`02c8e09`); полный Rust-набор в обычном интерактивном сеансе — 130 passed,
+0 failed, 1 ignored. Регрессия SSH 0.8.5 (`LockFileEx`) исправлена в
+`49410ca`; GUI подтвердил подключение — §22. FR-011/FR-012 сняты на
+реальном `ssh.exe` — §26.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
 
 | Этап | Статус | Результат |
 | --- | --- | --- |
 | 1.1 `local::private_file` + `window_geometry` | завершён | Windows-safe `SecureFs`: private DACL, отказ от reparse/hardlink, атомарная замена `window.json`; нативные тесты зелёные |
 | 1.2 `terminal.rs` / ConPTY + Job | завершён | `platform/windows/conpty`: ConPTY + управляемый Job Object, bounded close, `degraded`; `terminal.rs` разделён по `cfg`; `portable-pty` остался только Unix-веткой; 55/55 native |
-| 1.3 Портирование модулей | в работе | Windows SFTP 5 passed, 1 ignored, backup 20/20. Команды Sync отключены. Восстановление backup после аварии не реализовано |
-| 1.4 `applock` | не начат | Windows Credential Manager/Hello |
-| 1.5 FR-011/FR-012 | не начат | runtime-матрица на реальном `ssh.exe`, включая native `ssh -G` с private DACL |
-| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` 15:21 (7 982 080 байт, `e35cd25`) собран и запущен; падение по кнопке SSH исправлено (`Confirmations`); legacy-раскладки, список серверов только из SSH-конфига, refresh по фокусу и `CREATE_NO_WINDOW` проверены интерактивно 12.12; upstream 0.8.5 влит; остаётся NSIS и пересборка exe после merge |
+| 1.3 Портирование модулей | завершён | Windows SFTP 5 passed + 1 ignored, `backup::` 20/20, `host_setup`/`workspace_snapshot`/`sync` портированы; восстановление backup после аварии остаётся отдельным пунктом |
+| 1.4 `applock` | завершён 14.12 | Windows Credential Manager; при повышенном токене `CRED_PERSIST_LOCAL_MACHINE` возвращает `0x80070520`, приложение работает per-user |
+| 1.5 FR-011/FR-012 | завершён 15.12 | ConPTY-тест пароля (без эха, resize) и матрица слов Windows OpenSSH на реальном `ssh.exe` 9.5p2, см. §26 |
+| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` собран; остаются NSIS и финальная пересборка после последних изменений |
 
 ### Выполнено
 
@@ -1642,3 +1643,92 @@ tauri/custom-protocol` из `src-tauri`, затем копирование
   проверенные `verify_private` (один жёсткий линк, приватный DACL).
 - Полный набор тестов запускается в интерактивной сессии: тесты Credential
   Manager в session 0 возвращают `0x80070520`.
+
+## 26. FR-011/FR-012 на реальном ssh.exe и полный прогон — 2026-12-15T11:05+03:00
+
+Проверки выполнены на стенде `ssh 102` (Windows 11 Pro 10.0.26300,
+`OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2`, локальный `sshd` на
+`127.0.0.1:22`). Все временные файлы — на `E:`; системный sshd, его
+конфигурация, служба агента и права не изменялись.
+
+### FR-011: пароль в ConPTY
+
+Добавлен opt-in тест
+`platform::windows::conpty::tests::ssh_password_prompt_is_not_echoed_and_survives_resize`
+(по умолчанию `#[ignore]`, чтобы не выполнять попытку входа на чужих
+машинах). Тест запускает настоящий `ssh.exe` через `ConPty` с временным
+конфигом на `E:`, `PreferredAuthentications password,keyboard-interactive`,
+`PubkeyAuthentication no` и `NumberOfPasswordPrompts 1`.
+
+Проверено:
+
+- приглашение `password:` появляется в ConPTY;
+- введённый неверный пароль не попадает в выходной буфер (эха нет);
+- `resize(120, 40)` и `resize(80, 24)` при открытом приглашении не ломают
+  сессию;
+- после отказа `ssh` завершается с кодом `255`, Job закрывается без
+  `degraded`.
+
+Команда: `test-e.cmd platform::windows::conpty::tests::ssh_password_prompt_is_not_echoed_and_survives_resize -- --ignored --exact --test-threads=1`.
+Результат: 1 passed, 0 failed (0.24 s). Backspace в этом тесте не
+проверялся отдельно: он обрабатывается терминалом до `ssh`, а не
+классификатором OpenSSH.
+
+### FR-012: слова ошибок
+
+Сняты ответы реального клиента (все временные known_hosts/конфиги на `E:`):
+
+| Случай | Фактический текст Windows | Код |
+| --- | --- | --- |
+| Отказ, порт 1 | `banner exchange: Connection to UNKNOWN port -1: Connection refused` | `refused` |
+| Таймаут, `10.255.255.1:22` | `ssh: connect to host 10.255.255.1 port 22: Connection timed out` | `timeout` |
+| DNS, `.invalid` | `ssh: Could not resolve hostname no-such-host.invalid: <локальный текст>` | `dns` |
+| Неверный ключ | `dimadr@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).` | `auth` |
+| Неизвестный ключ | `No ED25519 host key is known for 127.0.0.1 and you have requested strict checking.` + `Host key verification failed.` | `hostkey` |
+| Изменившийся ключ | `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` + `Offending ED25519 key in E:\...\kh_changed:1` | `changed` |
+
+Отличие от macOS: для закрытого локального порта Windows-клиент печатает
+`banner exchange: Connection to UNKNOWN port -1`, а не
+`connect to host ... port ...`; классификатор ищет `connection refused` и
+поэтому код сохраняется. Локализованный хвост DNS-ошибки не влияет на
+разбор: английский префикс `Could not resolve hostname` остаётся.
+
+Добавлен тест
+`host_setup::windows_tests::windows_openssh_error_words_are_classified` с
+этими строками (включая путь known_hosts с обратными слэшами). Результат:
+`host_setup::windows_tests::` — 4 passed, 0 failed.
+
+### `ssh -G` и private DACL
+
+Тест `host_setup::windows_tests::save_remove_and_backup_work_on_windows`
+проходит через `save` → `replace_config_checked` → `check_saved_entry`,
+то есть `ssh -G -F <staging>` читает staging-файл, созданный с приватным
+DACL. Это закрывает native-проверку `ssh -G` с private DACL; отдельный
+тест не нужен.
+
+### Полный набор
+
+Интерактивная задача планировщика без повышения прав:
+`130 passed; 0 failed; 1 ignored; finished in 560.23s`. Ignored —
+`windows_openssh_server_is_rejected_by_the_private_file_gate` (нужен
+локальный alias `fernruf-test` к Windows OpenSSH server, которого нет в
+пользовательском `~/.ssh/config`).
+
+Причины, по которым полный набор нельзя запускать с `RunLevel Highest`:
+
+- `CredWriteW` с `CRED_PERSIST_LOCAL_MACHINE` в повышенном токене
+  возвращает `0x80070520` (`ERROR_NO_SUCH_LOGON_SESSION`); с
+  `CRED_PERSIST_SESSION` запись проходит. `cmdkey` в том же повышенном
+  сеансе работает, но это не делает machine-persistent запись доступной
+  через API. Приложение и установщик Tauri NSIS работают per-user без
+  повышения; при запуске «от имени администратора» App Lock и ключ
+  восстановления SFTP не сохранятся. Это ограничение нужно явно
+  показывать в документации/при ошибке.
+- Создание символических ссылок без developer mode/привилегии
+  `SeCreateSymbolicLink` возвращает `1314`; тест
+  `backup::tests::refuses_symlinked_destinations` теперь пропускается,
+  если ссылку создать нельзя (как уже делал SFTP-тест).
+
+Добавлен тест `platform::windows::file::tests::probe_exclusive_sees_another_open_handle`:
+пустой режим совместного доступа даёт `WouldBlock`, пока файл удерживает
+другой дескриптор, и успех после его закрытия.
