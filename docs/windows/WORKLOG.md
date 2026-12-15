@@ -55,7 +55,7 @@ Windows SFTP/восстановление (§19, §25). Sync и App Lock пор�
 | 1.3 Портирование модулей | завершён | Windows SFTP 5 passed + 1 ignored, `backup::` 20/20, `host_setup`/`workspace_snapshot`/`sync` портированы; восстановление backup после аварии остаётся отдельным пунктом |
 | 1.4 `applock` | завершён 14.12 | Windows Credential Manager; при повышенном токене `CRED_PERSIST_LOCAL_MACHINE` возвращает `0x80070520`, приложение работает per-user |
 | 1.5 FR-011/FR-012 | завершён 15.12 | ConPTY-тест пароля (без эха, resize) и матрица слов Windows OpenSSH на реальном `ssh.exe` 9.5p2, см. §26 |
-| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` собран; остаются NSIS и финальная пересборка после последних изменений |
+| 1.6 Tauri/WebView2/NSIS | в работе | portable `Fernruf.exe` и NSIS `Fernruf_0.8.5_x64-setup.exe` собраны (§27); установка/удаление не проверялись — per-user NSIS пишет в профиль на `C:`, нужно разрешение владельца |
 
 ### Выполнено
 
@@ -1766,3 +1766,18 @@ Tauri ставит приложение per-user в `%LOCALAPPDATA%\Fernruf` и 
 валидацией файла; для функциональной проверки нужно разрешение на
 установку в профиль пользователя (или сборка с `installMode`, который
 явно указывает каталог на `D:`/`E:`).
+
+### Пересборка portable exe
+
+После §26 и NSIS-сборки `.build/build-release.cmd` пересобрал
+`D:\Development\Fernruf\.build\glm\Fernruf.exe` (финальный прогон:
+`Finished release profile ... in 6m 25s`, `BUILD_OK`):
+
+- размер 9 055 232 байта, 15.12.2026 10:03 (часы стенда);
+- SHA-256 `CC4F0B863E9AF1C94C12167129E698391E8C95DA57634D66DAE800E4E5A604C5`;
+- `Get-AuthenticodeSignature` — `NotSigned`; `Patched: False`.
+
+Первый запуск скрипта через `Start-Process` оборвался после `vite build`
+без записи в лог; повторный запуск из `cmd` прошёл полностью. Причина
+обрыва не установлена (вероятно, процесс был завершён вместе с
+родительской оболочкой до начала `cargo`); повторяемый результат получен.

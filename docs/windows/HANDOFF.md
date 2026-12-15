@@ -13,9 +13,12 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 `backup`, `host_setup`, `workspace_snapshot`, `sftp` и `sync`; upstream 0.8.5
 влит. Полный Rust-набор в обычном интерактивном сеансе — 132 passed,
 0 failed, 2 ignored; FR-011/FR-012 проверены на реальном
-`OpenSSH_for_Windows_9.5p2` (`WORKLOG.md` §26). Остаются внешний SFTP E2E к
-Windows OpenSSH, NSIS и финальная пересборка exe. Актуальный статус и
-история — `WORKLOG.md`, раздел «Stage 1 — Current Status», §18–26.
+`OpenSSH_for_Windows_9.5p2` (`WORKLOG.md` §26). NSIS собран (§27:
+`Fernruf_0.8.5_x64-setup.exe`, 3 272 589 байт, без подписи); установка не
+выполнялась, потому что per-user NSIS пишет в профиль на `C:` и нужно
+отдельное разрешение. Остаются внешний SFTP E2E к Windows OpenSSH,
+проверка установщика и пересборка portable exe. Актуальный статус и
+история — `WORKLOG.md`, раздел «Stage 1 — Current Status», §18–27.
 
 Добавлено 13.12, вечер: причина регрессии SSH 0.8.5 установлена и
 исправлена (`49410ca`: пропуск операций стал разделяемым, как на Unix);
