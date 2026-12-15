@@ -151,40 +151,44 @@ must be tested with Windows paths. Unsupported tokens are rejected, not guessed.
 
 ## 5. Agent
 
-The Windows OpenSSH agent is a service, not a Unix socket:
+The Windows OpenSSH Authentication Agent uses the service `ssh-agent` and
+the default named pipe `\\.\pipe\openssh-ssh-agent`.
 
-- service name `ssh-agent`, display name "OpenSSH Authentication Agent";
-- named pipe `\\.\pipe\openssh-ssh-agent`;
-- `SSH_AUTH_SOCK` is normally not set, and its presence is not proof of an
-  agent. Reject Unix socket paths on Windows.
+### Endpoint selection (W21, a95abb3)
 
-Detection:
+[AgentPipe](../../src-tauri/src/platform/windows/agent.rs) pins one endpoint
+per operation. [Host unlock](../../src-tauri/src/auth.rs) reads the effective
+IdentityAgent from the current host configuration.
 
-Native probe: service `ssh-agent` is `Stopped` with start type `Disabled`; no
-`ssh-agent` process and no `\\.\pipe\openssh-ssh-agent`; `SSH_AUTH_SOCK` is not
-set; `ssh-add -l` returns `exit=2` and `Error connecting to agent`. The probe
-did not start or enable the service.
+- `none` disables the operation. An explicit local pipe wins over the
+  inherited value. `SSH_AUTH_SOCK` and `$SSH_AUTH_SOCK` require that variable.
+- With no directive, use the inherited value if present, otherwise the
+  default. Reject an empty, malformed or non-Unicode value without retrying
+  against another agent.
+- Accept `\\.\pipe\name` and `//./pipe/name` with a case-insensitive
+  prefix. Allow a single nonempty name of letters, numbers, dots, hyphens
+  and underscores, with no trailing dot. Limit the entire path to 256 UTF-16
+  code units. This validates the local address only, not the pipe owner.
 
-- Run `ssh-add.exe -l` with a bounded timeout (10 seconds is enough on a local
-  machine). Exit code 0 means keys exist, 1 means no identities, 2 means the
-  agent is unavailable. Do not treat the text alone as authority.
-- Query the service state to distinguish "running but empty", "stopped",
-  "disabled" and "not installed". Do not start, enable or elevate the service
-  automatically. Password and key-file SSH must still work when the service is
-  disabled.
-- Support only the default pipe plus validated custom named-pipe targets.
-- Clear prompt buffers and never log key material.
+The trusted `ssh-add -l` probe (5 s timeout) and add both receive the same
+canonical SSH_AUTH_SOCK. This also applies to the optional new-key flow in
+[host_setup.rs](../../src-tauri/src/host_setup.rs) via ConPTY. Exit codes
+0 and 1 mean identities and empty agent respectively. Other results mean
+unavailable. The probe does not diagnose the service state or change it.
+
+[CredUI askpass](../../src-tauri/src/platform/windows/askpass.rs) requires
+a pipe for stdout, requests no persistence and writes a single UTF-8 reply
+directly with WriteFile. It wipes the user, password and reply arrays on
+success, cancellation, invalid input and write failure before process exit.
 
 ### `confirm` and `lifetime`
 
-`ssh-add -c` (confirm) and `ssh-add -t` (lifetime) are used by the existing
-key-setup policy. **Unconfirmed:** whether the Windows OpenSSH `ssh-add`
-implements and enforces both.
-
-Acceptance rule: if the requested constraint is unsupported, do not add the key
-without it. Fail with a clear message, or require an explicit, recorded owner
-approval. Default is fail closed. The probe records `ssh-add -l`; the constraint
-test must be a separate manual lab step because it changes the agent state.
+Host unlock forwards `-c` and `-t` together when both are requested.
+Unsupported policy values and failed additions return an error. Fernruf
+never retries without a requested constraint. Automated checks cover argument
+selection and simulated prompt results. Enforcement by a running agent,
+custom pipe support in the installed OpenSSH client and a real CredUI
+dialog require a separate interactive lab session with a disposable key.
 
 ### Persistence
 
@@ -289,8 +293,8 @@ code parses and type-checks.
 | 3 | Authenticode and version recorded; trust failure is rejected before execution | probe + test build | confirmed: `WinVerifyTrust` (embedded/catalog) + publisher + file identity every resolution; `windows_ssh_binary_reports_a_version`; tampered-file test not run |
 | 4 | `ssh -G` parses the same fixture on Windows | fixture config | confirmed: `save_remove_and_backup_work_on_windows` runs `ssh -G -F <private staging>` |
 | 5 | `.ssh\config` and `known_hosts` use the canonical profile, CRLF preserved | fixture | unconfirmed |
-| 6 | Agent stopped/disabled/empty/running are distinguished; no auto-start | service toggles | confirmed for stopped/disabled on the bench (`Status.Stopped`, `StartType.Disabled` unchanged); empty/running via `agent::tests::classifies_running_empty_and_unavailable_agent`; live running agent not exercised (service stays disabled) |
-| 7 | `ssh-add -c` and `-t` are enforced or rejected, never silently dropped | manual lab | unconfirmed |
+| 6 | Consistent local agent selection, no auto-start | Windows tests | default and custom selections, invalid paths and exit codes covered. Running agent and real CredUI not exercised |
+| 7 | Requested confirm and lifetime constraints survive unlock | policy test + manual lab | argument handling covered. Agent enforcement not exercised |
 | 8 | Password prompt appears in ConPTY, input works, password not echoed | lab SSH server | confirmed: `ssh_password_prompt_is_not_echoed_and_survives_resize` (opt-in, local sshd; resize checked, Backspace not separately) |
 | 9 | FR-012 classification for refused/timeout/DNS/auth/host-key cases | fixture server | confirmed: real client matrix + `windows_openssh_error_words_are_classified` |
 | 10 | ProxyJump child cannot be hijacked from `PATH` | fake `ssh.exe` | unconfirmed |
