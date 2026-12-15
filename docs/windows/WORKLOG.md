@@ -1993,3 +1993,9 @@ JS-тесты `tests/*.test.mjs` — `NODE_TESTS_OK`.
 `platform::paths::tests::profile_root_must_be_an_absolute_directory`,
 `sync::tests::cancelled_sync_releases_or_leaves_recoverable_intent`,
 `sync::tests::astra_admission_barrier`.
+
+## 31. Повторный аудит Windows — Backup и SSH config
+
+N01, W01, W03, W04. Ошибки ReplaceFileW сохраняют recovery и staging, второй обмен удаляет только проверенный собственный снимок. Сравнение и удаление выполняются через один эксклюзивный handle. Повторный откат принимает уже возвращённый оригинал, обходит только начатые шаги. Ошибка очистки сохраняет Committed/RolledBack и блокирует SSH до успешного повтора, не запускает обратную транзакцию.
+
+Стенд ssh 102, 6/6 PASS. Backup — обрыв после первой публикации, повторный обрыв при reconcile, конфликт очистки после commit. Config — внешняя правка, ошибка 1177 с перенесённым оригиналом (инъекция ошибки), вторая правка при возврате. Старые неоднозначные конфликты без доказанного состояния автоматически не разрешаются.

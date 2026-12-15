@@ -1018,19 +1018,31 @@ fn publish_config_with_hook(
     original: &ConfigSnapshot,
     before_replace: impl FnOnce(),
 ) -> Result<(), Failure> {
-    use crate::platform::windows::file::{probe_exclusive, replace_preserving_backup};
+    publish_with_replace(config, staging, original, before_replace,
+        crate::platform::windows::file::replace_preserving_backup)
+}
+
+#[cfg(windows)]
+fn publish_with_replace(
+    config: &Path,
+    staging: &Path,
+    original: &ConfigSnapshot,
+    before_replace: impl FnOnce(),
+    mut replace_preserving_backup: impl FnMut(&Path, &Path, &Path) -> io::Result<()>,
+) -> Result<(), Failure> {
+    use crate::platform::windows::file::replace_exclusive;
     use crate::backup::transaction::Dir;
 
     if original.identity.is_none() {
-        // Exclusive publication of a new file, even if an editor creates it at this instant.
-        return fs::hard_link(staging, config).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                Failure::new("config_changed", config.display().to_string())
+        return replace_exclusive(staging, config).map_err(|e| {
+            Failure::new(if e.kind() == io::ErrorKind::AlreadyExists {
+                "config_changed"
             } else {
-                Failure::new("config_write", error.to_string())
-            }
+                "config_write"
+            }, e.to_string())
         });
     }
+    let incoming = read_config(staging)?;
     if read_config(config)? != *original {
         return Err(Failure::new("config_changed", config.display().to_string()));
     }
@@ -1051,50 +1063,48 @@ fn publish_config_with_hook(
         }
     };
     before_replace();
-    if let Err(error) = replace_preserving_backup(config, staging, &retained) {
-        let _ = private.discard("config", false);
-        let _ = root.discard(&slot, true);
-        return Err(Failure::new(
-            if error.kind() == io::ErrorKind::NotFound {
-                "config_changed"
-            } else {
-                "config_write"
-            },
-            format!("{} ({error})", config.display()),
-        ));
-    }
+    // Even on failure (notably ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) the
+    // displaced object may already be the only original under retained.
+    replace_preserving_backup(config, staging, &retained).map_err(|err| {
+        Failure::new("config_write", format!("{} ({err}), {}, {}",
+            config.display(), retained.display(), staging.display()))
+    })?;
 
-    // The displaced object may be an external editor's new file, or an open
-    // writer may still hold it. Only an idle, unchanged object may be removed.
-    let displaced = read_config(&retained);
-    let unchanged = displaced.as_ref().is_ok_and(|snapshot| snapshot == original);
-    if unchanged && probe_exclusive(&retained).is_ok() {
-        if let Err(error) = private.discard("config", false) {
-            eprintln!("Fernruf config recovery cleanup: {error}");
-        } else if let Err(error) = root.discard(&slot, true) {
-            eprintln!("Fernruf config recovery cleanup: {error}");
-        }
+    if discard_config_if_ours(&retained, original).is_ok() {
+        drop(private);
+        let _ = root.discard(&slot, true);
         return Ok(());
     }
 
-    // Preserve the external edit: swap it back into the public name and keep
-    // the new content under the private slot name only until it is removed.
-    let ours = format!("ours-{}", uuid::Uuid::new_v4());
-    let ours_path = parent.join(&slot).join(&ours);
-    match replace_preserving_backup(config, &retained, &ours_path) {
-        Ok(()) => {
-            let _ = private.discard(&ours, false);
-            let _ = root.discard(&slot, true);
-            Err(Failure::new(
-                "config_changed",
-                config.display().to_string(),
-            ))
-        }
-        Err(_) => Err(Failure::new(
-            "config_changed",
-            format!("{} ({})", config.display(), retained.display()),
-        )),
+    // A second editor may also have replaced the public name. Preserve
+    // the second displaced file unless it is demonstrably our publication.
+    let ours = parent.join(&slot).join("second");
+    let restored = replace_preserving_backup(config, &retained, &ours);
+    let detail = if restored.is_ok() && discard_config_if_ours(&ours, &incoming).is_ok() {
+        drop(private);
+        let _ = root.discard(&slot, true);
+        config.display().to_string()
+    } else {
+        format!("{} ({}, {})", config.display(), retained.display(), ours.display())
+    };
+    Err(Failure::new("config_changed", detail))
+}
+
+#[cfg(windows)]
+fn discard_config_if_ours(path: &Path, expected: &ConfigSnapshot) -> io::Result<()> {
+    use crate::platform::windows::file::{delete_held, file_identity, hold_file};
+    let mut held = hold_file(path, false)?;
+    let mut bytes = Vec::new();
+    if Some(file_identity(&held)?) != expected.identity
+        || held.metadata()?.len() != expected.bytes.len() as u64
+    {
+        return Err(io::Error::other("Config identity changed"));
     }
+    held.read_to_end(&mut bytes)?;
+    if bytes != expected.bytes {
+        return Err(io::Error::other("Config content changed"));
+    }
+    delete_held(&held)
 }
 
 // Once exchanged, the staging name may own an external editor's inode.
@@ -1224,6 +1234,8 @@ fn replace_config_checked(
         "config_write",
     )?;
     let mut backup = None;
+    #[cfg(windows)]
+    let mut submitted = false;
     let result = (|| {
         check(&staging)?;
         if !original.bytes.is_empty() {
@@ -1235,9 +1247,16 @@ fn replace_config_checked(
                 "backup",
             )?);
         }
+        #[cfg(windows)]
+        { submitted = true; }
         publish_config(config, &staging, original)
     })();
+    #[cfg(unix)]
     let _ = fs::remove_file(staging);
+    #[cfg(windows)]
+    if !submitted {
+        let _ = fs::remove_file(staging);
+    }
     // A rename can succeed even when a following directory sync fails.
     // Keep the snapshot on any ambiguous publication outcome.
     result?;
@@ -2107,6 +2126,43 @@ mod windows_tests {
         // the reason words are read, never the path.
         let changed = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\nOffending ED25519 key in E:\\Development\\Fernruf\\fr\\kh_changed:1\r\nHost key verification failed.";
         assert_eq!(connection_failure(changed), Some("changed"));
+    }
+
+    #[test]
+    fn ambiguous_replace_preserves_both_names() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let config = dir.join("config");
+        fs::write(&config, b"old").unwrap();
+        let original = read_config(&config).unwrap();
+        let staging = write_config_file(&dir, ".new-", b"new", 0o600, "config_write").unwrap();
+        let mut saved = PathBuf::new();
+        publish_with_replace(&config, &staging, &original, || {}, |dst, _, recovery| {
+            fs::write(dst, b"editor")?;
+            fs::rename(dst, recovery)?;
+            saved = recovery.to_owned();
+            Err(io::Error::from_raw_os_error(1177))
+        }).unwrap_err();
+        assert_eq!(fs::read(saved).unwrap(), b"editor");
+        assert_eq!(fs::read(staging).unwrap(), b"new");
+    }
+
+    #[test]
+    fn reverse_exchange_keeps_a_second_edit() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let config = dir.join("config");
+        fs::write(&config, b"old").unwrap();
+        let original = read_config(&config).unwrap();
+        let staging = write_config_file(&dir, ".new-", b"new", 0o600, "config_write").unwrap();
+        let mut second = PathBuf::new();
+        publish_with_replace(&config, &staging, &original, || {}, |dst, src, recovery| {
+            fs::write(dst, if second.as_os_str().is_empty() { "first" } else { "second" })?;
+            second = recovery.to_owned();
+            crate::platform::windows::file::replace_preserving_backup(dst, src, recovery)
+        }).unwrap_err();
+        assert_eq!(fs::read(config).unwrap(), b"first");
+        assert_eq!(fs::read(second).unwrap(), b"second");
     }
 
     #[test]

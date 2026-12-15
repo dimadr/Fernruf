@@ -662,12 +662,35 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u32> {
 /// of the Darwin busy-file probe used to quiesce a displaced file before it is
 /// hashed or restored. The probe itself opens and closes without writing.
 pub fn probe_exclusive(path: &Path) -> io::Result<()> {
+    exclusive(path, 0).map(drop)
+}
+
+/// Keep this handle alive from validation through deletion or publication.
+pub(crate) fn hold_file(path: &Path, write_acl: bool) -> io::Result<File> {
+    use windows::Win32::Storage::FileSystem::DELETE;
+    exclusive(path, DELETE.0 | if write_acl { WRITE_DAC.0 } else { 0 })
+}
+
+pub(crate) fn delete_held(file: &File) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()), FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }.map_err(|error| win_error("FileDispositionInfo", error))
+}
+
+fn exclusive(path: &Path, extra: u32) -> io::Result<File> {
     let label = path.display().to_string();
     let path = wide(path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_ptr()),
-            FILE_GENERIC_READ.0,
+            FILE_GENERIC_READ.0 | extra,
             FILE_SHARE_MODE(0),
             None,
             OPEN_EXISTING,
@@ -695,7 +718,10 @@ pub fn probe_exclusive(path: &Path) -> io::Result<()> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
         return Err(unsafe_file("not a regular file"));
     }
-    Ok(())
+    if info.nNumberOfLinks != 1 {
+        return Err(unsafe_file("hard link count is not one"));
+    }
+    Ok(file)
 }
 
 const LOCK_RETRY: Duration = Duration::from_millis(20);

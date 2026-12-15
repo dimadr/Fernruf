@@ -590,9 +590,11 @@ fn rollback_one(
 
     let original = entry.original.clone().expect("checked original");
     if matches(&Some(original.clone()), &live)
-        && matches(&Some(incoming.clone()), &held_incoming)
+        && (held_incoming.is_none() || matches(&Some(incoming.clone()), &held_incoming))
         && held_displaced.is_none()
     {
+        // Reconcile can restore the old object after an editor removed the
+        // incoming one. A crash here leaves both private names empty.
         return Ok(());
     }
     if matches(&None, &live)
@@ -618,6 +620,10 @@ fn rollback_one(
         // to put back while its public name is free.
         let (dir, name) = target.ok_or_else(|| error("Restore destination directory missing"))?;
         stage.move_entry(&displaced, &dir, &name)?;
+        #[cfg(test)]
+        if std::env::var_os("FERNRUF_TEST_RECUT").is_some() {
+            std::process::abort();
+        }
         let restored = dir.capture_optional(&name)?;
         require(
             matches(&Some(original), &restored),
@@ -651,62 +657,43 @@ fn rollback_one(
     ))
 }
 
+/// Validate and unlink the very same object. A missing slot is a
+/// previously completed cleanup step, including after process death.
+fn discard_recorded(stage: &Dir, name: &str, expected: &Option<Stamp>) -> Result<()> {
+    let held = match file::hold_file(&stage.child(name)?, false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let (actual, _) = capture_file(&held)?;
+    require(matches(expected, &Some(actual)), "Restore cleanup object changed")?;
+    file::delete_held(&held)
+}
+
 fn cleanup_journal(
-    journal: &mut journal::Journal,
+    journal: &journal::Journal,
     root: &Dir,
-    key: &journal::Key,
 ) -> Result<()> {
+    // Cleanup must never turn a durable commit into a rollback. A failure
+    // leaves HEAD in its terminal state and blocks access until retried.
+    let committed = match journal.state {
+        journal::State::Committed => true,
+        journal::State::RolledBack => false,
+        _ => return Err(error("Restore cleanup before final decision")),
+    };
     if let Some(stage) = optional_dir(root, &journal.id)? {
         stage.private()?;
-        let committed = journal.state == journal::State::Committed;
-        for i in 0..journal.files.len() {
-            let slot = stage_file(i);
-            let displaced = displaced_file(i);
-            if committed {
-                if stage.capture_optional(&slot)?.is_some() {
-                    return Err(conflict(
-                        journal,
-                        root,
-                        key,
-                        format!("Unexpected private file for {}", journal.files[i].path),
-                    ));
-                }
-                if stage.capture_optional(&displaced)?.is_some() {
-                    // A displaced inode may still have an external open writer.
-                    // Only remove it once the empty-share probe succeeds.
-                    stage.quiesce_any(&displaced)?;
-                    let actual = stage.capture_optional(&displaced)?;
-                    if !matches(&journal.files[i].original, &actual) {
-                        return Err(conflict(
-                            journal,
-                            root,
-                            key,
-                            format!("Unexpected private file for {}", journal.files[i].path),
-                        ));
-                    }
-                    stage.discard(&displaced, false)?;
-                }
+        for (i, entry) in journal.files.iter().enumerate() {
+            let (absent, discard, expected) = if committed {
+                (stage_file(i), displaced_file(i), &entry.original)
             } else {
-                if let Some(actual) = stage.capture_optional(&slot)? {
-                    if !matches(&journal.files[i].incoming, &Some(actual)) {
-                        return Err(conflict(
-                            journal,
-                            root,
-                            key,
-                            format!("Unexpected private file for {}", journal.files[i].path),
-                        ));
-                    }
-                    stage.discard(&slot, false)?;
-                }
-                if stage.capture_optional(&displaced)?.is_some() {
-                    return Err(conflict(
-                        journal,
-                        root,
-                        key,
-                        format!("Unexpected displaced file for {}", journal.files[i].path),
-                    ));
-                }
-            }
+                (displaced_file(i), stage_file(i), &entry.incoming)
+            };
+            require(stage.capture_optional(&absent)?.is_none(),
+                &format!("Unexpected restore object {}/{absent}", journal.id))?;
+            discard_recorded(&stage, &discard, expected).map_err(|e| {
+                error(format!("Restore cleanup pending {}/{discard}: {e}", journal.id))
+            })?;
         }
         // Keep every encrypted original until all displaced inodes have been checked.
         for i in 0..journal.files.len() {
@@ -728,7 +715,7 @@ fn recover_journal(
     match journal.state {
         journal::State::Conflict => return Err(conflict_error(journal)),
         journal::State::Committed | journal::State::RolledBack => {
-            cleanup_journal(journal, root, key)?;
+            cleanup_journal(journal, root)?;
             return Ok(());
         }
         journal::State::Prepared => {
@@ -749,7 +736,7 @@ fn recover_journal(
             }
             journal.state = journal::State::RolledBack;
             save_journal(journal, root, key)?;
-            cleanup_journal(journal, root, key)?;
+            cleanup_journal(journal, root)?;
             return Ok(());
         }
         journal::State::Applying | journal::State::RollingBack => {}
@@ -762,7 +749,9 @@ fn recover_journal(
     }
     journal.state = journal::State::RollingBack;
     save_journal(journal, root, key)?;
-    for i in (0..journal.files.len()).rev() {
+    // Never roll back an unattempted path, even if an editor changed it.
+    let attempted = journal.done + usize::from(journal.intent);
+    for i in (0..attempted).rev() {
         if let Err(error) = rollback_one(&journal.files[i], home, &stage, i) {
             let why = format!("{}: {error}", journal.files[i].path);
             return Err(conflict(journal, root, key, why));
@@ -774,7 +763,7 @@ fn recover_journal(
     journal.state = journal::State::RolledBack;
     save_journal(journal, root, key)?;
     drop(stage);
-    cleanup_journal(journal, root, key)
+    cleanup_journal(journal, root)
 }
 
 fn reconcile(home: &Dir, root: &Dir, key: &journal::Key) -> Result<()> {
@@ -791,7 +780,9 @@ fn reconcile(home: &Dir, root: &Dir, key: &journal::Key) -> Result<()> {
     }
     journal.state = journal::State::RollingBack;
     save_journal(&journal, root, key)?;
-    for i in (0..journal.files.len()).rev() {
+    // Never roll back an unattempted path, even if an editor changed it.
+    let attempted = journal.done + usize::from(journal.intent);
+    for i in (0..attempted).rev() {
         if let Err(error) = rollback_one(&journal.files[i], home, &stage, i) {
             let why = format!("{}: {error}", journal.files[i].path);
             return Err(conflict(&mut journal, root, key, why));
@@ -803,7 +794,7 @@ fn reconcile(home: &Dir, root: &Dir, key: &journal::Key) -> Result<()> {
     journal.state = journal::State::RolledBack;
     save_journal(&journal, root, key)?;
     drop(stage);
-    cleanup_journal(&mut journal, root, key)
+    cleanup_journal(&journal, root)
 }
 
 fn recover_locked(home: &Dir, root: &Dir) -> Result<()> {
@@ -840,6 +831,11 @@ mod crash_tests {
                 ];
                 let _ = restore(path, &files, None, |_| false);
                 panic!("child reached the end without stopping");
+            }
+            if std::env::var_os("FERNRUF_TEST_RESUME").is_some() {
+                let _access = access_at(path, Duration::ZERO).unwrap();
+                assert!(!journal_present(&root_at(path).unwrap()).unwrap());
+                return;
             }
             if conflict_after_crash {
                 let error = restore(
@@ -907,7 +903,15 @@ mod crash_tests {
         if conflict_after_crash {
             std::fs::write(path.join(".ssh/a"), b"external").unwrap();
         }
-        let restarted = child().output().unwrap();
+        let restarted = if conflict_after_crash {
+            let interrupted = child().env("FERNRUF_TEST_RECUT", "1").output().unwrap();
+            assert!(!interrupted.status.success());
+            assert_eq!(std::fs::read(path.join(".ssh/a")).unwrap(), b"old-a");
+            assert!(path.join(ROOT).join(journal::HEAD).exists());
+            child().env("FERNRUF_TEST_RESUME", "1").output().unwrap()
+        } else {
+            child().output().unwrap()
+        };
         assert!(
             restarted.status.success(),
             "stdout: {}\nstderr: {}",
@@ -923,6 +927,40 @@ mod crash_tests {
             assert_eq!(std::fs::read(path.join(".ssh/b")).unwrap(), b"old-b");
         }
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn committed_cleanup_conflict_never_rolls_back() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(home.join(".ssh").join(name), b"old").unwrap();
+        }
+        let files = [
+            Input::new(".ssh/a".into(), b"one", 0o600, true),
+            Input::new(".ssh/b".into(), b"two", 0o600, true),
+        ];
+        let root = root_at(&home).unwrap();
+        let pending = restore(&home, &files, None, |count| {
+            if count == 2 {
+                let j = journal::Journal::load(&root, &journal::key(false).unwrap()).unwrap();
+                std::fs::write(home.join(ROOT).join(j.id).join(displaced_file(1)), b"editor").unwrap();
+            }
+            false
+        }).unwrap();
+        assert!(pending);
+        let j = journal::Journal::load(&root, &journal::key(false).unwrap()).unwrap();
+        assert!(j.state == journal::State::Committed);
+        let slot = home.join(ROOT).join(j.id);
+        assert!(!slot.join(displaced_file(0)).exists());
+        assert!(access_at(&home, Duration::ZERO).is_err());
+        std::fs::rename(slot.join(displaced_file(1)), home.join("saved")).unwrap();
+        drop(access_at(&home, Duration::ZERO).unwrap());
+        assert_eq!(std::fs::read(home.join("saved")).unwrap(), b"editor");
+        assert_eq!(std::fs::read(home.join(".ssh/a")).unwrap(), b"one");
+        assert_eq!(std::fs::read(home.join(".ssh/b")).unwrap(), b"two");
+        drop(root);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1296,7 +1334,7 @@ pub(crate) fn restore(
             let mut disk = journal::Journal::load(&root, &key)?;
             root.sync()?;
             if disk.state == journal::State::Committed {
-                let cleanup = cleanup_journal(&mut disk, &root, &key);
+                let cleanup = cleanup_journal(&disk, &root);
                 if let Err(error) = cleanup {
                     eprintln!("Fernruf: restore committed, cleanup pending: {error}");
                     return Ok(true);
@@ -1313,7 +1351,7 @@ pub(crate) fn restore(
         }
         #[cfg(test)]
         crash_tests::cut("committed");
-        match cleanup_journal(&mut journal, &root, &key) {
+        match cleanup_journal(&journal, &root) {
             Ok(()) => Ok(false),
             Err(error) => {
                 eprintln!("Fernruf: restore committed, cleanup pending: {error}");
