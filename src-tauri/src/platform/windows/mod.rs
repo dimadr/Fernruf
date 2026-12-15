@@ -11,6 +11,7 @@
 //! tested.
 
 pub mod agent;
+pub mod askpass;
 pub mod conpty;
 pub mod credentials;
 pub mod file;

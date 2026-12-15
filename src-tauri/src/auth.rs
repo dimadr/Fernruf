@@ -9,6 +9,9 @@ use tokio::process::Command;
 struct Unlock {
     keys: Vec<String>,
     constraints: Vec<String>,
+    #[cfg(windows)]
+    socket: crate::platform::windows::agent::AgentPipe,
+    #[cfg(not(windows))]
     socket: Option<PathBuf>,
 }
 
@@ -99,35 +102,15 @@ async fn plan(document: &ssh_runner::Document, host: &str) -> Result<Unlock, Str
     let home = crate::platform::paths::home_dir()?;
     #[cfg(windows)]
     let socket = {
-        let mut socket: Option<PathBuf> = None;
-        if let Some(agent) = value(config, "identityagent") {
-            if agent.eq_ignore_ascii_case("none") {
-                return Err("SSH Agent отключён для этого хоста".into());
-            }
-            if agent == "SSH_AUTH_SOCK" || agent == "$SSH_AUTH_SOCK" {
-                let raw = env::var_os("SSH_AUTH_SOCK").ok_or("SSH Agent недоступен")?;
-                let path = PathBuf::from(raw);
-                let text = path.to_string_lossy();
-                if !text.starts_with(r"\\.\pipe\") && !path.is_absolute() {
-                    return Err("SSH_AUTH_SOCK must be absolute".into());
-                }
-                socket = Some(path);
-            } else if !agent.eq_ignore_ascii_case(r"\\.\pipe\openssh-ssh-agent")
-                && !agent.eq_ignore_ascii_case("//./pipe/openssh-ssh-agent")
-            {
-                return Err(
-                    "Для этого хоста настроен другой SSH Agent. Разблокируйте ключ в его интерфейсе."
-                        .into(),
-                );
-            }
+        let identity = value(config, "identityagent");
+        if identity.is_some_and(|v| v.eq_ignore_ascii_case("none")) {
+            return Err("SSH Agent отключён для этого хоста".into());
         }
-        match crate::platform::windows::agent::status_in(document).await {
-            crate::platform::windows::agent::Status::Unavailable(_) => {
-                return Err("SSH Agent недоступен".into());
-            }
-            _ => {}
+        let pipe = crate::platform::windows::agent::AgentPipe::resolve(identity)?;
+        if !pipe.status_in(document).await.available() {
+            return Err("SSH Agent недоступен".into());
         }
-        socket
+        pipe
     };
     #[cfg(not(windows))]
     let socket = {
@@ -191,6 +174,9 @@ pub async fn ssh_unlock(
     if !plan.keys.contains(&key) {
         return Err("IdentityFile изменился".into());
     }
+    #[cfg(windows)]
+    let mut command = plan.socket.command()?;
+    #[cfg(not(windows))]
     let mut command = Command::new(crate::platform::openssh::program("ssh-add")?);
     #[cfg(target_os = "macos")]
     command
@@ -220,11 +206,13 @@ pub async fn ssh_unlock(
         )
         .env("SSH_MANAGER_LOCAL_ASKPASS", "1");
     command.env("SSH_ASKPASS_REQUIRE", "force");
+    #[cfg(not(windows))]
     if let Some(socket) = plan.socket {
         command.env("SSH_AUTH_SOCK", socket);
     } else {
         command.env_remove("SSH_AUTH_SOCK");
     }
+    // A rejected constraint must fail the operation. Never retry without it.
     command
         .args(plan.constraints)
         .arg("--")
@@ -247,7 +235,16 @@ mod tests {
         assert!(policy("ask").unwrap().is_empty());
         assert_eq!(policy("confirm 3600").unwrap(), ["-c", "-t", "3600"]);
         assert_eq!(policy("120").unwrap(), ["-t", "120"]);
-        assert!(policy("unexpected").is_err());
+        assert_eq!(policy("confirm").unwrap(), ["-c"]);
+        for rejected in [
+            "unexpected",
+            "confirm 0",
+            "confirm invalid",
+            "confirm 30 extra",
+            "4294967296",
+        ] {
+            assert!(policy(rejected).is_err());
+        }
     }
     #[test]
     fn identity_tokens_are_not_shell_expanded() {

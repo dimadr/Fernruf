@@ -245,7 +245,8 @@ fn keys(home: &Path) -> Result<Keys, Failure> {
 #[cfg(windows)]
 fn agent_available() -> bool {
     // Only query the existing service pipe; never start or enable the service.
-    crate::platform::windows::agent::status_sync().available()
+    crate::platform::windows::agent::AgentPipe::resolve(None)
+        .is_ok_and(|pipe| pipe.status_sync().available())
 }
 
 #[cfg(unix)]
@@ -341,6 +342,7 @@ fn answer_prompts(
     args: &[&str],
     secret: &str,
     prompts: usize,
+    agent: Option<&crate::platform::windows::agent::AgentPipe>,
 ) -> Result<bool, Failure> {
     use crate::platform::windows::conpty::{ConPty, ReadOutcome, SpawnRequest};
 
@@ -348,7 +350,7 @@ fn answer_prompts(
         program: program.to_path_buf(),
         arguments: args.iter().map(|arg| (*arg).to_string()).collect(),
         cwd: None,
-        environment: Vec::new(),
+        environment: agent.map(|pipe| pipe.environment()).into_iter().collect(),
         cols: 80,
         rows: 24,
     })
@@ -520,6 +522,7 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
             ],
             &request.passphrase,
             2,
+            None,
         )?;
         if !created {
             return Err(Failure::new("keygen", String::new()));
@@ -579,14 +582,14 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     let path_text = path.display().to_string();
 
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
-    // The Windows agent is reached through its service pipe, not SSH_AUTH_SOCK.
+    // Probe and add through the same validated pipe, even with an inherited override.
     let agent = request.add_to_agent
-        && agent_available()
-        && program("ssh-add")
-            .ok()
-            .is_some_and(|ssh_add| {
-                answer_prompts(&ssh_add, &[&path_text], &request.passphrase, 1).unwrap_or(false)
-            });
+        && crate::platform::windows::agent::AgentPipe::resolve(None).is_ok_and(|pipe| {
+            pipe.status_sync().available() && program("ssh-add").is_ok_and(|ssh_add| {
+                answer_prompts(&ssh_add, &[&path_text], &request.passphrase, 1, Some(&pipe))
+                    .unwrap_or(false)
+            })
+        });
     Ok(GeneratedKey {
         path: format!(".ssh/{}", request.name),
         public_key,

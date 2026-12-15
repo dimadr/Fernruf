@@ -8,6 +8,8 @@ mod lifecycle;
 mod local;
 mod metrics;
 mod platform;
+#[cfg(windows)]
+pub use platform::windows::askpass::windows_askpass;
 mod process_group;
 mod sftp;
 mod ssh_config;
