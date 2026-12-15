@@ -51,9 +51,29 @@ pub fn key(_: bool) -> Result<Key> {
     }
     Ok(Zeroizing::new(*KEY.get().unwrap()))
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(windows, not(test)))]
+pub fn key(create: bool) -> Result<Key> {
+    const TARGET: &str = "com.dimadr.fernruf.ssh-restore/journal-v1";
+    match crate::platform::windows::credentials::load(TARGET).map_err(error)? {
+        Some(data) => {
+            if data.len() != crypto::KEY {
+                return Err(error("Invalid restore key in Credential Manager"));
+            }
+            let mut key = Zeroizing::new([0; crypto::KEY]);
+            key.copy_from_slice(&data);
+            Ok(key)
+        }
+        None if create => {
+            let key = Zeroizing::new(crypto::random::<{ crypto::KEY }>().map_err(error)?);
+            crate::platform::windows::credentials::store(TARGET, &key[..]).map_err(error)?;
+            Ok(key)
+        }
+        None => Err(error("Restore key is missing from Credential Manager")),
+    }
+}
+#[cfg(all(not(any(target_os = "macos", windows)), not(test)))]
 pub fn key(_: bool) -> Result<Key> {
-    Err(error("Restore requires macOS Keychain"))
+    Err(error("Restore requires a platform secret store"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

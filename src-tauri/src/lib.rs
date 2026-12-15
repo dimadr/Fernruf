@@ -77,25 +77,20 @@ fn main_window(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 fn check_pending_restore(app: &tauri::AppHandle) {
-    #[cfg(windows)]
-    let _ = app;
-    #[cfg(unix)]
-    {
-        use tauri_plugin_dialog::DialogExt;
-        // A locked startup only discovers the journal. Both unlock paths retry
-        // recovery before returning. SSH operations also check the on-disk head.
-        let result = backup::transaction::pending().and_then(|pending| {
-            if pending {
-                let lock = app.state::<applock::AppLock>();
-                if lock.guard(std::time::Instant::now()).is_ok() {
-                    backup::transaction::access()?;
-                }
+    use tauri_plugin_dialog::DialogExt;
+    // A locked startup only discovers the journal. Both unlock paths retry
+    // recovery before returning. SSH operations also check the on-disk head.
+    let result = backup::transaction::pending().and_then(|pending| {
+        if pending {
+            let lock = app.state::<applock::AppLock>();
+            if lock.guard(std::time::Instant::now()).is_ok() {
+                backup::transaction::access()?;
             }
-            Ok(())
-        });
-        if let Err(message) = result {
-            app.dialog().message(message).title("Fernruf — Restore").show(|_| {});
         }
+        Ok(())
+    });
+    if let Err(message) = result {
+        app.dialog().message(message).title("Fernruf — Restore").show(|_| {});
     }
 }
 

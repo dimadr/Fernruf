@@ -1782,3 +1782,43 @@ Tauri ставит приложение per-user в `%LOCALAPPDATA%\Fernruf` и 
 без записи в лог; повторный запуск из `cmd` прошёл полностью. Причина
 обрыва не установлена (вероятно, процесс был завершён вместе с
 родительской оболочкой до начала `cargo`); повторяемый результат получен.
+
+## 28. Закрытие W01–W04, W12, W15 по финальному аудиту — 2026-12-15T14:54+03:00
+
+База: `d96308a`; аудит `FERNRUF-WINDOWS-FINAL-AUDIT.md` (untracked, не
+изменялся). Эталон — macOS 0.8.6 RC (`f1acc159`). Работа велась только на
+`D:\Development`/`E:\Development`; `C:` не затрагивался, системные службы и
+настройки не менялись. Полный suite не запускался (по условию задачи):
+выполнены выборочные представительные тесты на стенде `ssh 102`.
+
+### Статусы дефектов
+
+| Дефект | Статус | Что сделано и чем подтверждено |
+| --- | --- | --- |
+| W01 | FIXED-VERIFIED | Windows-импорт переведён на устойчивый зашифрованный журнал в `~/.fernruf-restore-v1/journal`: состояния `Prepared/Applying/Committed/RollingBack/RolledBack/Conflict`, расшифрованные staging и зашифрованные `original-i` под приватной DACL, ключ — Credential Manager (`com.dimadr.fernruf.ssh-restore/journal-v1`; в тестах — фиксированный тестовый ключ). `pending()` читает head; `access()` при наличии head поднимает эксклюзив, восстанавливает журнал или отказывает в SSH при конфликте; `check_pending_restore` включён для Windows; `backup_reconcile` восстанавливает/разрешает конфликт по записанным штампам. Подтверждено двумя дочерними crash-тестами с реальным `abort()`: `killed_after_first_publication_rolls_back_on_restart`, `external_edit_after_crash_blocks_ssh_until_reconciled` (после удаления внешнего файла reconcile возвращает оригинал и снимает блокировку). |
+| W02 | FIXED-VERIFIED | Restore/импорт берёт эксклюзивную аренду на том же `access`-файле (ожидание до 5 с, иначе `RESTORE_BUSY`), SSH-операции — разделяемую; журнал сериализован `lock`-файлом корня. Интеграционный тест настоящего `import` при удерживаемой `transaction::access_at` аренде: импорт не завершается и файл не меняется до освобождения аренды, затем успешно пишет. |
+| W03 | FIXED-VERIFIED | Экспорт публикует архив через `MoveFileExW` без `MOVEFILE_REPLACE_EXISTING` (`publish_export`), тест `export_publication_never_replaces_a_file_created_later` проверяет сохранение внешнего файла. Импорт больше не использует `MOVEFILE_REPLACE_EXISTING`/`write_atomic`: существующий файл сначала смещается в приватный слот (без замены), проверяется `quiesce_any` (пустой share mode) и штампом; при несовпадении объект возвращается, если публичное имя свободно, иначе сохраняется конфликт. Откат сверяет текущий штамп публичного файла и при внешней правке не перезаписывает и не удаляет его, а уходит в `Conflict` с сохранением обеих сторон; новый файл при откате возвращается в приватный слот, а не удаляется по имени. Подтверждено crash-тестом с внешней правкой и существующим тестом `failed_commit_rolls_back_all_files_without_plaintext_backups` (сообщение «Изменения откатаны»). |
+| W04 | FIXED-VERIFIED | Windows-публикация config использует `ReplaceFileW` с сохранением смещённого объекта в приватном recovery-слоте; после замены снимок смещённого объекта сверяется с `original`, проверяется `probe_exclusive`; при внешней правке/открытом писателе внешний файл возвращается в `config`, а Fernruf возвращает `config_changed` и не теряет данные. При невозможности вернуть файл путь слота остаётся в ошибке. Тест `config_external_edit_race_is_restored_and_reported` подменяет config между первичной проверкой и `ReplaceFileW`; существующий `save_remove_and_backup_work_on_windows` проходит. |
+| W12 | FIXED-VERIFIED | `SecureFs` больше не вызывает `SetSecurityInfo`: существующие файлы и каталоги только проверяются (`DACL is not private` — отказ), приватная DACL применяется только при создании нового файла/каталога. `create_private_dir` создаёт новый каталог с приватной DACL, существующий только валидирует; `create_new_private_dir` добавлен для новых слотов. `ssh_dir` и `ensure_parent` не трогают существующий `.ssh`; TOFU/ключи/приватные данные по-прежнему создаются с защищённой DACL. Тест `existing_ssh_directory_keeps_its_acl` (DACL существующего `.ssh` остаётся непреобразованной) и прошедшие тесты `platform::windows::file::tests::*`, `sftp::filesystem::windows::tests::*`. |
+| W15 | FIXED-VERIFIED | Windows `generate` больше не запускает `ssh-keygen` в конечном `.ssh/<name>` и не удаляет конечные имена при ошибке. Ключ генерируется в новом приватном `.ssh/.fernruf-key-<uuid>`, затем байты переписываются в новые приватные файлы `publish.key`/`publish.key.pub` и публикуются `MoveFileExW` без замены; удаляется только собственный staging-каталог. Ошибка публикации не удаляет уже опубликованный приватный ключ и не перезаписывает чужое имя. Подтверждено `keygen_receives_the_passphrase_over_conpty` (ключ и `.pub` проходят `private_file`, staging убран) и `keygen_never_removes_an_occupied_name`. |
+
+### Выполненные проверки (не полный suite)
+
+Команда: `cmd /c D:\Development\Fernruf\.build\test-e.cmd <фильтр> -- --test-threads=1`
+(на стенде, `TEMP`/`TMP` на `E:`).
+
+- `backup::transaction::` — 5 passed (2 crash-теста, 3 теста аренды/примитивов).
+- `backup::tests::` (выборочно) — `encrypted_archive_round_trips_and_restores_permissions`, `failed_commit_rolls_back_all_files_without_plaintext_backups`, `refuses_overwrite_without_confirmation_and_preserves_existing_file`, `backup_preserves_existing_archive_and_confirms_preview_version`, `selective_import_writes_only_requested_files`, новые `export_publication_never_replaces_a_file_created_later`, `import_waits_for_an_active_ssh_lease` — все passed.
+- `host_setup::windows_tests::` (выборочно) — `save_remove_and_backup_work_on_windows`, `keygen_receives_the_passphrase_over_conpty`, `ssh_dir_rejects_a_junction`, новые `config_external_edit_race_is_restored_and_reported`, `existing_ssh_directory_keeps_its_acl`, `keygen_never_removes_an_occupied_name` — все passed.
+- `platform::windows::file::tests::` (выборочно) — 4 passed; `sftp::filesystem::windows::tests::` — 2 passed.
+- Компиляция: `check-current.cmd --tests` — `Finished` без ошибок.
+
+### Что осталось за рамками этого этапа
+
+W05–W11, W13–W14, W16–W23 из `FERNRUF-WINDOWS-FINAL-AUDIT.md` не
+входили в поручение и остаются OPEN (TOFU-дописывание known_hosts, ConPTY
+alias/lease, relax generation, App Lock события/межпроцессная блокировка,
+SFTP replace/ACL, upload cleanup, ConPTY bound, OpenSSH trust, Job
+деревья, agent, paths root, UI-подсказки). Не закрывались и не
+маскировались. Следующая точка продолжения — эти пункты по приоритету
+аудита; W01–W04/W12/W15 закрыты в этом коммите.

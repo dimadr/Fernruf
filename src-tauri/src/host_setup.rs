@@ -140,10 +140,13 @@ fn ssh_dir(home: &Path, create: bool) -> Result<PathBuf, Failure> {
     let dir = home.join(".ssh");
     match is_reparse_point(&dir) {
         Ok(true) => Err(Failure::new("ssh_dir", dir.display().to_string())),
-        Ok(false) => {
-            create_private_dir(&dir).map_err(|error| Failure::new("ssh_dir", error.to_string()))?;
-            Ok(dir)
-        }
+        Ok(false) => match fs::symlink_metadata(&dir) {
+            // The user's existing .ssh is only inspected. Its DACL and the
+            // permissions of its children are never rewritten.
+            Ok(metadata) if metadata.is_dir() => Ok(dir),
+            Ok(_) => Err(Failure::new("ssh_dir", dir.display().to_string())),
+            Err(error) => Err(Failure::new("ssh_dir", error.to_string())),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
             create_private_dir(&dir).map_err(|error| Failure::new("ssh_dir", error.to_string()))?;
             Ok(dir)
@@ -468,6 +471,11 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
 
 #[cfg(windows)]
 fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
+    use crate::platform::windows::file::{
+        create_new_private_dir, open_readonly_nofollow, private_file_new, replace_exclusive,
+    };
+    use zeroize::Zeroizing;
+
     let dir = ssh_dir(home, false)?;
     if !valid_key_name(&request.name) {
         return Err(Failure::new("key_name", request.name.clone()));
@@ -490,21 +498,83 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     } else {
         request.comment.trim().to_string()
     };
-    let path_text = path.display().to_string();
     let keygen = program("ssh-keygen");
-    let created = answer_prompts(
-        &keygen,
-        &["-q", "-t", "ed25519", "-f", &path_text, "-C", &comment],
-        &request.passphrase,
-        2,
-    )?;
-    if !created {
-        // Nothing is left behind under a name the user may retry with.
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(&public);
-        return Err(Failure::new("keygen", String::new()));
-    }
-    let public_key = read_small(&public)?.trim_end().to_string();
+    let staging = dir.join(format!(".fernruf-key-{}", uuid::Uuid::new_v4()));
+    create_new_private_dir(&staging)
+        .map_err(|error| Failure::new("keygen", error.to_string()))?;
+    let result = (|| {
+        let staged_private = staging.join("key");
+        let staged_public = staging.join("key.pub");
+        let created = answer_prompts(
+            &keygen,
+            &[
+                "-q",
+                "-t",
+                "ed25519",
+                "-f",
+                &staged_private.to_string_lossy(),
+                "-C",
+                &comment,
+            ],
+            &request.passphrase,
+            2,
+        )?;
+        if !created {
+            return Err(Failure::new("keygen", String::new()));
+        }
+        let public_key = {
+            let text = read_small(&staged_public)?.trim_end().to_string();
+            if text.is_empty() {
+                return Err(Failure::new("keygen", String::new()));
+            }
+            text
+        };
+        let read_key = |source: &Path, limit: u64| -> Result<Zeroizing<Vec<u8>>, Failure> {
+            let file = open_readonly_nofollow(source)
+                .map_err(|error| Failure::new("keygen", error.to_string()))?;
+            if file.metadata().map_err(|e| Failure::new("keygen", e.to_string()))?.len() > limit {
+                return Err(Failure::new("keygen", String::new()));
+            }
+            let mut bytes = Zeroizing::new(Vec::new());
+            (&file)
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| Failure::new("keygen", error.to_string()))?;
+            if bytes.len() as u64 > limit {
+                return Err(Failure::new("keygen", String::new()));
+            }
+            Ok(bytes)
+        };
+        let private_bytes = read_key(&staged_private, 16 * 1024)?;
+        let public_bytes = read_key(&staged_public, 64 * 1024)?;
+        let prepared_private = staging.join("publish.key");
+        let prepared_public = staging.join("publish.key.pub");
+        let write_prepared = |target: &Path, bytes: &[u8]| -> Result<(), Failure> {
+            let mut file = private_file_new(target)
+                .map_err(|error| Failure::new("keygen", error.to_string()))?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| Failure::new("keygen", error.to_string()))
+        };
+        write_prepared(&prepared_private, &private_bytes)?;
+        write_prepared(&prepared_public, &public_bytes)?;
+        let publish_error = |error: io::Error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Failure::new("key_exists", request.name.clone())
+            } else {
+                Failure::new("keygen", error.to_string())
+            }
+        };
+        // Publication never replaces an existing name. Only our private
+        // staging directory is removed afterwards; a private key published
+        // before a conflicting public name stays, as in the Unix reference.
+        replace_exclusive(&prepared_private, &path).map_err(publish_error)?;
+        replace_exclusive(&prepared_public, &public).map_err(publish_error)?;
+        Ok(public_key)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    let public_key = result?;
+    let path_text = path.display().to_string();
 
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
     let agent = request.add_to_agent
@@ -912,6 +982,7 @@ fn write_config_file(
     Ok(path)
 }
 
+#[cfg(unix)]
 fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> Result<(), Failure> {
     if original.identity.is_none() {
         // Exclusive publication of a new file, even if an editor creates it at this instant.
@@ -926,14 +997,102 @@ fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> R
     if read_config(config)? != *original {
         return Err(Failure::new("config_changed", config.display().to_string()));
     }
-    #[cfg(windows)]
-    {
-        crate::platform::windows::file::replace_file(staging, config)
-            .map_err(|error| Failure::new("config_write", error.to_string()))
+    exchange_config(config, staging, original)
+}
+
+/// Replaces an existing config through `ReplaceFileW` with the previous object
+/// kept in a private recovery slot. The displaced object is checked after the
+/// kernel replacement: an external edit that raced with this write is put back
+/// into place instead of being overwritten, and if it cannot be put back its
+/// private path is reported and retained.
+#[cfg(windows)]
+fn publish_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> Result<(), Failure> {
+    publish_config_with_hook(config, staging, original, || {})
+}
+
+#[cfg(windows)]
+fn publish_config_with_hook(
+    config: &Path,
+    staging: &Path,
+    original: &ConfigSnapshot,
+    before_replace: impl FnOnce(),
+) -> Result<(), Failure> {
+    use crate::platform::windows::file::{probe_exclusive, replace_preserving_backup};
+    use crate::backup::transaction::Dir;
+
+    if original.identity.is_none() {
+        // Exclusive publication of a new file, even if an editor creates it at this instant.
+        return fs::hard_link(staging, config).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Failure::new("config_changed", config.display().to_string())
+            } else {
+                Failure::new("config_write", error.to_string())
+            }
+        });
     }
-    #[cfg(unix)]
-    {
-        exchange_config(config, staging, original)
+    if read_config(config)? != *original {
+        return Err(Failure::new("config_changed", config.display().to_string()));
+    }
+    let parent = config
+        .parent()
+        .ok_or_else(|| Failure::new("config_write", "Missing parent"))?;
+    let slot = format!(".fernruf-config-recovery-{}", uuid::Uuid::new_v4());
+    let retained = parent.join(&slot).join("config");
+    let io_error =
+        |err: io::Error| Failure::new("config_write", format!("{}: {err}", retained.display()));
+    let root = Dir::home(parent).map_err(io_error)?;
+    root.mkdir(&slot).map_err(io_error)?;
+    let private = match root.dir(&slot).and_then(|dir| dir.private().map(|_| dir)) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = root.discard(&slot, true);
+            return Err(io_error(error));
+        }
+    };
+    before_replace();
+    if let Err(error) = replace_preserving_backup(config, staging, &retained) {
+        let _ = private.discard("config", false);
+        let _ = root.discard(&slot, true);
+        return Err(Failure::new(
+            if error.kind() == io::ErrorKind::NotFound {
+                "config_changed"
+            } else {
+                "config_write"
+            },
+            format!("{} ({error})", config.display()),
+        ));
+    }
+
+    // The displaced object may be an external editor's new file, or an open
+    // writer may still hold it. Only an idle, unchanged object may be removed.
+    let displaced = read_config(&retained);
+    let unchanged = displaced.as_ref().is_ok_and(|snapshot| snapshot == original);
+    if unchanged && probe_exclusive(&retained).is_ok() {
+        if let Err(error) = private.discard("config", false) {
+            eprintln!("Fernruf config recovery cleanup: {error}");
+        } else if let Err(error) = root.discard(&slot, true) {
+            eprintln!("Fernruf config recovery cleanup: {error}");
+        }
+        return Ok(());
+    }
+
+    // Preserve the external edit: swap it back into the public name and keep
+    // the new content under the private slot name only until it is removed.
+    let ours = format!("ours-{}", uuid::Uuid::new_v4());
+    let ours_path = parent.join(&slot).join(&ours);
+    match replace_preserving_backup(config, &retained, &ours_path) {
+        Ok(()) => {
+            let _ = private.discard(&ours, false);
+            let _ = root.discard(&slot, true);
+            Err(Failure::new(
+                "config_changed",
+                config.display().to_string(),
+            ))
+        }
+        Err(_) => Err(Failure::new(
+            "config_changed",
+            format!("{} ({})", config.display(), retained.display()),
+        )),
     }
 }
 
@@ -1858,6 +2017,14 @@ mod windows_tests {
         assert!(!made.agent);
 
         let key = f.0.join(".ssh/id_ed25519_win");
+        private_file(&key, false).unwrap();
+        private_file(&f.0.join(".ssh/id_ed25519_win.pub"), false).unwrap();
+        let staging: Vec<_> = fs::read_dir(f.0.join(".ssh"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fernruf-key-"))
+            .collect();
+        assert!(staging.is_empty(), "{staging:?}");
         let mut correct = std::process::Command::new(program("ssh-keygen"));
         correct
             .args(["-y", "-P", &request.passphrase, "-f"])
@@ -1939,5 +2106,79 @@ mod windows_tests {
         // the reason words are read, never the path.
         let changed = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\nOffending ED25519 key in E:\\Development\\Fernruf\\fr\\kh_changed:1\r\nHost key verification failed.";
         assert_eq!(connection_failure(changed), Some("changed"));
+    }
+
+    #[test]
+    fn config_external_edit_race_is_restored_and_reported() {
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        let config = dir.join("config");
+        fs::write(&config, b"Host original\n").unwrap();
+        let original = read_config(&config).unwrap();
+        let staging = write_config_file(
+            &dir,
+            ".fernruf-config-",
+            b"Host fernruf\n",
+            0o600,
+            "config_write",
+        )
+        .unwrap();
+        let external = dir.join("editor");
+        fs::write(&external, b"Host edited\n").unwrap();
+        let error = publish_config_with_hook(&config, &staging, &original, || {
+            fs::remove_file(&config).unwrap();
+            fs::rename(&external, &config).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "config_changed");
+        assert_eq!(fs::read(&config).unwrap(), b"Host edited\n");
+        assert!(!staging.exists());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".fernruf-config-recovery-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn existing_ssh_directory_keeps_its_acl() {
+        use crate::platform::windows::file::{create_private_dir, open_directory, verify_private_dir};
+        let f = Fixture::new();
+        let dir = f.0.join(".ssh");
+        // The fixture created `.ssh` with the normal inherited DACL, which is
+        // not the protected Fernruf private DACL.
+        let before = open_directory(&dir).unwrap();
+        assert!(verify_private_dir(&before).is_err());
+        drop(before);
+        save(&f.0, &entry("plain")).unwrap();
+        create_private_dir(&dir).unwrap();
+        let after = open_directory(&dir).unwrap();
+        assert!(
+            verify_private_dir(&after).is_err(),
+            "existing .ssh must not be rewritten to the private DACL"
+        );
+    }
+
+    #[test]
+    fn keygen_never_removes_an_occupied_name() {
+        let f = Fixture::new();
+        let key = f.0.join(".ssh/id_taken");
+        fs::write(&key, b"external key").unwrap();
+        let request = NewKey {
+            name: "id_taken".into(),
+            comment: "windows bench".into(),
+            passphrase: "correct horse battery staple".into(),
+            add_to_agent: false,
+        };
+        let error = generate(&f.0, &request).unwrap_err();
+        assert_eq!(error.code, "key_exists");
+        assert_eq!(fs::read(&key).unwrap(), b"external key");
+        assert!(!f.0.join(".ssh/id_taken.pub").exists());
     }
 }

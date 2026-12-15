@@ -9,9 +9,9 @@
 //! - files are opened with `FILE_FLAG_OPEN_REPARSE_POINT`; reparse points,
 //!   directories and hard links are rejected;
 //! - the owner must belong to the current token and the DACL must be the
-//!   private one above. If the file is ours but the DACL is inherited or too
-//!   broad, the private DACL is applied and re-verified; a foreign owner is
-//!   rejected;
+//!   private one above. Existing files and directories are never modified:
+//!   an inherited or broader DACL is rejected instead of being rewritten, so
+//!   Fernruf cannot strip ACEs the owner set on `.ssh` or a profile root;
 //! - `write_atomic` writes a private temporary file in the target directory,
 //!   flushes it and replaces the destination with
 //!   `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
@@ -48,11 +48,11 @@ use windows::{
             GetAclInformation, GetLengthSid, OBJECT_INHERIT_ACE,
             GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl,
             InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
             SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED,
             SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
             TokenUser,
-            Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
@@ -62,7 +62,8 @@ use windows::{
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, GetFileInformationByHandle, LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK,
             READ_CONTROL, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
-            MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
+            MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING,
+            ReplaceFileW, REPLACEFILE_WRITE_THROUGH,
         },
         System::{
             IO::OVERLAPPED,
@@ -205,8 +206,12 @@ pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
     Ok(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
 }
 
-/// Creates a directory with a protected current-user DACL or verifies and
-/// repairs an existing one. Reparse points and non-directories are rejected.
+/// Creates a directory with a protected current-user DACL when it does not
+/// exist. An existing directory is only inspected (reparse points and
+/// non-directories are rejected); its DACL and children are never modified,
+/// because the path may be the user's `.ssh` or a profile root chosen through
+/// `FERNRUF_DATA_DIR`. Callers that require a private directory verify it
+/// separately with [`verify_private_dir`].
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let user = CurrentUser::new()?;
     let acl = AclStorage::private_for(user.sid(), true)?;
@@ -218,16 +223,16 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     };
     let path = wide(path);
 
-    match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
-        Ok(()) => {}
-        Err(error) if is_already_exists(&error) => {}
+    let created = match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
+        Ok(()) => true,
+        Err(error) if is_already_exists(&error) => false,
         Err(error) => return Err(win_error("CreateDirectoryW", error)),
-    }
+    };
 
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_ptr()),
-            (FILE_GENERIC_READ | WRITE_DAC).0,
+            READ_CONTROL.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
@@ -237,6 +242,47 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     }
     .map_err(|error| win_error("CreateFileW(directory)", error))?;
 
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    let info = file_information(HANDLE(file.as_raw_handle()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unsafe_file("directory is a reparse point"));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(unsafe_file("not a directory"));
+    }
+    if created {
+        ensure_private_security(HANDLE(file.as_raw_handle()), &user, &acl, true)?;
+    }
+    Ok(())
+}
+
+/// Creates a brand-new private directory and fails with `AlreadyExists` if the
+/// name is taken. Journal slots use this so a collision is never mistaken for
+/// an empty staging area.
+pub(crate) fn create_new_private_dir(path: &Path) -> io::Result<()> {
+    let user = CurrentUser::new()?;
+    let acl = AclStorage::private_for(user.sid(), true)?;
+    let descriptor = private_security_descriptor(acl.as_ptr())?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&descriptor as *const SECURITY_DESCRIPTOR).cast_mut().cast(),
+        bInheritHandle: BOOL(0),
+    };
+    let path = wide(path);
+    unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) }
+        .map_err(|error| win_error("CreateDirectoryW", error))?;
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            READ_CONTROL.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| win_error("CreateFileW(directory)", error))?;
     let file = unsafe { File::from_raw_handle(handle.0) };
     let info = file_information(HANDLE(file.as_raw_handle()))?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -267,9 +313,9 @@ fn open_private(path: &Path, disposition: Disposition) -> io::Result<File> {
     let path = wide(path);
     let writable = !matches!(disposition, Disposition::Existing);
     let access = if writable {
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
     } else {
-        FILE_GENERIC_READ | WRITE_DAC
+        FILE_GENERIC_READ
     };
     let creation = match disposition {
         Disposition::Existing => OPEN_EXISTING,
@@ -304,6 +350,8 @@ fn open_private(path: &Path, disposition: Disposition) -> io::Result<File> {
         return Err(unsafe_file("hard link count is not one"));
     }
 
+    // Existing files are verified, never repaired: a user file whose DACL was
+    // changed must fail closed instead of being silently rewritten.
     ensure_private_security(handle, &user, &acl, false)?;
     Ok(file)
 }
@@ -311,7 +359,7 @@ fn open_private(path: &Path, disposition: Disposition) -> io::Result<File> {
 fn ensure_private_security(
     handle: HANDLE,
     user: &CurrentUser,
-    acl: &AclStorage,
+    _acl: &AclStorage,
     inherit: bool,
 ) -> io::Result<()> {
     let (owner, dacl, security) = security_info(handle)?;
@@ -319,35 +367,10 @@ fn ensure_private_security(
         if !token_contains(user, owner)? {
             return Err(unsafe_file("owner is not the current user"));
         }
-        if dacl_is_private(security, dacl, user.sid(), inherit) {
-            return Ok(());
+        if !dacl_is_private(security, dacl, user.sid(), inherit) {
+            return Err(unsafe_file("DACL is not private"));
         }
-
-        let status = unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(acl.as_ptr()),
-                None,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(win32_error("SetSecurityInfo", status));
-        }
-
-        let (_, dacl, security) = security_info(handle)?;
-        let private = dacl_is_private(security, dacl, user.sid(), inherit);
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(security)));
-        }
-        if private {
-            Ok(())
-        } else {
-            Err(unsafe_file("DACL is not private"))
-        }
+        Ok(())
     })();
 
     unsafe {
@@ -419,6 +442,31 @@ pub(crate) fn replace_exclusive(from: &Path, to: &Path) -> io::Result<()> {
         .map_err(|error| win_error("MoveFileExW(exclusive)", error))
 }
 
+/// Replaces `replaced` with `replacement` and moves the displaced object to
+/// `backup` in one Win32 operation. Unlike `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING`, the previous object survives under `backup`, so
+/// a concurrent edit can be inspected and restored instead of being lost.
+pub(crate) fn replace_preserving_backup(
+    replaced: &Path,
+    replacement: &Path,
+    backup: &Path,
+) -> io::Result<()> {
+    let replaced = wide(replaced);
+    let replacement = wide(replacement);
+    let backup = wide(backup);
+    unsafe {
+        ReplaceFileW(
+            PCWSTR(replaced.as_ptr()),
+            PCWSTR(replacement.as_ptr()),
+            PCWSTR(backup.as_ptr()),
+            REPLACEFILE_WRITE_THROUGH,
+            None,
+            None,
+        )
+    }
+    .map_err(|error| win_error("ReplaceFileW", error))
+}
+
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(handle, &mut info) }
@@ -432,6 +480,12 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     let info = file_information(HANDLE(file.as_raw_handle()))?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// Number of hard links to an open file. Restore targets require one, like the
+/// `nlink == 1` check in the Unix journal.
+pub(crate) fn file_link_count(file: &File) -> io::Result<u32> {
+    Ok(file_information(HANDLE(file.as_raw_handle()))?.nNumberOfLinks)
 }
 
 /// Proves that no other handle is open on a regular file.
@@ -493,6 +547,13 @@ pub fn lock_exclusive_nonblock(file: File) -> io::Result<File> {
 /// the handle, so every lease is taken on a file opened for it.
 pub fn lock_shared(file: File, wait: Duration) -> io::Result<File> {
     lock(file, LOCK_FILE_FLAGS(0), wait, "LockFileEx(shared)")
+}
+
+/// Takes an exclusive lock on the whole file, waiting up to `wait` for the
+/// shared leases of running SSH operations to finish. A restore holds it while
+/// it publishes or rolls back SSH files.
+pub fn lock_exclusive(file: File, wait: Duration) -> io::Result<File> {
+    lock(file, LOCKFILE_EXCLUSIVE_LOCK, wait, "LockFileEx(exclusive)")
 }
 
 /// Contention is reported as [`io::ErrorKind::WouldBlock`]: it is a state to
@@ -665,10 +726,10 @@ struct AclStorage {
 }
 
 impl AclStorage {
-    /// A private DACL. Directories need inheritable ACEs: `SetSecurityInfo`
-    /// propagates them to existing children, and without them every child
-    /// created in the directory (including by `ssh-keygen`) would get an empty
-    /// DACL. Files get a plain ACE that grants only the current user.
+    /// A private DACL. Directories need inheritable ACEs so every child
+    /// created in a new private directory (including by `ssh-keygen`) gets the
+    /// current user's ACE instead of an empty DACL. Files get a plain ACE that
+    /// grants only the current user.
     fn private_for(user: PSID, inherit: bool) -> io::Result<Self> {
         let sid_length = unsafe { GetLengthSid(user) } as usize;
         let size = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()

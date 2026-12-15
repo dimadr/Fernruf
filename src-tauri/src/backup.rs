@@ -725,7 +725,7 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
         #[cfg(windows)]
         {
             drop(file);
-            replace_temp(&temp, &path)
+            publish_export(&temp, &path)
         }
         #[cfg(unix)]
         {
@@ -860,33 +860,38 @@ fn preview(home: &Path, archive: &Archive) -> Result<Preview, String> {
 }
 
 #[cfg(windows)]
-fn file_version(path: &Path) -> std::io::Result<Option<FileVersion>> {
-    use std::io::ErrorKind;
+fn version_of(file: &File) -> std::io::Result<FileVersion> {
     use std::time::UNIX_EPOCH;
-    let file = match crate::platform::windows::file::open_readonly_nofollow(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let (device, inode) = crate::platform::windows::file::file_identity(&file)?;
+    let (device, inode) = crate::platform::windows::file::file_identity(file)?;
     let stamp = |time: std::io::Result<SystemTime>| {
         time.ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
             .unwrap_or_default()
     };
-    Ok(Some(FileVersion {
+    Ok(FileVersion {
         device,
         inode,
         size: metadata.len(),
         mode: 0,
         modified: stamp(metadata.modified()),
         changed: stamp(metadata.created()),
-    }))
+    })
+}
+
+#[cfg(windows)]
+fn file_version(path: &Path) -> std::io::Result<Option<FileVersion>> {
+    use std::io::ErrorKind;
+    let file = match crate::platform::windows::file::open_readonly_nofollow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(version_of(&file)?))
 }
 
 #[cfg(windows)]
@@ -1054,94 +1059,19 @@ struct FileVersion {
 }
 
 #[cfg(windows)]
-struct StagedFile {
-    path: String,
-    target: PathBuf,
-    temp: PathBuf,
-    original: Option<Zeroizing<Vec<u8>>>,
-    original_mode: u32,
-    committed: bool,
-}
-
-#[cfg(windows)]
-fn read_bytes(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("Целевой путь не является обычным файлом".into());
-    }
-    if metadata.len() > limit as u64 {
-        return Err("Целевой файл слишком велик".into());
-    }
-    let file = open_nofollow(path).map_err(|error| error.to_string())?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > limit {
-        return Err("Целевой файл слишком велик".into());
-    }
-    Ok(bytes)
-}
-
-#[cfg(windows)]
-fn ensure_parent(home: &Path, relative: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
-    let parent = relative.parent().ok_or("Некорректный путь в архиве")?;
-    let mut current = home.to_path_buf();
-    for part in parent.components() {
-        let Component::Normal(name) = part else {
-            return Err("Недопустимый путь в архиве".into());
-        };
-        current.push(name);
-        #[cfg(windows)]
-        {
-            use crate::platform::windows::file::{create_private_dir, is_reparse_point};
-            match is_reparse_point(&current) {
-                Ok(true) => return Err("Символическая ссылка в целевом пути".into()),
-                Ok(false) => create_private_dir(&current).map_err(|error| error.to_string())?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    create_private_dir(&current).map_err(|error| error.to_string())?;
-                    created.push(current.clone());
-                }
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        #[cfg(unix)]
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err("Символическая ссылка в целевом пути".into());
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err("Целевой путь не является каталогом".into());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&current)
-                    .map_err(|error| error.to_string())?;
-                created.push(current.clone());
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn temp_path(target: &Path) -> Result<PathBuf, String> {
-    let parent = target.parent().ok_or("Некорректный путь в архиве")?;
-    let name = target.file_name().ok_or("Некорректный путь в архиве")?;
-    Ok(parent.join(format!(
-        ".{}.fernruf-import-{}",
-        name.to_string_lossy(),
-        Uuid::new_v4()
-    )))
-}
-
-#[cfg(windows)]
 fn create_temp(path: &Path, _mode: u32) -> Result<File, String> {
     crate::platform::windows::file::private_file_new(path).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn publish_export(temp: &Path, path: &Path) -> Result<(), String> {
+    crate::platform::windows::file::replace_exclusive(temp, path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            "Архив с таким именем уже существует".into()
+        } else {
+            error.to_string()
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -1171,27 +1101,6 @@ impl From<&fs::Metadata> for FileVersion {
     }
 }
 
-/// Replaces `path` with `temp`. Windows distinguishes an atomic replacement
-/// from a plain rename that refuses an existing destination.
-#[cfg(windows)]
-fn replace_temp(temp: &Path, path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        // MoveFileExW replaces the directory entry. Still reject a reparse
-        // point first so a staged import can never write through a link.
-        match crate::platform::windows::file::open_readonly_nofollow(path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        crate::platform::windows::file::replace_file(temp, path).map_err(|error| error.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(temp, path).map_err(|error| error.to_string())
-    }
-}
-
 fn sync_parent(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -1199,149 +1108,6 @@ fn sync_parent(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
-}
-
-#[cfg(windows)]
-fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
-    let temp = temp_path(path)?;
-    let result = (|| {
-        let mut file = create_temp(&temp, mode)?;
-        file.write_all(data).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        drop(file);
-        replace_temp(&temp, path)?;
-        sync_parent(path);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-#[cfg(windows)]
-fn stage_relative(
-    home: &Path,
-    relative: &str,
-    data: &[u8],
-    mode: u32,
-    staged: &mut Vec<StagedFile>,
-    created: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let relative = safe_relative(relative)?;
-    ensure_parent(home, &relative, created)?;
-    let target = home.join(&relative);
-    let (original, original_mode) = match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err("Целевой файл — символическая ссылка".into());
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err("Целевой путь не является обычным файлом".into());
-        }
-        Ok(_metadata) => {
-            #[cfg(unix)]
-            let original_mode = {
-                use std::os::unix::fs::PermissionsExt;
-                _metadata.permissions().mode() & 0o777
-            };
-            #[cfg(not(unix))]
-            let original_mode = 0o600;
-            (Some(read_bytes(&target, MAX_PLAIN)?), original_mode)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
-        Err(error) => return Err(error.to_string()),
-    };
-    let temp = temp_path(&target)?;
-    let stage_result = (|| {
-        let mut file = create_temp(&temp, mode)?;
-        file.write_all(data).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        Ok(())
-    })();
-    if let Err(error) = stage_result {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    staged.push(StagedFile {
-        path: relative.to_string_lossy().replace('\\', "/"),
-        target,
-        temp,
-        original,
-        original_mode,
-        committed: false,
-    });
-    Ok(())
-}
-
-#[cfg(windows)]
-fn commit_staged(
-    staged: &mut [StagedFile],
-    captured: &BTreeMap<String, Option<FileVersion>>,
-    home: &Path,
-    mut should_fail: impl FnMut(usize) -> bool,
-) -> Result<(), String> {
-    for (index, entry) in staged.iter_mut().enumerate() {
-        if should_fail(index) {
-            return Err(format!("Не удалось записать {}", entry.path));
-        }
-        // Recheck right before publication: the file may have changed after the
-        // preview or while the other entries were being staged.
-        let (current, blocked) = target_state(home, &entry.path)?;
-        if let Some(reason) = blocked {
-            return Err(format!("{}: {reason}", entry.path));
-        }
-        if captured.get(&entry.path) != Some(&current) {
-            return Err("Целевой файл изменился после предпросмотра".into());
-        }
-        if fs::symlink_metadata(&entry.target)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Err("Целевой файл — символическая ссылка".into());
-        }
-        replace_temp(&entry.temp, &entry.target)
-            .map_err(|error| format!("{}: {error}", entry.path))?;
-        entry.committed = true;
-        sync_parent(&entry.target);
-    }
-    if should_fail(staged.len()) {
-        return Err("Восстановление прервано".into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn rollback(staged: &mut [StagedFile], created: &[PathBuf]) -> Vec<String> {
-    let mut failures = Vec::new();
-    for entry in staged.iter_mut().rev() {
-        if entry.committed {
-            let restored = match &entry.original {
-                Some(original) => write_atomic(&entry.target, original, entry.original_mode),
-                None => match fs::remove_file(&entry.target) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error.to_string()),
-                },
-            };
-            match restored {
-                Ok(()) => entry.committed = false,
-                Err(error) => failures.push(format!("{}: {error}", entry.path)),
-            }
-        }
-        let _ = fs::remove_file(&entry.temp);
-    }
-    for directory in created.iter().rev() {
-        let _ = fs::remove_dir(directory);
-    }
-    failures
-}
-
-#[cfg(windows)]
-fn rollback_error(error: String, failures: &[String]) -> String {
-    if failures.is_empty() {
-        format!("{error}. Изменения откатаны")
-    } else {
-        format!("{error}. Откат неполный: {}", failures.join("; "))
-    }
 }
 
 #[cfg(test)]
@@ -1437,115 +1203,67 @@ fn import_inner(
     };
 
     #[cfg(windows)]
-    let journal: Vec<ImportJournalEntry> = {
+    let (journal, cleanup_pending): (Vec<ImportJournalEntry>, bool) = {
         let home = home.canonicalize().map_err(|error| error.to_string())?;
-        let mut conflicts = BTreeSet::new();
-        let mut captured: BTreeMap<String, Option<FileVersion>> = BTreeMap::new();
-        let mut check = |path: &str, overwrite: bool| -> Result<(), String> {
-            let (version, blocked) = target_state(&home, path)?;
-            if let Some(reason) = blocked {
-                return Err(format!("{path}: {reason}"));
-            }
-            if let Some(preview) = &selection.targets {
-                if preview.get(path) != Some(&version) {
-                    return Err("Целевой файл изменился после предпросмотра".into());
-                }
-            }
-            if version.is_some() && !overwrite {
-                conflicts.insert(path.to_string());
-            }
-            captured.insert(path.to_string(), version);
-            Ok(())
-        };
+        let mut files = Vec::new();
         for file in archive
             .config
             .iter()
             .filter(|file| selection.config.contains(&file.path))
         {
-            check(&file.path, overwrite_config)?;
+            let mode = if file.mode == 0 || file.mode & 0o022 != 0 {
+                0o600
+            } else {
+                file.mode & 0o777
+            };
+            files.push(transaction::Input::new(
+                file.path.clone(),
+                file.data.as_bytes(),
+                mode,
+                overwrite_config,
+            ));
         }
         for key in archive
             .keys
             .iter()
             .filter(|key| selection.keys.contains(&key.path))
         {
-            check(&key.path, overwrite_keys)?;
-            if key.public.is_some() {
-                check(&format!("{}.pub", key.path), overwrite_keys)?;
-            }
-        }
-        if !conflicts.is_empty() {
-            return Err(format!(
-                "Требуется подтверждение перезаписи: {}",
-                conflicts.into_iter().collect::<Vec<_>>().join(", ")
+            files.push(transaction::Input::new(
+                key.path.clone(),
+                key.private.as_bytes(),
+                0o600,
+                overwrite_keys,
             ));
-        }
-
-        let mut staged = Vec::new();
-        let mut created = Vec::new();
-        let stage_result = (|| {
-            for file in archive
-                .config
-                .iter()
-                .filter(|file| selection.config.contains(&file.path))
-            {
-                let mode = if file.mode == 0 || file.mode & 0o022 != 0 {
-                    0o600
-                } else {
-                    file.mode & 0o777
-                };
-                stage_relative(
-                    &home,
-                    &file.path,
-                    file.data.as_bytes(),
-                    mode,
-                    &mut staged,
-                    &mut created,
-                )?;
+            if let Some(public) = &key.public {
+                files.push(transaction::Input::new(
+                    format!("{}.pub", key.path),
+                    public.as_bytes(),
+                    0o644,
+                    overwrite_keys,
+                ));
             }
-            for key in archive
-                .keys
-                .iter()
-                .filter(|key| selection.keys.contains(&key.path))
-            {
-                stage_relative(
-                    &home,
-                    &key.path,
-                    key.private.as_bytes(),
-                    0o600,
-                    &mut staged,
-                    &mut created,
-                )?;
-                if let Some(public) = &key.public {
-                    let public_path = format!("{}.pub", key.path);
-                    stage_relative(
-                        &home,
-                        &public_path,
-                        public.as_bytes(),
-                        0o644,
-                        &mut staged,
-                        &mut created,
-                    )?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = stage_result {
-            let failures = rollback(&mut staged, &created);
-            return Err(rollback_error(error, &failures));
         }
-        if let Err(error) = commit_staged(&mut staged, &captured, &home, should_fail) {
-            let failures = rollback(&mut staged, &created);
-            return Err(rollback_error(error, &failures));
-        }
-        staged
+        let cleanup_pending = if files.is_empty() {
+            false
+        } else {
+            transaction::restore(
+                &home,
+                &files,
+                selection.targets.as_ref(),
+                should_fail,
+            )?
+        };
+        let journal = files
             .iter()
             .map(|entry| ImportJournalEntry {
                 path: entry.path.clone(),
                 action: "restored",
             })
-            .collect()
+            .collect();
+        (journal, cleanup_pending)
     };
+    #[cfg(unix)]
+    let cleanup_pending = false;
 
     let written = archive
         .config
@@ -1591,7 +1309,7 @@ fn import_inner(
         .cloned()
         .collect();
     Ok(ImportResult {
-        cleanup_pending: false,
+        cleanup_pending,
         profiles: selected_profiles,
         groups: selected_groups,
         favourites,
@@ -2703,5 +2421,59 @@ mod tests {
         assert_eq!(imported.written, vec![".ssh/extra"]);
         assert!(target.path().join(".ssh/extra").is_file());
         assert!(!target.path().join(".ssh/config").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_publication_never_replaces_a_file_created_later() {
+        let dir = std::env::temp_dir().join(format!("fernruf-export-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join(".archive.tmp");
+        let path = dir.join("archive.fernbackup");
+        fs::write(&temp, b"new archive").unwrap();
+        fs::write(&path, b"external file").unwrap();
+        let error = publish_export(&temp, &path).unwrap_err();
+        assert!(error.contains("уже существует"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"external file");
+        assert_eq!(fs::read(&temp).unwrap(), b"new archive");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_waits_for_an_active_ssh_lease() {
+        let source = Temp::new();
+        sample(&source);
+        let archive = open(
+            PASS,
+            &fs::read(source.path().join("backup.fernbackup")).unwrap(),
+        )
+        .unwrap();
+        let target = Temp::new();
+        let home = target.path().canonicalize().unwrap();
+        target.write(".ssh/config", "Host existing\n");
+        let selection = ImportSelection {
+            profiles: Vec::new(),
+            groups: Vec::new(),
+            settings: Vec::new(),
+            workspaces: false,
+            config: vec![".ssh/config".into()],
+            keys: Vec::new(),
+            ..Default::default()
+        };
+        let lease = transaction::access_at(&home, Duration::ZERO).unwrap();
+        let path = target.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            import(&path, &archive, &selection, true, false)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!worker.is_finished(), "restore must wait for the SSH lease");
+        assert_eq!(target.read(".ssh/config"), "Host existing\n");
+        drop(lease);
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            target.read(".ssh/config"),
+            "Host alpha\n  HostName alpha.example\n"
+        );
     }
 }
