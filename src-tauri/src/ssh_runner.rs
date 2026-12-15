@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::{Either, select, try_join};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
@@ -61,8 +61,8 @@ pub fn valid_alias(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn command(host: &str, remote: &str) -> Command {
-    let mut command = Command::new(crate::platform::openssh::program("ssh"));
+fn command(host: &str, remote: &str) -> Result<Command, String> {
+    let mut command = Command::new(crate::platform::openssh::program("ssh")?);
     command.args([
         "-n",
         "-T",
@@ -99,13 +99,13 @@ fn command(host: &str, remote: &str) -> Command {
         host,
         remote,
     ]);
-    command
+    Ok(command)
 }
 
 pub async fn run_in(document: &Document, host: &str, remote: &str) -> Result<Output, String> {
     let _access = crate::backup::transaction::access()?;
     crate::ssh_config::require_configured(host)?;
-    bounded_in(document, command(host, remote), TIME_LIMIT).await
+    bounded_in(document, command(host, remote)?, TIME_LIMIT).await
 }
 
 pub async fn bounded(command: Command, timeout: Duration) -> Result<Output, String> {
@@ -169,22 +169,17 @@ fn start(
     }))
 }
 
-fn spawn_piped(mut command: Command) -> io::Result<Child> {
+fn spawn_piped(mut command: Command) -> io::Result<crate::process_group::ProcessTree> {
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    {
-        // The GUI owns no console; without CREATE_NO_WINDOW every helper
-        // process (ssh.exe and friends) would allocate its own console and
-        // flash a window in front of the app.
-        command.creation_flags(0x0800_0000);
-    }
+    // Windows: ProcessTree::spawn starts the child suspended, assigns it to a
+    // KILL_ON_JOB_CLOSE Job Object and resumes it with CREATE_NO_WINDOW.
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    crate::process_group::ProcessTree::spawn(command)
 }
 
 async fn read_stream(stream: impl AsyncRead + Unpin, name: &str) -> io::Result<Vec<u8>> {
@@ -204,7 +199,7 @@ async fn read_stream(stream: impl AsyncRead + Unpin, name: &str) -> io::Result<V
 }
 
 async fn supervise(
-    child: &mut Child,
+    child: &mut crate::process_group::ProcessTree,
     deadline: Instant,
     mut stop: watch::Receiver<bool>,
 ) -> io::Result<Output> {
@@ -234,13 +229,11 @@ async fn supervise(
     };
 
     // The pipes have been dropped, including if a helper inherited their write ends.
-    crate::process_group::kill_owned(child.id());
-    let kill = child.start_kill();
+    child.terminate();
     child
         .wait()
         .await
         .map_err(|e| io::Error::other(format!("{error}; reaping SSH failed: {e}")))?;
-    kill.map_err(|e| io::Error::other(format!("{error}; killing SSH failed: {e}")))?;
     Err(error)
 }
 

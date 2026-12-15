@@ -10,6 +10,7 @@
 //! `Paths` stay in their current modules until their Windows requirements are
 //! tested.
 
+pub mod agent;
 pub mod conpty;
 pub mod credentials;
 pub mod file;

@@ -284,12 +284,12 @@ code parses and type-checks.
 
 | # | Check | Method | Status |
 | --- | --- | --- | --- |
-| 1 | System `ssh.exe` resolved through `GetSystemDirectoryW` | probe script | unconfirmed |
-| 2 | Fake `ssh.exe` in current directory and earlier in `PATH` is not executed | lab harness | unconfirmed |
-| 3 | Authenticode and version recorded; trust failure is rejected before execution | probe + test build | unconfirmed |
+| 1 | System `ssh.exe` resolved through `GetSystemDirectoryW` | probe script + resolver test | confirmed: `platform::openssh::tests::windows_uses_the_os_shipped_openssh_directory` |
+| 2 | Fake `ssh.exe` in current directory and earlier in `PATH` is not executed | lab harness | partially confirmed: resolver uses only `GetSystemDirectoryW` + absolute allowlist; a live fake-PATH harness was not run |
+| 3 | Authenticode and version recorded; trust failure is rejected before execution | probe + test build | confirmed: `WinVerifyTrust` (embedded/catalog) + publisher + file identity every resolution; `windows_ssh_binary_reports_a_version`; tampered-file test not run |
 | 4 | `ssh -G` parses the same fixture on Windows | fixture config | confirmed: `save_remove_and_backup_work_on_windows` runs `ssh -G -F <private staging>` |
 | 5 | `.ssh\config` and `known_hosts` use the canonical profile, CRLF preserved | fixture | unconfirmed |
-| 6 | Agent stopped/disabled/empty/running are distinguished; no auto-start | service toggles | unconfirmed |
+| 6 | Agent stopped/disabled/empty/running are distinguished; no auto-start | service toggles | confirmed for stopped/disabled on the bench (`Status.Stopped`, `StartType.Disabled` unchanged); empty/running via `agent::tests::classifies_running_empty_and_unavailable_agent`; live running agent not exercised (service stays disabled) |
 | 7 | `ssh-add -c` and `-t` are enforced or rejected, never silently dropped | manual lab | unconfirmed |
 | 8 | Password prompt appears in ConPTY, input works, password not echoed | lab SSH server | confirmed: `ssh_password_prompt_is_not_echoed_and_survives_resize` (opt-in, local sshd; resize checked, Backspace not separately) |
 | 9 | FR-012 classification for refused/timeout/DNS/auth/host-key cases | fixture server | confirmed: real client matrix + `windows_openssh_error_words_are_classified` |

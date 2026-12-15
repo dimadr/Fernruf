@@ -244,8 +244,8 @@ fn keys(home: &Path) -> Result<Keys, Failure> {
 /// `ssh-add -l` answers 0 (keys loaded) or 1 (no keys) when an agent is reachable.
 #[cfg(windows)]
 fn agent_available() -> bool {
-    // The Windows ssh-agent service stays stopped and disabled in this stage.
-    false
+    // Only query the existing service pipe; never start or enable the service.
+    crate::platform::windows::agent::status_sync().available()
 }
 
 #[cfg(unix)]
@@ -253,7 +253,10 @@ fn agent_available() -> bool {
     let Some(socket) = std::env::var_os("SSH_AUTH_SOCK") else {
         return false;
     };
-    let mut command = tokio::process::Command::new(program("ssh-add"));
+    let Ok(ssh_add) = program("ssh-add") else {
+        return false;
+    };
+    let mut command = tokio::process::Command::new(ssh_add);
     command.arg("-l").env("SSH_AUTH_SOCK", socket);
     tauri::async_runtime::block_on(ssh_runner::bounded(command, Duration::from_secs(5)))
         .is_ok_and(|output| output.status.code().is_some_and(|code| code <= 1))
@@ -422,11 +425,12 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     let staging = dir.join(format!(".fernruf-key-{}", uuid::Uuid::new_v4()));
     fs::DirBuilder::new().mode(0o700).create(&staging)
         .map_err(|error| Failure::new("keygen", error.to_string()))?;
+    let keygen = program("ssh-keygen").map_err(|detail| Failure::new("keygen", detail))?;
     let result = (|| {
         let private = staging.join("key");
         let staged_public = staging.join("key.pub");
         let created = answer_prompts(
-            &program("ssh-keygen"),
+            &keygen,
             &["-q", "-t", "ed25519", "-f", &private.to_string_lossy(), "-C", &comment],
             &request.passphrase,
             2,
@@ -455,13 +459,11 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
     let agent = request.add_to_agent
         && std::env::var_os("SSH_AUTH_SOCK").is_some()
-        && answer_prompts(
-            &program("ssh-add"),
-            &[&path_text],
-            &request.passphrase,
-            1,
-        )
-        .unwrap_or(false);
+        && program("ssh-add")
+            .ok()
+            .is_some_and(|ssh_add| {
+                answer_prompts(&ssh_add, &[&path_text], &request.passphrase, 1).unwrap_or(false)
+            });
     Ok(GeneratedKey {
         path: format!(".ssh/{}", request.name),
         public_key,
@@ -498,7 +500,7 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     } else {
         request.comment.trim().to_string()
     };
-    let keygen = program("ssh-keygen");
+    let keygen = program("ssh-keygen").map_err(|detail| Failure::new("keygen", detail))?;
     let staging = dir.join(format!(".fernruf-key-{}", uuid::Uuid::new_v4()));
     create_new_private_dir(&staging)
         .map_err(|error| Failure::new("keygen", error.to_string()))?;
@@ -577,15 +579,14 @@ fn generate(home: &Path, request: &NewKey) -> Result<GeneratedKey, Failure> {
     let path_text = path.display().to_string();
 
     // Adding to the agent is a convenience: a refusal must not undo the generated key.
+    // The Windows agent is reached through its service pipe, not SSH_AUTH_SOCK.
     let agent = request.add_to_agent
-        && std::env::var_os("SSH_AUTH_SOCK").is_some()
-        && answer_prompts(
-            &program("ssh-add"),
-            &[&path_text],
-            &request.passphrase,
-            1,
-        )
-        .unwrap_or(false);
+        && agent_available()
+        && program("ssh-add")
+            .ok()
+            .is_some_and(|ssh_add| {
+                answer_prompts(&ssh_add, &[&path_text], &request.passphrase, 1).unwrap_or(false)
+            });
     Ok(GeneratedKey {
         path: format!(".ssh/{}", request.name),
         public_key,
@@ -798,8 +799,8 @@ pub(crate) fn asks_password(stderr: &str) -> bool {
 }
 
 fn check_saved_entry(staging: &Path, entry: &HostEntry) -> Result<(), Failure> {
-    let mut command =
-        tokio::process::Command::new(crate::platform::openssh::program("ssh"));
+    let program = program("ssh").map_err(|detail| Failure::new("config_write", detail))?;
+    let mut command = tokio::process::Command::new(program);
     command.args(["-G", "-F"]).arg(staging)
         .args(crate::terminal::interactive_args()).args(["--", &entry.alias]);
     let failure = |detail: String| Failure::new("config_write", detail);
@@ -2025,7 +2026,7 @@ mod windows_tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fernruf-key-"))
             .collect();
         assert!(staging.is_empty(), "{staging:?}");
-        let mut correct = std::process::Command::new(program("ssh-keygen"));
+        let mut correct = std::process::Command::new(program("ssh-keygen").unwrap());
         correct
             .args(["-y", "-P", &request.passphrase, "-f"])
             .arg(&key);
@@ -2044,7 +2045,7 @@ mod windows_tests {
 
         // A wrong passphrase must not yield the key. Windows ssh-keygen may
         // prompt instead of failing, so bound the run and kill it if it does.
-        let mut wrong = std::process::Command::new(program("ssh-keygen"));
+        let mut wrong = std::process::Command::new(program("ssh-keygen").unwrap());
         wrong
             .args(["-y", "-P", "wrong passphrase", "-f"])
             .arg(&key);

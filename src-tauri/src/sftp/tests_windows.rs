@@ -156,7 +156,7 @@ fn local_side_never_follows_a_reparse_point() {
 
 #[test]
 fn subsystem_uses_the_absolute_windows_openssh_client() {
-    let path = crate::platform::openssh::program("ssh");
+    let path = crate::platform::openssh::program("ssh").unwrap();
     assert!(path.is_absolute());
     assert!(path.ends_with("OpenSSH\\ssh.exe"));
     let command = subsystem_command("sample-host", false).unwrap();

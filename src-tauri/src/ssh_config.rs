@@ -467,7 +467,8 @@ pub(crate) fn details(alias: &str) -> Result<HostDetails, String> {
     if !valid_alias(alias) {
         return Err("Invalid SSH alias".into());
     }
-    let mut command = std::process::Command::new(crate::platform::openssh::program("ssh"));
+    let program = crate::platform::openssh::program("ssh")?;
+    let mut command = std::process::Command::new(program);
     command
         .args(["-G", "-T"])
         .arg(alias)
@@ -788,7 +789,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            let out = std::process::Command::new(crate::platform::openssh::program("ssh"))
+            let out = std::process::Command::new(crate::platform::openssh::program("ssh").unwrap())
                 .args(["-G", "-T", "-F"])
                 .arg(config)
                 .arg("server-one")

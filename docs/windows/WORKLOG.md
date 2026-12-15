@@ -1822,3 +1822,41 @@ SFTP replace/ACL, upload cleanup, ConPTY bound, OpenSSH trust, Job
 деревья, agent, paths root, UI-подсказки). Не закрывались и не
 маскировались. Следующая точка продолжения — эти пункты по приоритету
 аудита; W01–W04/W12/W15 закрыты в этом коммите.
+
+## 29. Закрытие W05–W07, W19–W21 по финальному аудиту — 2026-12-15T15:17+03:00
+
+База: `c25e065`. Эталон — macOS 0.8.6 RC (`f1acc159`). Работа велась на
+стенде `ssh 102`, временные файлы и тесты — на `D:`/`E:`. Профиль и
+системные настройки не изменялись, служба `ssh-agent` осталась
+`Stopped/Disabled` (проверено после тестов). Системные бинарники OpenSSH
+читались только для проверки подписи/запуска; записей на `C:` не было.
+Полный suite не запускался; выполнены целевые тесты по модулям.
+
+### Статусы дефектов
+
+| Дефект | Статус | Что сделано и чем подтверждено |
+| --- | --- | --- |
+| W05 | FIXED-VERIFIED | Добавлен `private_file_rw` (открытие существующего приватного файла с `FILE_GENERIC_READ | FILE_GENERIC_WRITE`, без создания и без переписывания DACL). `tofu::open_destination` для существующего `known_hosts` использует его, для нового — `private_file_new`; сохранены проверки reparse, hard-link, владельца и приватной DACL. Тест `host_setup::tofu::windows_tests::appends_second_host_preserving_first_record`: первый хост записан, второй дописан, первая запись и перевод строки сохранены. |
+| W06 | FIXED-VERIFIED | Ветка `terminal_open` для Windows теперь, как Unix-эталон, берёт `transaction::access()`, проверяет `ssh_config::require_configured(&host)` в backend и прикрепляет `Access` к `Session` (`restore_lease` есть на всех платформах); аренда удерживается до закрытия/завершения сессии. Тест `terminal::windows_tests::windows_session_holds_restore_lease_until_closed`: пока сессия жива, эксклюзивная блокировка `access` невозможна; после сигнала и закрытия освобождается. |
+| W07 | FIXED-VERIFIED | Создание ConPTY и запуск дочернего процесса перенесены внутрь `open_windows_in_generation`, который под `launch_gate` и новым `admission` проверяет поколение, запускает процесс, создаёт сессию и регистрирует её. `revoke_document` и `invalidate` берут `admission` при смене поколения; `revoke_document` не ждёт чужих launch-замыканий (только фактическое создание/регистрацию Windows-процесса). Тест `revocation_serializes_with_windows_admission`: при отозванном поколении замыкание запуска не вызывается; `revoke_document` ждёт активный admitted-launch, затем увеличивает поколение. |
+| W19 | FIXED-VERIFIED | `platform::openssh::program(name) -> Result<PathBuf,String>`: белый список `ssh/ssh-add/ssh-keygen`, системный каталог только через `GetSystemDirectoryW`, проверка абсолютности, обычного каталога/файла и отсутствия reparse-перенаправления, сверка canonical-родителя, проверка Authenticode через `WinVerifyTrust` (embedded, затем системный каталог через `CryptCATAdmin*` — именно так подписан системный OpenSSH), проверка издателя `Microsoft Windows` / `Microsoft Corporation` по сертификату подписанта, кэш идентичности (volume serial + file id) и её повторная сверка при каждом разрешении. Все вызовы `program()` обновлены на `Result`. Тесты: `platform::openssh::tests::{always_resolves_an_absolute_program,windows_rejects_unknown_tool_names,windows_uses_the_os_shipped_openssh_directory,windows_ssh_binary_reports_a_version}` — 4 passed (реальный системный OpenSSH прошёл проверку). |
+| W20 | FIXED-VERIFIED | Новый `process_group::ProcessTree`: Windows запускает процесс с `CREATE_SUSPENDED | CREATE_NO_WINDOW`, создаёт Job Object с `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, назначает процесс до первого выполнения, возобновляет главный поток через Toolhelp (`ResumeThread`) и при завершении/сбое вызывает `TerminateJobObject`. Переведены фоновые запуски `ssh_runner`, `sftp::perform`, `sync::transport::Connection`; потомки ProxyJump/ProxyCommand наследуют Job. Тест `process_group::tests::job_object_owns_and_terminates_the_descendant_tree`: `cmd.exe` + дочерний `powershell` дают `active_processes >= 2`, после `terminate`/`wait` — 0. Косвенно проверено реальным `ssh -G` через `ssh_runner` в `save_remove_and_backup_work_on_windows`. |
+| W21 | FIXED-UNVERIFIED | Добавлен `platform::windows::agent`: статус агента через доверенный `ssh-add -l` без `SSH_AUTH_SOCK` (`0` — ключи, `1` — пусто, `2`/сбой — недоступен), без запуска службы. `auth::plan` на Windows не требует `SSH_AUTH_SOCK`, проверяет `IdentityAgent`, доступность агента и собирает `IdentityFile`; `ssh_unlock_keys`/`ssh_unlock` больше не отказывают безусловно, для `ssh-add` используются ограничения `-c/-t` и Windows askpass-диалог (`CredUIPromptForCredentialsW` в main.rs при `SSH_MANAGER_LOCAL_ASKPASS=1`). `host_setup::generate` больше не требует `SSH_AUTH_SOCK` для `add_to_agent` (проверяет доступность агента). Проверено: сборка, `classifies_running_empty_and_unavailable_agent`, `status_query_uses_the_trusted_helper_without_requiring_auth_sock` (на стенде вернул «SSH Agent недоступен»), служба осталась `Stopped/Disabled`. Реальная разблокировка/добавление ключа в работающий агент не проверялись: служба отключена, включение запрещено. |
+
+### Что осталось за рамками этого этапа
+
+W08–W11, W13–W14, W16–W18, W22–W23 из
+`FERNRUF-WINDOWS-FINAL-AUDIT.md` не входили в поручение и остаются OPEN.
+Отдельно остаётся проверка W21 на стенде с разрешённым запуском службы
+`ssh-agent` (или на машине с уже работающим агентом).
+
+### Выполненные целевые тесты (не полный suite)
+
+`test-e.cmd <фильтр> -- --exact --test-threads=1`:
+- `platform::openssh::tests::{always_resolves_an_absolute_program,windows_rejects_unknown_tool_names,windows_uses_the_os_shipped_openssh_directory,windows_ssh_binary_reports_a_version}` — все passed;
+- `platform::windows::agent::tests::` — 2 passed;
+- `host_setup::tofu::windows_tests::appends_second_host_preserving_first_record` — passed;
+- `host_setup::windows_tests::{keygen_receives_the_passphrase_over_conpty,save_remove_and_backup_work_on_windows}` — passed;
+- `terminal::windows_tests::{revocation_serializes_with_windows_admission,windows_session_holds_restore_lease_until_closed}` — passed;
+- `process_group::tests::job_object_owns_and_terminates_the_descendant_tree` — passed;
+- `check-current.cmd --tests` — `Finished` без ошибок.

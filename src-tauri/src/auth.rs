@@ -9,7 +9,7 @@ use tokio::process::Command;
 struct Unlock {
     keys: Vec<String>,
     constraints: Vec<String>,
-    socket: PathBuf,
+    socket: Option<PathBuf>,
 }
 
 fn policy(value: &str) -> Result<Vec<String>, String> {
@@ -80,7 +80,7 @@ fn identity_path(raw: &str, config: &str, host: &str, home: &Path) -> Option<Pat
 
 async fn plan(document: &ssh_runner::Document, host: &str) -> Result<Unlock, String> {
     crate::ssh_config::require_configured(host)?;
-    let mut command = Command::new(crate::platform::openssh::program("ssh"));
+    let mut command = Command::new(crate::platform::openssh::program("ssh")?);
     command.args([
         "-G",
         "-T",
@@ -96,22 +96,58 @@ async fn plan(document: &ssh_runner::Document, host: &str) -> Result<Unlock, Str
     }
     let config = std::str::from_utf8(&result.stdout).map_err(|e| e.to_string())?;
     let constraints = policy(value(config, "addkeystoagent").unwrap_or("no"))?;
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME not set")?);
-    let socket = PathBuf::from(env::var_os("SSH_AUTH_SOCK").ok_or("SSH Agent недоступен")?);
-    if !socket.is_absolute() {
-        return Err("SSH_AUTH_SOCK must be absolute".into());
-    }
-    if let Some(agent) = value(config, "identityagent") {
-        if agent != "SSH_AUTH_SOCK"
-            && agent != "$SSH_AUTH_SOCK"
-            && identity_path(agent, config, host, &home).as_deref() != Some(socket.as_path())
-        {
-            return Err(
-                "Для этого хоста настроен другой SSH Agent. Разблокируйте ключ в его интерфейсе."
-                    .into(),
-            );
+    let home = crate::platform::paths::home_dir()?;
+    #[cfg(windows)]
+    let socket = {
+        let mut socket: Option<PathBuf> = None;
+        if let Some(agent) = value(config, "identityagent") {
+            if agent.eq_ignore_ascii_case("none") {
+                return Err("SSH Agent отключён для этого хоста".into());
+            }
+            if agent == "SSH_AUTH_SOCK" || agent == "$SSH_AUTH_SOCK" {
+                let raw = env::var_os("SSH_AUTH_SOCK").ok_or("SSH Agent недоступен")?;
+                let path = PathBuf::from(raw);
+                let text = path.to_string_lossy();
+                if !text.starts_with(r"\\.\pipe\") && !path.is_absolute() {
+                    return Err("SSH_AUTH_SOCK must be absolute".into());
+                }
+                socket = Some(path);
+            } else if !agent.eq_ignore_ascii_case(r"\\.\pipe\openssh-ssh-agent")
+                && !agent.eq_ignore_ascii_case("//./pipe/openssh-ssh-agent")
+            {
+                return Err(
+                    "Для этого хоста настроен другой SSH Agent. Разблокируйте ключ в его интерфейсе."
+                        .into(),
+                );
+            }
         }
-    }
+        match crate::platform::windows::agent::status_in(document).await {
+            crate::platform::windows::agent::Status::Unavailable(_) => {
+                return Err("SSH Agent недоступен".into());
+            }
+            _ => {}
+        }
+        socket
+    };
+    #[cfg(not(windows))]
+    let socket = {
+        let socket = PathBuf::from(env::var_os("SSH_AUTH_SOCK").ok_or("SSH Agent недоступен")?);
+        if !socket.is_absolute() {
+            return Err("SSH_AUTH_SOCK must be absolute".into());
+        }
+        if let Some(agent) = value(config, "identityagent") {
+            if agent != "SSH_AUTH_SOCK"
+                && agent != "$SSH_AUTH_SOCK"
+                && identity_path(agent, config, host, &home).as_deref() != Some(socket.as_path())
+            {
+                return Err(
+                    "Для этого хоста настроен другой SSH Agent. Разблокируйте ключ в его интерфейсе."
+                        .into(),
+                );
+            }
+        }
+        Some(socket)
+    };
     let keys: Vec<_> = config
         .lines()
         .filter_map(|s| s.strip_prefix("identityfile "))
@@ -134,10 +170,6 @@ pub async fn ssh_unlock_keys(
     host: String,
     lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<Vec<String>, String> {
-    if cfg!(windows) {
-        let _ = (&host, &lock);
-        return Err("Разблокировка ключей через ssh-agent недоступна в Windows".into());
-    }
     lock.guard(std::time::Instant::now())?;
     let _access = crate::backup::transaction::access()?;
     let document = ssh_runner::document()?;
@@ -152,55 +184,58 @@ pub async fn ssh_unlock(
     key: String,
     lock: tauri::State<'_, crate::applock::AppLock>,
 ) -> Result<(), crate::host_error::HostError> {
+    lock.guard(std::time::Instant::now())?;
+    let _access = crate::backup::transaction::access()?;
+    let document = ssh_runner::document()?;
+    let plan = plan(&document, &host).await?;
+    if !plan.keys.contains(&key) {
+        return Err("IdentityFile изменился".into());
+    }
+    let mut command = Command::new(crate::platform::openssh::program("ssh-add")?);
+    #[cfg(target_os = "macos")]
+    command
+        .env(
+            "SSH_ASKPASS",
+            env::current_exe().map_err(|e| e.to_string())?,
+        )
+        .env("SSH_MANAGER_LOCAL_ASKPASS", "1")
+        .env("APPLE_SSH_ADD_BEHAVIOR", "openssh");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let helper = [
+            "/usr/lib/openssh/gnome-ssh-askpass",
+            "/usr/bin/ssh-askpass",
+            "/usr/libexec/openssh/ssh-askpass",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .ok_or("Установите системный ssh-askpass")?;
+        command.env("SSH_ASKPASS", helper);
+    }
     #[cfg(windows)]
-    {
-        let _ = (host, key, lock);
-        Err("Разблокировка ключей через ssh-agent недоступна в Windows".into())
+    command
+        .env(
+            "SSH_ASKPASS",
+            env::current_exe().map_err(|e| e.to_string())?,
+        )
+        .env("SSH_MANAGER_LOCAL_ASKPASS", "1");
+    command.env("SSH_ASKPASS_REQUIRE", "force");
+    if let Some(socket) = plan.socket {
+        command.env("SSH_AUTH_SOCK", socket);
+    } else {
+        command.env_remove("SSH_AUTH_SOCK");
     }
-    #[cfg(unix)]
-    {
-        lock.guard(std::time::Instant::now())?;
-        let _access = crate::backup::transaction::access()?;
-        let document = ssh_runner::document()?;
-        let plan = plan(&document, &host).await?;
-        if !plan.keys.contains(&key) {
-            return Err("IdentityFile изменился".into());
-        }
-        let mut command = Command::new(crate::platform::openssh::program("ssh-add"));
-        #[cfg(target_os = "macos")]
-        command
-            .env(
-                "SSH_ASKPASS",
-                env::current_exe().map_err(|e| e.to_string())?,
-            )
-            .env("SSH_MANAGER_LOCAL_ASKPASS", "1")
-            .env("APPLE_SSH_ADD_BEHAVIOR", "openssh");
-        #[cfg(not(target_os = "macos"))]
-        {
-            let helper = [
-                "/usr/lib/openssh/gnome-ssh-askpass",
-                "/usr/bin/ssh-askpass",
-                "/usr/libexec/openssh/ssh-askpass",
-            ]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .ok_or("Установите системный ssh-askpass")?;
-            command.env("SSH_ASKPASS", helper);
-        }
-        command
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env("SSH_AUTH_SOCK", plan.socket)
-            .args(plan.constraints)
-            .arg("--")
-            .arg(key);
-        let result =
-            ssh_runner::bounded_in(&document, command, Duration::from_secs(120)).await?;
-        if !result.status.success() {
-            return Err("Локальная разблокировка отменена или не удалась".into());
-        }
-        crate::probe(&document, host, false).await?;
-        Ok(())
+    command
+        .args(plan.constraints)
+        .arg("--")
+        .arg(key);
+    let result =
+        ssh_runner::bounded_in(&document, command, Duration::from_secs(120)).await?;
+    if !result.status.success() {
+        return Err("Локальная разблокировка отменена или не удалась".into());
     }
+    crate::probe(&document, host, false).await?;
+    Ok(())
 }
 
 #[cfg(test)]

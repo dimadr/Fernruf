@@ -6,7 +6,7 @@ use russh_sftp::{
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
-    process::{Child, Command},
+    process::Command,
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -134,15 +134,14 @@ async fn collect_stderr(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
 }
 
 struct Connection {
-    child: Child,
+    child: crate::process_group::ProcessTree,
     wire: Arc<RawSftpSession>,
     stderr: Option<JoinHandle<Vec<u8>>>,
 }
 
 impl Connection {
     async fn reap(&mut self) -> String {
-        crate::process_group::kill_owned(self.child.id());
-        let _ = self.child.start_kill();
+        self.child.terminate();
         let _ = self.child.wait().await;
         if let Some(task) = self.stderr.as_mut() {
             if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_millis(500), task).await {
@@ -157,7 +156,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         // Also covers cancellation during SFTP negotiation or while reaping.
-        crate::process_group::kill_owned(self.child.id());
+        self.child.terminate();
         if let Some(stderr) = self.stderr.take() {
             stderr.abort();
         }
@@ -179,19 +178,19 @@ impl SftpRemote {
 
     async fn spawn(mut command: Command) -> Result<Self, String> {
         #[cfg(unix)]
-        let command = command.process_group(0);
-        let mut child = command
+        command.process_group(0);
+        command
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = crate::process_group::ProcessTree::spawn(command)
             .map_err(|e| format!("Не удалось запустить OpenSSH: {e}"))?;
-        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr = child.child.stderr.take().expect("piped stderr");
         let stderr = tokio::spawn(collect_stderr(stderr));
         let pipes = tokio::io::join(
-            child.stdout.take().expect("piped stdout"),
-            child.stdin.take().expect("piped stdin"),
+            child.child.stdout.take().expect("piped stdout"),
+            child.child.stdin.take().expect("piped stdin"),
         );
         let mut connection = Connection {
             child,

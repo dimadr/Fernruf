@@ -295,13 +295,14 @@ fn run(command: Command) -> Result<Output, String> {
 }
 
 impl OpenSsh {
-    fn command(&self) -> Command {
-        let mut command = Command::new(program("ssh"));
+    fn command(&self) -> Result<Command, Failure> {
+        let program = program("ssh").map_err(|detail| Failure::new("tofu_tool", detail))?;
+        let mut command = Command::new(program);
         command.env("LC_ALL", "C");
         if let Some(config) = &self.config {
             command.arg("-F").arg(config);
         }
-        command
+        Ok(command)
     }
 
     fn effective(
@@ -309,7 +310,7 @@ impl OpenSsh {
         alias: &str,
         options: &[impl AsRef<std::ffi::OsStr>],
     ) -> Result<String, Failure> {
-        let mut command = self.command();
+        let mut command = self.command()?;
         command.args(["-G"]).args(options).arg("--").arg(alias);
         Self::read_effective(command)
     }
@@ -381,8 +382,8 @@ impl OpenSsh {
         authenticate: bool,
         evaluate: bool,
         trace: Option<&Path>,
-    ) -> Command {
-        let mut command = self.command();
+    ) -> Result<Command, Failure> {
+        let mut command = self.command()?;
         if let Some(trace) = trace {
             command.arg("-E").arg(trace);
         }
@@ -470,7 +471,7 @@ impl OpenSsh {
                 alias,
             ]);
         }
-        command
+        Ok(command)
     }
 
     fn strict_probe(&self, route: &Route, authenticate: bool, trace: Option<&Path>) -> Result<Output, Failure> {
@@ -503,10 +504,11 @@ impl OpenSsh {
             trust = Some((temporary, paths.join(" ")));
         }
         let paths = trust.as_ref().map(|(_, paths)| paths.as_str());
-        let probe =
-            Self::read_effective(self.probe(&route.alias, None, paths, authenticate, true, None))?;
+        let probe = Self::read_effective(
+            self.probe(&route.alias, None, paths, authenticate, true, None)?,
+        )?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, None, paths, authenticate, false, trace))
+        run(self.probe(&route.alias, None, paths, authenticate, false, trace)?)
             .map_err(|detail| ssh_failure(detail.clone(), &detail))
     }
 
@@ -608,9 +610,11 @@ impl OpenSsh {
         let path = temporary.0.join("known_hosts");
         // OpenSSH can record the negotiated final key here. This is a private,
         // disposable trust store, with authentication and forwarding disabled.
-        let probe = Self::read_effective(self.probe(&route.alias, Some(&path), None, false, true, None))?;
+        let probe = Self::read_effective(
+            self.probe(&route.alias, Some(&path), None, false, true, None)?,
+        )?;
         route.check_probe_route(&probe)?;
-        run(self.probe(&route.alias, Some(&path), None, false, false, None))
+        run(self.probe(&route.alias, Some(&path), None, false, false, None)?)
             .map_err(|detail| ssh_failure(detail.clone(), &detail))?;
         let recorded = super::read_small(&path).map_err(|_| unverified(route.lookup()))?;
         let line = recorded.trim();
@@ -629,12 +633,13 @@ impl OpenSsh {
         {
             return Err(unverified(route.lookup()));
         }
-        let mut lookup = Command::new(program("ssh-keygen"));
+        let keygen = program("ssh-keygen").map_err(|detail| unverified(detail))?;
+        let mut lookup = Command::new(&keygen);
         lookup.args(["-F", &route.lookup(), "-f"]).arg(&path);
         if !run(lookup).map_err(unverified)?.status.success() {
             return Err(unverified(route.lookup()));
         }
-        let mut print = Command::new(program("ssh-keygen"));
+        let mut print = Command::new(&keygen);
         print.args(["-E", "sha256", "-l", "-f"]).arg(&path);
         let output = run(print).map_err(unverified)?;
         let text = String::from_utf8_lossy(&output.stdout);
@@ -818,10 +823,12 @@ fn open_destination(path: &Path, write: bool, create: bool) -> io::Result<File> 
 }
 
 #[cfg(windows)]
-fn open_destination(path: &Path, _write: bool, create: bool) -> io::Result<File> {
-    use crate::platform::windows::file::{private_file, private_file_new};
+fn open_destination(path: &Path, write: bool, create: bool) -> io::Result<File> {
+    use crate::platform::windows::file::{private_file, private_file_new, private_file_rw};
     if create {
         private_file_new(path)
+    } else if write {
+        private_file_rw(path)
     } else {
         // SecureFs enforces reparse/hard-link rejection, current-user ownership
         // and the private DACL that stands in for `0600`.
@@ -852,7 +859,8 @@ fn existing_host(path: &Path, lookup: &str) -> Result<bool, Failure> {
     if read_destination(path)?.is_none() {
         return Ok(false);
     }
-    let mut command = Command::new(program("ssh-keygen"));
+    let keygen = program("ssh-keygen").map_err(|detail| Failure::new("known_hosts", detail))?;
+    let mut command = Command::new(keygen);
     command
         .args(["-F", lookup, "-f"])
         .arg(path)
@@ -905,3 +913,53 @@ fn append(home: &Path, checked: &Checked) -> Result<PathBuf, Failure> {
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn checked(home: &Path, host: &str) -> Checked {
+        Checked {
+            candidate: Candidate {
+                route: Route {
+                    alias: host.into(),
+                    hostname: host.into(),
+                    port: 22,
+                    host_key_alias: None,
+                    effective: String::new(),
+                    hops: Vec::new(),
+                },
+                key: ObservedKey {
+                    public: HostKey {
+                        kind: "ssh-ed25519".into(),
+                        fingerprint: "SHA256:test".into(),
+                    },
+                    blob: "AAAATEST".into(),
+                    line: format!("{host} ssh-ed25519 AAAATEST"),
+                },
+                destination: home.join(".ssh/known_hosts"),
+            },
+            original: None,
+        }
+    }
+
+    #[test]
+    fn appends_second_host_preserving_first_record() {
+        let home = std::env::temp_dir().join(format!("fernruf-tofu-{}", Uuid::new_v4()));
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        let path = append(&home, &checked(&home, "first.example")).unwrap();
+        let first = fs::read(&path).unwrap();
+        assert_eq!(
+            String::from_utf8(first.clone()).unwrap(),
+            "first.example ssh-ed25519 AAAATEST\n"
+        );
+        let mut second = checked(&home, "second.example");
+        second.original = Some(first);
+        append(&home, &second).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "first.example ssh-ed25519 AAAATEST\nsecond.example ssh-ed25519 AAAATEST\n"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}

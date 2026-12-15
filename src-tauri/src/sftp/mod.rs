@@ -189,7 +189,7 @@ pub(crate) fn subsystem_command(host: &str, evaluate: bool) -> Result<Command> {
     if !crate::ssh_runner::valid_alias(host) {
         return Err("Invalid SSH alias".into());
     }
-    let mut c = Command::new(crate::platform::openssh::program("ssh"));
+    let mut c = Command::new(crate::platform::openssh::program("ssh")?);
     if evaluate { c.arg("-G"); }
     c.args([
         "-T",
@@ -236,22 +236,22 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
     if let Some(mut c) = command {
         #[cfg(unix)]
         c.process_group(0);
-        #[cfg(windows)]
-        c.creation_flags(0x0800_0000);
-        let mut p = c
-            .kill_on_drop(true)
+        c.kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stderr = p.stderr.take().unwrap();
+            .stderr(Stdio::piped());
+        let mut p = crate::process_group::ProcessTree::spawn(c)?;
+        let mut stderr = p.child.stderr.take().unwrap();
         stderr_task = Some(tokio::spawn(async move {
             let mut first = Vec::new();
             let _ = (&mut stderr).take(4096).read_to_end(&mut first).await;
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             first
         }));
-        let pipes = tokio::io::join(p.stdout.take().unwrap(), p.stdin.take().unwrap());
+        let pipes = tokio::io::join(
+            p.child.stdout.take().unwrap(),
+            p.child.stdin.take().unwrap(),
+        );
         wire = Some(Arc::new(RawSftpSession::new(pipes)));
         child = Some(p);
     }
@@ -286,8 +286,7 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
     }
     drop(wire);
     if let Some(mut p) = child {
-        crate::process_group::kill_owned(p.id());
-        let _ = p.start_kill();
+        p.terminate();
         p.wait().await?;
     }
     if let Some(mut t) = stderr_task {

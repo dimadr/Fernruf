@@ -108,7 +108,6 @@ impl Document {
 }
 
 struct Session {
-    #[cfg(unix)]
     restore_lease: Arc<Mutex<Option<crate::backup::transaction::Access>>>,
     document: Option<Document>,
     #[cfg(unix)]
@@ -128,7 +127,6 @@ struct Session {
 }
 
 impl Session {
-    #[cfg(unix)]
     fn attach_lease(&self, access: crate::backup::transaction::Access) {
         let mut slot = self.restore_lease.lock().unwrap_or_else(|e| e.into_inner());
         if !self.finished.load(Ordering::Acquire) {
@@ -578,6 +576,9 @@ pub struct TerminalState {
     retiring: Mutex<Vec<Arc<AtomicBool>>>,
     // Serializes process creation and registration with generation revocation.
     launch_gate: Mutex<()>,
+    // Serializes the actual Windows process creation and registration with
+    // revoke_document without blocking revocation on unrelated launches.
+    admission: Mutex<()>,
 }
 
 impl TerminalState {
@@ -612,9 +613,29 @@ impl TerminalState {
         Ok(id)
     }
 
+    /// Windows variant: the actual ConPTY process creation and registration
+    /// happen inside the admission critical section, so a document revocation
+    /// either happens before the launch (and no process is created) or after
+    /// the session is registered (and is terminated by the retirement path).
+    #[cfg(windows)]
+    fn open_windows_in_generation(
+        &self,
+        generation: u32,
+        launch: impl FnOnce(u32) -> Result<Arc<Session>, String>,
+    ) -> Result<u32, String> {
+        let _launch = self.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_generation(generation)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let session = launch(id)?;
+        self.insert(id, session)?;
+        Ok(id)
+    }
+
     /// Signals the owned processes before returning, with the reaping done separately.
     pub fn invalidate(&self) {
         let _launch = self.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, Ordering::SeqCst);
         let taken = std::mem::take(
             &mut *self.sessions.write().unwrap_or_else(|e| e.into_inner()),
@@ -631,7 +652,10 @@ impl TerminalState {
     }
 
     /// Revoke IPC immediately; process signals and joins belong to a worker.
+    /// The admission lock waits only for an actual Windows process creation
+    /// and registration, never for an unrelated launch waiting on the UI.
     pub fn revoke_document(&self, closing: bool) {
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         if closing {
             self.document_closed.store(true, Ordering::Release);
         }
@@ -821,6 +845,7 @@ fn command(kind: Kind, host: &str) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(match kind {
         Kind::Local => shell(),
         Kind::Ssh => crate::platform::openssh::program("ssh")
+            .expect("system OpenSSH path")
             .to_string_lossy()
             .into_owned(),
     });
@@ -907,6 +932,7 @@ fn start_windows(
     let flow = Arc::new(Flow::default());
     let finished = Arc::new(AtomicBool::new(false));
     let session = Arc::new(Session {
+        restore_lease: Arc::new(Mutex::new(None)),
         document: document.clone(),
         pty: pty.clone(),
         flow: flow.clone(),
@@ -933,7 +959,7 @@ fn spawn_windows(kind: Kind, host: &str, cols: u16, rows: u16) -> Result<ConPty,
             crate::platform::windows::conpty::default_shell().map_err(|error| error.to_string())?
         }
         Kind::Ssh => (
-            crate::platform::openssh::program("ssh"),
+            crate::platform::openssh::program("ssh")?,
             interactive_args()
                 .iter()
                 .map(|argument| (*argument).to_string())
@@ -1016,10 +1042,21 @@ pub async fn terminal_open(
         let cols = cols.clamp(1, 500);
         let rows = rows.clamp(1, 300);
         tauri::async_runtime::spawn_blocking(move || {
-            let pty = spawn_windows(kind, &host, cols, rows)?;
+            let lease = if kind == Kind::Ssh {
+                let lease = crate::backup::transaction::access()?;
+                crate::ssh_config::require_configured(&host)?;
+                Some(lease)
+            } else {
+                None
+            };
             app.state::<TerminalState>()
-                .open_in_generation(generation, move |id| {
-                    start_windows(id, pty, channel, Some(document))
+                .open_windows_in_generation(generation, move |id| {
+                    let pty = spawn_windows(kind, &host, cols, rows)?;
+                    let session = start_windows(id, pty, channel, Some(document))?;
+                    if let Some(lease) = lease {
+                        session.attach_lease(lease);
+                    }
+                    Ok(session)
                 })
         })
         .await
@@ -1562,5 +1599,102 @@ pub(crate) mod tests {
         assert!(state.read().len() == MAX_SESSIONS);
         assert!(pid(&state.session(first).unwrap()) == pid(&first_session));
         state.invalidate();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::platform::windows::file;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    #[test]
+    fn revocation_serializes_with_windows_admission() {
+        let state = Arc::new(TerminalState::default());
+        let generation = state.generation();
+        state.revoke_document(false);
+        let called = AtomicBool::new(false);
+        assert!(state
+            .open_windows_in_generation(generation, |_| {
+                called.store(true, Ordering::SeqCst);
+                Err("must not launch".into())
+            })
+            .is_err());
+        assert!(!called.load(Ordering::SeqCst));
+
+        let state = Arc::new(TerminalState::default());
+        let generation = state.generation();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let launcher = state.clone();
+        let launch = std::thread::spawn(move || {
+            launcher.open_windows_in_generation(generation, |_| {
+                entered.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                Err("stop".into())
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let revoker = {
+            let state = state.clone();
+            std::thread::spawn(move || state.revoke_document(false))
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !revoker.is_finished(),
+            "revocation must wait for the admitted launch"
+        );
+        release.send(()).unwrap();
+        assert!(launch.join().unwrap().is_err());
+        revoker.join().unwrap();
+        assert_ne!(state.generation(), generation);
+    }
+
+    #[test]
+    fn windows_session_holds_restore_lease_until_closed() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let home = std::env::temp_dir().join(format!(
+            "fernruf-terminal-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let lease =
+            crate::backup::transaction::access_at(&home, Duration::ZERO).unwrap();
+        let request = SpawnRequest {
+            program: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe"),
+            arguments: vec!["/c".into(), "ping -n 30 127.0.0.1".into()],
+            cwd: None,
+            environment: Vec::new(),
+            cols: 80,
+            rows: 24,
+        };
+        let pty = ConPty::spawn(&request).unwrap();
+        let channel: Channel<TerminalEvent> = Channel::new(|_| Ok(()));
+        let session = start_windows(1, pty, channel, None).unwrap();
+        session.attach_lease(lease);
+        let access_path = home.join(".fernruf-restore-v1").join("access");
+        let probe = file::private_file(&access_path, true).unwrap();
+        assert!(
+            file::lock_exclusive_nonblock(probe).is_err(),
+            "lease must block restore"
+        );
+        session.signal();
+        drop(session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let probe = file::private_file(&access_path, true).unwrap();
+            if file::lock_exclusive_nonblock(probe).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "lease was not released after close");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

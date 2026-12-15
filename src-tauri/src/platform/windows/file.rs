@@ -96,6 +96,13 @@ pub fn private_file_new(path: &Path) -> io::Result<File> {
     open_private(path, Disposition::CreateNew)
 }
 
+/// Opens an existing private file for reading and writing (used to append a
+/// host key to an existing `known_hosts`). It keeps the same reparse, hard-link,
+/// owner and private-DACL checks and never creates or repairs the file.
+pub fn private_file_rw(path: &Path) -> io::Result<File> {
+    open_private(path, Disposition::ExistingWrite)
+}
+
 /// Opens a user-selected file for reading without following a reparse point.
 /// It intentionally does not require a private DACL: backups may live in a
 /// normal user directory, while the reparse/directory checks still apply.
@@ -296,6 +303,7 @@ pub(crate) fn create_new_private_dir(path: &Path) -> io::Result<()> {
 
 enum Disposition {
     Existing,
+    ExistingWrite,
     OpenOrCreate,
     CreateNew,
 }
@@ -318,7 +326,7 @@ fn open_private(path: &Path, disposition: Disposition) -> io::Result<File> {
         FILE_GENERIC_READ
     };
     let creation = match disposition {
-        Disposition::Existing => OPEN_EXISTING,
+        Disposition::Existing | Disposition::ExistingWrite => OPEN_EXISTING,
         Disposition::OpenOrCreate => OPEN_ALWAYS,
         Disposition::CreateNew => CREATE_NEW,
     };
