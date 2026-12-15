@@ -29,7 +29,6 @@ impl Lifecycle {
 fn revoke(app: &AppHandle, closing: bool) {
     crate::ssh_runner::stop_requests(closing);
     app.state::<crate::sftp::Manager>().invalidate(closing);
-    #[cfg(unix)]
     app.state::<crate::sync::Service>().invalidate(closing);
     app.state::<crate::backup::Backup>().invalidate(closing);
     app.state::<crate::terminal::TerminalState>()
@@ -53,17 +52,10 @@ async fn drain(app: &AppHandle) {
             .drain_documents();
     });
     let _ = terminal.await;
-    #[cfg(unix)]
     tokio::join!(
         crate::ssh_runner::drain(),
         app.state::<crate::sftp::Manager>().inner().drain(),
         app.state::<crate::sync::Service>().inner().drain(),
-        app.state::<crate::backup::Backup>().inner().drain(),
-    );
-    #[cfg(not(unix))]
-    tokio::join!(
-        crate::ssh_runner::drain(),
-        app.state::<crate::sftp::Manager>().inner().drain(),
         app.state::<crate::backup::Backup>().inner().drain(),
     );
 }

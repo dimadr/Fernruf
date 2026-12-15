@@ -18,7 +18,7 @@ const P_COST: u32 = 1;
 const MIN_TIMEOUT: u64 = 60;
 const MAX_TIMEOUT: u64 = 30 * 60;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Record {
     version: u8,
     salt: String,
@@ -301,6 +301,12 @@ impl Inner {
     }
 }
 
+struct Operation<'a> {
+    _local: MutexGuard<'a, ()>,
+    #[cfg(windows)]
+    _instance: Option<crate::platform::windows::instance::ScopeGuard>,
+}
+
 pub struct AppLock {
     inner: Mutex<Inner>,
     // Only credential operations take this gate. Status, activity and lock
@@ -308,6 +314,8 @@ pub struct AppLock {
     credentials_gate: Mutex<()>,
     #[cfg(target_os = "macos")]
     _instance: Option<nix::fcntl::Flock<std::fs::File>>,
+    #[cfg(windows)]
+    shared_credentials: bool,
     store: Box<dyn RecordStore>,
     biometric: Arc<dyn Biometric>,
 }
@@ -334,6 +342,11 @@ impl AppLock {
         #[cfg(not(target_os = "macos"))]
         let _ = data_dir;
         let lock = Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric));
+        #[cfg(windows)]
+        let lock = Self {
+            shared_credentials: true,
+            ..lock
+        };
         #[cfg(target_os = "macos")]
         let lock = Self {
             _instance: Some(instance),
@@ -359,15 +372,51 @@ impl AppLock {
             credentials_gate: Mutex::new(()),
             #[cfg(target_os = "macos")]
             _instance: None,
+            #[cfg(windows)]
+            shared_credentials: false,
             store,
             biometric,
         }
     }
 
-    fn credential_operation(&self) -> Result<MutexGuard<'_, ()>, String> {
-        self.credentials_gate
+    fn credential_operation(&self) -> Result<Operation<'_>, String> {
+        let local = self
+            .credentials_gate
             .try_lock()
-            .map_err(|_| "Операция App Lock уже выполняется".to_string())
+            .map_err(|_| "Операция App Lock уже выполняется".to_string())?;
+        #[cfg(windows)]
+        let instance = if self.shared_credentials {
+            Some(crate::platform::windows::instance::lock_scope(
+                "Local\\FernrufAppLock-pin-v1",
+                Duration::from_secs(5),
+            )?)
+        } else {
+            None
+        };
+        Ok(Operation {
+            _local: local,
+            #[cfg(windows)]
+            _instance: instance,
+        })
+    }
+
+    /// Re-reads the shared record after acquiring the operation guard, so a
+    /// second instance cannot write a record from its stale startup snapshot.
+    fn refresh_credentials(&self, now: Instant) -> Result<(), String> {
+        let fresh = load_credentials(self.store.as_ref());
+        let record = fresh.clone()?;
+        let mut inner = self.inner.lock().unwrap();
+        let previous = inner.credentials.as_ref().ok().cloned();
+        let changed = previous.as_ref() != Some(&record);
+        inner.credentials = Ok(record);
+        inner.retry_after = restore_delay(&fresh, Instant::now());
+        let current = inner.credentials.as_ref().ok().and_then(Option::as_ref);
+        if current.is_none() {
+            inner.mark_unlocked(now);
+        } else if changed {
+            inner.locked = true;
+        }
+        Ok(())
     }
 
     pub fn status(&self, now: Instant) -> LockStatus {
@@ -392,6 +441,7 @@ impl AppLock {
     }
 
     fn verified_pin(&self, pin: &str, now: Instant) -> Result<(Record, u64), String> {
+        self.refresh_credentials(now)?;
         let (mut record, epoch) = {
             let inner = self.inner.lock().unwrap();
             let record = inner.record()?;
@@ -488,6 +538,7 @@ impl AppLock {
             .then_some(())
             .ok_or("PIN должен состоять из 6 цифр")?;
         let _operation = self.credential_operation()?;
+        self.refresh_credentials(now)?;
         {
             let inner = self.inner.lock().unwrap();
             if inner.credentials.as_ref().map_err(Clone::clone)?.is_some() {
@@ -513,6 +564,7 @@ impl AppLock {
 
     fn unlock_biometric(&self, reason: &str) -> Result<LockStatus, String> {
         let _operation = self.credential_operation()?;
+        self.refresh_credentials(Instant::now())?;
         let (mut record, epoch) = {
             let inner = self.inner.lock().unwrap();
             inner.biometric_ready()?;
@@ -539,6 +591,7 @@ impl AppLock {
             }
         }
         let _operation = self.credential_operation()?;
+        self.refresh_credentials(now)?;
         if biometric && !self.inner.lock().unwrap().biometric_available {
             return Err("Touch ID недоступен на этом Mac".into());
         }
@@ -741,13 +794,17 @@ fn screen_locked() -> bool {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn screen_locked() -> bool {
+    crate::platform::windows::session::screen_locked()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn screen_locked() -> bool {
     false
 }
 
 fn clear_sensitive_caches(app: &AppHandle) {
-    #[cfg(unix)]
     app.state::<crate::sync::Service>().clear_cached_secret();
     app.state::<crate::backup::Backup>().clear();
 }
@@ -767,23 +824,32 @@ fn lock_event(slept: bool, screen_locked_now: bool, was_screen_locked: bool) -> 
 }
 
 pub fn spawn_watcher(app: AppHandle) {
+    #[cfg(windows)]
+    crate::platform::windows::session::spawn_listener();
     let _ = std::thread::Builder::new()
         .name("applock-watcher".into())
         .spawn(move || {
             let mut previous = SystemTime::now();
             let mut was_locked = screen_locked();
             loop {
+                #[cfg(windows)]
+                crate::platform::windows::session::wait(Duration::from_secs(1));
+                #[cfg(not(windows))]
                 std::thread::sleep(Duration::from_secs(1));
                 let now = Instant::now();
-                // `Instant` may stop while the Mac sleeps, so detect a wall-clock
-                // jump to cover wake from sleep reliably.
+                // `Instant` may stop while the system sleeps; a wall-clock jump
+                // covers missed wake notifications.
                 let wall = SystemTime::now();
                 let slept = wall
                     .duration_since(previous)
                     .is_ok_and(|elapsed| elapsed > Duration::from_secs(5));
                 previous = wall;
+                #[cfg(windows)]
+                let power = crate::platform::windows::session::take_power();
+                #[cfg(not(windows))]
+                let power = false;
                 let is_locked = screen_locked();
-                let event = lock_event(slept, is_locked, was_locked);
+                let event = lock_event(slept || power, is_locked, was_locked);
                 was_locked = is_locked;
                 if event {
                     lock_and_notify(&app, LockSource::System, now);
@@ -1333,5 +1399,39 @@ pub(crate) mod tests {
         assert!(lock_event(false, true, false));
         assert!(!lock_event(false, true, true));
         assert!(!lock_event(false, false, false));
+    }
+
+    #[test]
+    fn stale_second_instance_rechecks_shared_record_before_writing() {
+        let state = Arc::new(Mutex::new(StoreState::default()));
+        let first = AppLock::from_parts(
+            Box::new(FaultyStore(state.clone())),
+            Arc::new(NoBiometrics),
+        );
+        let second = AppLock::from_parts(
+            Box::new(FaultyStore(state.clone())),
+            Arc::new(NoBiometrics),
+        );
+        let now = Instant::now();
+        first.setup("123456", 60, false, now).unwrap();
+        let error = second
+            .setup("654321", 60, false, now)
+            .err()
+            .expect("second setup must fail");
+        assert!(error.contains("PIN уже настроен"), "{error}");
+        let stored = state.lock().unwrap().record.clone().unwrap();
+        assert!(verifies("123456", &stored));
+        assert!(!verifies("654321", &stored));
+        let unlocked = second.unlock("123456", now).unwrap();
+        assert!(!unlocked.locked);
+        // A failed attempt from the first instance is visible to the second.
+        assert!(first.unlock("000000", now).is_err());
+        assert_eq!(state.lock().unwrap().record.as_ref().unwrap().failures, 1);
+        let reopened = AppLock::from_parts(
+            Box::new(FaultyStore(state.clone())),
+            Arc::new(NoBiometrics),
+        );
+        assert!(reopened.status(now).configured);
+        assert!(reopened.status(now).locked);
     }
 }

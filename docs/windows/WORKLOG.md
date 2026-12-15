@@ -1860,3 +1860,136 @@ W08–W11, W13–W14, W16–W18, W22–W23 из
 - `terminal::windows_tests::{revocation_serializes_with_windows_admission,windows_session_holds_restore_lease_until_closed}` — passed;
 - `process_group::tests::job_object_owns_and_terminates_the_descendant_tree` — passed;
 - `check-current.cmd --tests` — `Finished` без ошибок.
+
+## 30. Закрытие W08–W11, W13–W14, W16–W18, W22–W23; полный прогон — 2026-12-15T16:03+03:00
+
+База: `9f0b538`. Все временные файлы и тесты — на `D:`/`E:`, служебные
+каталоги и настройки не менялись, `ssh-agent` остался `Stopped/Disabled`.
+Полный Rust-набор запускался один финальный раз после всех исправлений.
+
+### Что сделано
+
+- **W08 (FIXED-VERIFIED).** `clear_sensitive_caches` в `applock.rs` теперь
+  очищает кэш Sync на всех платформах (снят `cfg(unix)`), а не только в UI.
+  `Secrets::clear` увеличивает поколение, поэтому завершившаяся операция со
+  старым поколением не может снова запомнить фразу. Подтверждено
+  `sync::tests::astra_admission_barrier` (очистка во время in-flight Sync).
+- **W09 (FIXED-VERIFIED).** `lifecycle.rs` вызывает `sync::Service::invalidate`
+  во всех платформах и включает `sync::Service::drain` в общий `join!`.
+  Подтверждено `sync::tests::cancelled_sync_releases_or_leaves_recoverable_intent`
+  и `astra_admission_barrier`, плюс полный набор.
+- **W10 (FIXED-VERIFIED).** Добавлен `platform/windows/session.rs`: скрытое
+  top-level окно регистрирует `WTSRegisterSessionNotification` и обрабатывает
+  `WM_WTSSESSION_CHANGE` (lock/unlock) и `WM_POWERBROADCAST`
+  (suspend/resume). Watcher просыпается по condvar, детектит системную
+  блокировку, короткий сон/возобновление и сохраняет проверку скачка часов.
+  Тест `platform::windows::session::tests::session_and_power_messages_update_lock_state`
+  посылает реальные сообщения окну и проверяет состояния блокировки/питания;
+  `lock_event` покрыт существующим тестом.
+- **W11 (FIXED-VERIFIED).** Для Windows добавлен межпроцессный named mutex
+  `Local\FernrufAppLock-pin-v1` (`platform/windows/instance.rs`), который
+  берётся на каждую credential-операцию App Lock вместе с локальным mutex.
+  После захвата `refresh_credentials` перечитывает общую запись Credential
+  Manager и сверяет её с состоянием процесса; изменившаяся запись
+  блокирует приложение и не перезаписывается старым снимком. Тесты:
+  `platform::windows::instance::tests::scope_serializes_threads_and_recovers_after_release`,
+  `applock::tests::stale_second_instance_rechecks_shared_record_before_writing`.
+- **W13 (FIXED-VERIFIED).** `local_replace` и `local_rename_checked` берут
+  эксклюзивную блокировку слота (`lock` внутри приватного слота), проверяют
+  цель перед смещением, после смещения делают `probe_exclusive` (пустой
+  share mode) и сверяют штамп, а удаление смещённого оригинала выполняют
+  только после повторного `probe_exclusive` и проверки штампа. При занятом
+  писателе оригинал возвращается, слот сохраняется/очищается безопасно.
+  Тест `sftp::filesystem::windows::tests::replace_preserves_target_security_and_rejects_an_open_writer`.
+- **W14 (FIXED-VERIFIED).** `LocalStamp` теперь хранит self-relative
+  owner/group/DACL (`file::file_security`). Перед заменой проверяется
+  владелец текущего пользователя у цели и временного файла; DACL цели
+  переносится на временный файл через `SetFileSecurityW(DACL_SECURITY_INFORMATION)`
+  (без запроса WRITE_OWNER) и проверяется до публикации. При неудаче
+  оригинал возвращается без изменения политики; при восстановлении из
+  слота DACL оригинала восстанавливается из плана. Тест
+  `replace_preserves_target_security_and_rejects_an_open_writer` проверяет
+  совпадение DACL после замены; `LocalPlan`/`recovery` сохраняет
+  совместимость со старыми планами (`#[serde(default)]`).
+- **W16 (FIXED-VERIFIED).** Windows `upload::Journal::retire` сначала
+  освобождает lock/directory handle и атомарно переименовывает слот в
+  `completed-<id>`, и только затем `finish_local` удаляет содержимое и ключ
+  (как в macOS-эталоне). Остановка после tombstone завершается `finalize`
+  без квитанции. Тест `sftp::upload::local_tests::retire_moves_to_completed_tombstone_before_cleaning`.
+- **W17 (FIXED-VERIFIED).** `local_recover` берёт эксклюзивную блокировку
+  слота; живая операция (занятый lock) пропускается без ложного
+  восстановления и ошибки. После `restored.json`/`published.json` повторный
+  List не ищет потерянный `recovery.json` и не выдаёт ошибку (для
+  `published.json` остаётся предупреждение о сохранённой копии). Тест
+  `sftp::filesystem::windows::tests::recovery_skips_live_slot_and_ignores_completed_plans_on_next_list`.
+  Восстановление снова применяет DACL из плана (W14).
+- **W18 (FIXED-VERIFIED).** `conpty::io::Reader` переведён на ограниченный
+  `sync_channel` (64 чанка × 8 KiB ≈ 512 KiB) с `try_send` и паузой при
+  заполнении; `begin_drain` при закрытии переключает reader в режим
+  чтения-в-корзину, поэтому `ClosePseudoConsole` не блокируется на полной
+  очереди. Тест `platform::windows::conpty::io::tests::bounded_queue_applies_backpressure_and_drain_releases_reader`
+  пишет 2 MiB в pipe без потребителя, проверяет блокировку писателя и
+  освобождение после drain.
+- **W22 (FIXED-VERIFIED).** `paths::data_dir` для Windows валидирует
+  `FERNRUF_DATA_DIR` один раз (абсолютность, каталог, отсутствие reparse,
+  canonicalize) и сохраняет проверенный путь; `webview_dir()` возвращает
+  только производное от него значение. `lib.rs::setup` при ошибке профиля
+  возвращает ошибку до `main_window` (WebView не создаётся). Тест
+  `platform::paths::tests::profile_root_must_be_an_absolute_directory`.
+- **W23 (FIXED-VERIFIED).** `AppLockPanel.svelte` определяет платформу:
+  на Windows не показываются Touch ID и macOS-тексты, добавлены ключи
+  `applock.hintWindows`/`applock.note1Windows`; подсказка больше не обещает
+  сохранение SSH-сессий (при блокировке PTY завершаются). `+page.svelte`
+  принимает Cmd+L на macOS и Ctrl+L на Windows. Все JS-тесты (`node --test
+  tests/*.test.mjs`, включая i18n) прошли.
+
+### Полная таблица W01–W23
+
+| Дефект | Статус | Примечание |
+| --- | --- | --- |
+| W01 | FIXED-VERIFIED | журнал восстановления Backup, crash-тесты (§28) |
+| W02 | FIXED-VERIFIED | эксклюзивная аренда Restore, тест импорта (§28) |
+| W03 | FIXED-VERIFIED | no-replace публикация/конфликт отката (§28) |
+| W04 | FIXED-VERIFIED | ReplaceFileW + возврат внешней правки config (§28) |
+| W05 | FIXED-VERIFIED | дописывание known_hosts, тест двух хостов (§29) |
+| W06 | FIXED-VERIFIED | алиас и Restore lease терминала (§29) |
+| W07 | FIXED-VERIFIED | admission/revocation при запуске ConPTY (§29) |
+| W08 | FIXED-VERIFIED | очистка кэша Sync при App Lock (§30) |
+| W09 | FIXED-VERIFIED | invalidate/drain Sync в lifecycle (§30) |
+| W10 | FIXED-VERIFIED | WTS/power события App Lock (§30) |
+| W11 | FIXED-VERIFIED | named mutex + повторная сверка Credential Manager (§30) |
+| W12 | FIXED-VERIFIED | SecureFs не переписывает существующие ACL (§28) |
+| W13 | FIXED-VERIFIED | quiesce/лок слота локального SFTP (§30) |
+| W14 | FIXED-VERIFIED | сохранение owner/DACL при замене (§30) |
+| W15 | FIXED-VERIFIED | приватная подготовка/публикация ключей (§28) |
+| W16 | FIXED-VERIFIED | tombstone до очистки upload (§30) |
+| W17 | FIXED-VERIFIED | блокировка слота и повторный List (§30) |
+| W18 | FIXED-VERIFIED | ограниченный буфер ConPTY и drain (§30) |
+| W19 | FIXED-VERIFIED | доверенный resolver, Authenticode (embedded/catalog) + издатель + идентичность (§29) |
+| W20 | FIXED-VERIFIED | Job Object для фоновых SSH-деревьев (§29) |
+| W21 | FIXED-UNVERIFIED | Windows Agent реализован; живая разблокировка не проверялась — служба `Stopped/Disabled`, включение запрещено (§29/§30) |
+| W22 | FIXED-VERIFIED | один проверенный путь профиля до WebView (§30) |
+| W23 | FIXED-VERIFIED | платформенные тексты/жесты и честная подсказка (§30) |
+
+### Финальный полный прогон
+
+Задача `FernrufFullTest` (`LogonType Interactive`, `RunLevel Limited`),
+`test-e.cmd -- --test-threads=1`, лог `E:\Development\Fernruf\fulltest.log`:
+
+`test result: ok. 154 passed; 0 failed; 2 ignored; finished in 592.50s`
+
+Ignored — opt-in тест пароля ConPTY против локального sshd и внешний
+SFTP-тест с alias `fernruf-test`. Дополнительно на стенде запущены все
+JS-тесты `tests/*.test.mjs` — `NODE_TESTS_OK`.
+
+Целевые тесты новых исправлений до финального прогона (все passed):
+`applock::tests::stale_second_instance_rechecks_shared_record_before_writing`,
+`platform::windows::instance::tests::*`,
+`platform::windows::session::tests::session_and_power_messages_update_lock_state`,
+`sftp::filesystem::windows::tests::*` (4),
+`sftp::tests_windows::local_overwrite_keeps_the_confirmed_version_or_restores_it`,
+`sftp::upload::local_tests::retire_moves_to_completed_tombstone_before_cleaning`,
+`platform::windows::conpty::io::tests::*`,
+`platform::paths::tests::profile_root_must_be_an_absolute_directory`,
+`sync::tests::cancelled_sync_releases_or_leaves_recoverable_intent`,
+`sync::tests::astra_admission_barrier`.

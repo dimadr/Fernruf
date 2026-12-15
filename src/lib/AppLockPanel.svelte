@@ -5,6 +5,8 @@
   import { backend, t } from './i18n/index.svelte';
   import { Button } from '$lib/components/ui/button';
 
+  const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
+
   let { locked }: { locked: boolean } = $props();
   $effect(() => {
     if (locked) {
@@ -112,7 +114,7 @@
   <div class="head">
     <div>
       <h2>App Lock</h2>
-      <small>{t('applock.hint')}</small>
+      <small>{t(isMac ? 'applock.hint' : 'applock.hintWindows')}</small>
     </div>
     <span class="badge" class:on={status?.configured}>
       {status?.configured ? t('app.on') : t('app.off')}
@@ -136,15 +138,17 @@
           {#each lockTimeouts as seconds}{@const form = timeoutForm(seconds)}<option value={seconds}>{t(form.key, { n: form.n })}</option>{/each}
         </select>
       </label>
-      <label class="check">
-        <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
-        {t('applock.touchUnlock')}
-      </label>
+      {#if isMac}
+        <label class="check">
+          <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
+          {t('applock.touchUnlock')}
+        </label>
+      {/if}
     </div>
-    {#if !status.biometric_available}
+    {#if isMac && !status.biometric_available}
       <p class="note">{t('applock.touchUnavailable')}</p>
     {:else}
-      <p class="note">{t('applock.note1')}</p>
+      <p class="note">{t(isMac ? 'applock.note1' : 'applock.note1Windows')}</p>
     {/if}
     <div class="actions">
       <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !validPin(pin) || pin !== confirmation} onclick={setup}>
@@ -162,10 +166,12 @@
           {#each lockTimeouts as seconds}{@const form = timeoutForm(seconds)}<option value={seconds}>{t(form.key, { n: form.n })}</option>{/each}
         </select>
       </label>
-      <label class="check">
-        <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
-        {t('applock.touchUnlock')}
-      </label>
+      {#if isMac}
+        <label class="check">
+          <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
+          {t('applock.touchUnlock')}
+        </label>
+      {/if}
       <label>{t('applock.newPin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="new-password" bind:value={newPin} />

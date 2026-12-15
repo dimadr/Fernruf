@@ -5,6 +5,7 @@
 //! path (`CancelSynchronousIo`); shutdown never joins a blocked worker without
 //! a deadline.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -54,20 +55,28 @@ fn wait_join(join: &mut Option<JoinHandle<()>>, timeout: Duration) -> bool {
     }
 }
 
-/// Reads the ConPTY output pipe into an unbounded channel.
+/// Maximum queued output chunks (8 KiB each), about 512 KiB per terminal.
+/// A slow WebView therefore applies backpressure instead of growing memory.
+const OUTPUT_QUEUE: usize = 64;
+
+/// Reads the ConPTY output pipe into a bounded channel.
 ///
-/// The channel is unbounded so that `ClosePseudoConsole` can never deadlock on
-/// a reader that is blocked trying to enqueue. Memory is bounded by the close
-/// deadline, not by the channel: the caller drains continuously.
+/// The reader uses [`SyncSender::try_send`] and pauses when the bounded queue
+/// is full. During close [`Self::begin_drain`] switches it to discard mode so
+/// the pipe keeps draining and `ClosePseudoConsole` can never deadlock on a
+/// blocked enqueue.
 pub(crate) struct Reader {
     pub(crate) rx: Receiver<Vec<u8>>,
+    draining: Arc<AtomicBool>,
     thread_handle: ThreadHandleSlot,
     join: Option<JoinHandle<()>>,
 }
 
 impl Reader {
     pub(crate) fn start(pipe: OwnedHandle) -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(OUTPUT_QUEUE);
+        let draining = Arc::new(AtomicBool::new(false));
+        let drain_flag = Arc::clone(&draining);
         let thread_handle: ThreadHandleSlot = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&thread_handle);
 
@@ -76,7 +85,7 @@ impl Reader {
             .spawn(move || {
                 publish_thread_handle(&slot);
                 let mut buffer = [0u8; 8192];
-                loop {
+                'read: loop {
                     let mut read = 0u32;
                     let result = unsafe {
                         ReadFile(pipe.get(), Some(&mut buffer[..]), Some(&mut read), None)
@@ -84,8 +93,19 @@ impl Reader {
                     if result.is_err() || read == 0 {
                         break;
                     }
-                    if tx.send(buffer[..read as usize].to_vec()).is_err() {
-                        break;
+                    let mut chunk = buffer[..read as usize].to_vec();
+                    loop {
+                        if drain_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match tx.try_send(chunk) {
+                            Ok(()) => break,
+                            Err(TrySendError::Full(returned)) => {
+                                chunk = returned;
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(TrySendError::Disconnected(_)) => break 'read,
+                        }
                     }
                 }
             })
@@ -93,9 +113,16 @@ impl Reader {
 
         Ok(Self {
             rx,
+            draining,
             thread_handle,
             join: Some(join),
         })
+    }
+
+    /// Stops queueing new output; the reader keeps consuming the pipe and
+    /// discards bytes while the existing queue remains available to shutdown.
+    pub(crate) fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
     }
 
     pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
@@ -124,6 +151,7 @@ impl Reader {
     /// Stops the reader with a deadline. A reader that does not react to
     /// cancellation is detached and the caller reports degraded cleanup.
     pub(crate) fn stop(&mut self, timeout: Duration) -> bool {
+        self.begin_drain();
         if self.is_finished() {
             return self.join();
         }
@@ -258,4 +286,51 @@ fn write_all(pipe: HANDLE, data: &[u8]) -> std::result::Result<(), String> {
         offset += written as usize;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::CreatePipe;
+
+    #[test]
+    fn bounded_queue_applies_backpressure_and_drain_releases_reader() {
+        let mut read = HANDLE::default();
+        let mut write = HANDLE::default();
+        unsafe { CreatePipe(&mut read, &mut write, None, 0) }.unwrap();
+        let reader = Reader::start(OwnedHandle::new(read)).unwrap();
+        let write_address = write.0 as usize;
+        let writer = thread::spawn(move || {
+            let write = HANDLE(write_address as *mut std::ffi::c_void);
+            let data = vec![b'x'; 2 * 1024 * 1024];
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let mut written = 0u32;
+                unsafe {
+                    WriteFile(write, Some(&data[offset..]), Some(&mut written), None)
+                }
+                .unwrap();
+                if written == 0 {
+                    break;
+                }
+                offset += written as usize;
+            }
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !writer.is_finished(),
+            "writer must be blocked by the bounded output queue"
+        );
+        reader.begin_drain();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !writer.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(writer.is_finished(), "draining must release the blocked pipe");
+        writer.join().unwrap();
+        let mut reader = reader;
+        assert!(reader.stop(Duration::from_secs(2)));
+    }
 }

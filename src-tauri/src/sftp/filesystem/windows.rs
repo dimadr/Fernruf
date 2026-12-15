@@ -35,12 +35,15 @@ use std::{
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalStamp {
     device: u64,
     index: u64,
     size: u64,
     modified: (i64, i64),
+    /// Self-relative owner/group/DACL captured for replacement targets.
+    #[serde(default)]
+    security: Vec<u8>,
 }
 
 /// The on-disk plan of an interrupted local replacement.
@@ -76,8 +79,43 @@ impl LocalStamp {
             index,
             size: metadata.len(),
             modified: d,
+            security: file::file_security(file)?,
         })
     }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.index == other.index
+            && self.size == other.size
+            && self.modified == other.modified
+    }
+}
+
+fn slot_cleanup(slot: &Path, handle: File, lock: File, record: &Path) {
+    drop(lock);
+    let _ = fs::remove_file(slot.join("lock"));
+    let _ = fs::remove_file(record);
+    let _ = fs::remove_file(slot.join("original"));
+    drop(handle);
+    let _ = fs::remove_dir(slot);
+}
+
+fn lock_slot(slot: &Path) -> std::io::Result<File> {
+    let lock = file::private_file(&slot.join("lock"), true)?;
+    file::lock_exclusive_nonblock(lock)
+}
+
+fn remove_displaced_original(original: &Path, expected: &LocalStamp) -> Result<()> {
+    file::probe_exclusive(original)
+        .map_err(|error| format!("Исходный файл ещё открыт: {error}"))?;
+    let moved = file::open_readonly_nofollow(original)?;
+    let actual = LocalStamp::from_file(&moved)?;
+    drop(moved);
+    if !actual.same_content(expected) {
+        return Err("Исходный файл изменился до очистки".into());
+    }
+    fs::remove_file(original)?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -461,6 +499,15 @@ impl Directory {
         let slot = native.join(&slot_name);
         file::create_private_dir(&slot)?;
         let slot_handle = file::open_directory(&slot)?;
+        let slot_lock = match lock_slot(&slot) {
+            Ok(lock) => lock,
+            Err(error) => {
+                drop(slot_handle);
+                let _ = fs::remove_file(slot.join("lock"));
+                let _ = fs::remove_dir(&slot);
+                return Err(error.into());
+            }
+        };
         let original = slot.join("original");
         let record = slot.join("recovery.json");
         // The plan makes a crash between the moves recoverable: it names the
@@ -475,21 +522,52 @@ impl Directory {
             },
         )?;
 
+        {
+            let before = file::open_readonly_nofollow(&target)?;
+            if LocalStamp::from_file(&before)? != *confirmed {
+                slot_cleanup(&slot, slot_handle, slot_lock, &record);
+                return Err("Целевой файл изменился после подтверждения".into());
+            }
+            if !file::file_owned_by_current_user(&before)? {
+                slot_cleanup(&slot, slot_handle, slot_lock, &record);
+                return Err("Владелец целевого файла не совпадает с текущим пользователем".into());
+            }
+            let incoming_file = file::open_readonly_nofollow(&temporary)?;
+            let incoming_owned = file::file_owned_by_current_user(&incoming_file)?;
+            drop(incoming_file);
+            if !incoming_owned {
+                slot_cleanup(&slot, slot_handle, slot_lock, &record);
+                return Err("Владелец временного файла не совпадает с текущим пользователем".into());
+            }
+        }
         // Move the confirmed destination into the private slot. A failure
         // here leaves the destination untouched.
         if let Err(error) = file::replace_exclusive(&target, &original) {
-            drop(slot_handle);
-            let _ = fs::remove_file(&record);
-            let _ = fs::remove_dir(&slot);
+            slot_cleanup(&slot, slot_handle, slot_lock, &record);
             return Err(error.into());
         }
 
         let verified = (|| -> Result<()> {
+            // An external writer may still hold the displaced object with
+            // delete sharing. Probe it before comparing or publishing.
+            file::probe_exclusive(&original)
+                .map_err(|error| format!("Исходный файл занят: {error}"))?;
             let moved = file::open_readonly_nofollow(&original)?;
             let actual = LocalStamp::from_file(&moved)?;
             drop(moved);
-            if actual != *confirmed {
+            // Moving into the protected slot may change the descriptor
+            // control/inherited flags, so compare the file version here.
+            if !actual.same_content(confirmed) {
                 return Err("Целевой файл изменился после подтверждения".into());
+            }
+            // The incoming private file must carry the confirmed target's
+            // owner and ACL before it takes its place.
+            file::apply_file_security(&temporary, &confirmed.security)?;
+            let updated = file::open_readonly_nofollow(&temporary)?;
+            let applied = LocalStamp::from_file(&updated)?;
+            drop(updated);
+            if !applied.same_content(incoming) || applied.security != confirmed.security {
+                return Err("Не удалось сохранить права целевого файла".into());
             }
             // The no-replace move is atomic: if another process recreated the
             // destination, this fails and the original below is preserved.
@@ -498,13 +576,19 @@ impl Directory {
         })();
 
         if let Err(cause) = verified {
-            // Try to return the original. If the destination is occupied, the
-            // original stays in the private slot and the message names it.
-            match file::replace_exclusive(&original, &target) {
+            // Try to return the original with the exact confirmed security
+            // descriptor. If the destination is occupied, the original stays
+            // in the private slot and the message names it.
+            let restore_ready = if confirmed.security.is_empty() {
+                Ok(())
+            } else {
+                file::apply_file_security(&original, &confirmed.security)
+            };
+            match restore_ready.and_then(|_| {
+                file::replace_exclusive(&original, &target).map_err(|error| error.into())
+            }) {
                 Ok(()) => {
-                    drop(slot_handle);
-                    let _ = fs::remove_file(&record);
-                    let _ = fs::remove_dir(&slot);
+                    slot_cleanup(&slot, slot_handle, slot_lock, &record);
                     return Err(cause);
                 }
                 Err(restore) => {
@@ -517,10 +601,14 @@ impl Directory {
             }
         }
 
-        fs::remove_file(&original)?;
-        fs::remove_file(&record)?;
-        drop(slot_handle);
-        fs::remove_dir(&slot)?;
+        if let Err(cause) = remove_displaced_original(&original, confirmed) {
+            return Err(format!(
+                "{cause}. Исходный файл сохранён в {}",
+                slot.display()
+            )
+            .into());
+        }
+        slot_cleanup(&slot, slot_handle, slot_lock, &record);
         Ok(())
     }
 
@@ -550,11 +638,25 @@ impl Directory {
             {
                 continue;
             }
+            let dir = native.join(slot);
+            let lock = match lock_slot(&dir) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    warnings.push(format!("{slot}: {error}"));
+                    continue;
+                }
+            };
             let result = (|| -> Result<()> {
-                let dir = native.join(slot);
                 let handle = file::open_directory(&dir)?;
                 file::verify_private_dir(&handle)?;
                 let record = dir.join("recovery.json");
+                if !record.try_exists()? {
+                    if dir.join("published.json").is_file() {
+                        warnings.push(format!("{slot} — previous copy retained"));
+                    }
+                    return Ok(());
+                }
                 let plan: LocalPlan = serde_json::from_slice(
                     &fs::read(&record).map_err(|e| format!("{slot}: {e}"))?,
                 )?;
@@ -573,14 +675,16 @@ impl Directory {
                     Err(error) => return Err(error.into()),
                 };
                 drop(displaced);
+                file::probe_exclusive(&original)
+                    .map_err(|error| format!("Displaced file is still open: {error}"))?;
                 let moved = file::open_readonly_nofollow(&original)?;
-                if LocalStamp::from_file(&moved)? != plan.original {
+                if !LocalStamp::from_file(&moved)?.same_content(&plan.original) {
                     return Err("Displaced file changed".into());
                 }
                 drop(moved);
                 let target = native.join(&plan.name);
                 if let Ok(current) = file::open_readonly_nofollow(&target) {
-                    if LocalStamp::from_file(&current)? == plan.incoming {
+                    if LocalStamp::from_file(&current)?.same_content(&plan.incoming) {
                         fs::rename(&record, dir.join("published.json"))?;
                         warnings.push(format!(
                             "{} — previous copy in {slot}/original",
@@ -588,6 +692,10 @@ impl Directory {
                         ));
                         return Ok(());
                     }
+                }
+                if !plan.original.security.is_empty() {
+                    file::apply_file_security(&original, &plan.original.security)
+                        .map_err(|e| format!("Failed to restore security: {e}"))?;
                 }
                 // Never replace another writer, including one racing recovery.
                 file::replace_exclusive(&original, &target)
@@ -597,6 +705,7 @@ impl Directory {
                 warnings.push(format!("{} — restored, staging in {slot}", plan.name));
                 Ok(())
             })();
+            drop(lock);
             if let Err(error) = result {
                 warnings.push(format!("{slot}: {error}"));
             }
@@ -630,6 +739,15 @@ impl Directory {
         let slot = native.join(&slot_name);
         file::create_private_dir(&slot)?;
         let slot_handle = file::open_directory(&slot)?;
+        let slot_lock = match lock_slot(&slot) {
+            Ok(lock) => lock,
+            Err(error) => {
+                drop(slot_handle);
+                let _ = fs::remove_file(slot.join("lock"));
+                let _ = fs::remove_dir(&slot);
+                return Err(error.into());
+            }
+        };
         let original = slot.join("original");
         let record = slot.join("recovery.json");
         write_plan(
@@ -642,29 +760,42 @@ impl Directory {
             },
         )?;
 
+        {
+            let before = file::open_readonly_nofollow(&native.join(to))?;
+            if LocalStamp::from_file(&before)? != *pin {
+                slot_cleanup(&slot, slot_handle, slot_lock, &record);
+                return Err("Цель изменилась после подтверждения".into());
+            }
+        }
         if let Err(error) = file::replace_exclusive(&native.join(to), &original) {
-            drop(slot_handle);
-            let _ = fs::remove_file(&record);
-            let _ = fs::remove_dir(&slot);
+            slot_cleanup(&slot, slot_handle, slot_lock, &record);
             return Err(error.into());
         }
 
         let published = (|| -> Result<()> {
+            file::probe_exclusive(&original)
+                .map_err(|error| format!("Исходный файл занят: {error}"))?;
             let moved = file::open_readonly_nofollow(&original)?;
-            if LocalStamp::from_file(&moved)? != *pin {
+            let actual = LocalStamp::from_file(&moved)?;
+            drop(moved);
+            if !actual.same_content(pin) {
                 return Err("Цель изменилась после подтверждения".into());
             }
-            drop(moved);
             file::replace_exclusive(&native.join(from), &native.join(to))?;
             Ok(())
         })();
 
         if let Err(cause) = published {
-            match file::replace_exclusive(&original, &native.join(to)) {
+            let restore_ready = if pin.security.is_empty() {
+                Ok(())
+            } else {
+                file::apply_file_security(&original, &pin.security)
+            };
+            match restore_ready.and_then(|_| {
+                file::replace_exclusive(&original, &native.join(to)).map_err(|error| error.into())
+            }) {
                 Ok(()) => {
-                    drop(slot_handle);
-                    let _ = fs::remove_file(&record);
-                    let _ = fs::remove_dir(&slot);
+                    slot_cleanup(&slot, slot_handle, slot_lock, &record);
                     return Err(cause);
                 }
                 Err(restore) => {
@@ -677,10 +808,14 @@ impl Directory {
             }
         }
 
-        fs::remove_file(&original)?;
-        fs::remove_file(&record)?;
-        drop(slot_handle);
-        fs::remove_dir(&slot)?;
+        if let Err(cause) = remove_displaced_original(&original, pin) {
+            return Err(format!(
+                "{cause}. Исходный файл сохранён в {}",
+                slot.display()
+            )
+            .into());
+        }
+        slot_cleanup(&slot, slot_handle, slot_lock, &record);
         Ok(())
     }
 }
@@ -748,6 +883,7 @@ mod tests {
                         index: old.index,
                         size: 0,
                         modified: (0, 0),
+                        security: old.security.clone(),
                     },
                 },
             )
@@ -790,6 +926,95 @@ mod tests {
             assert!(root.local_rename_checked("src2", "dst2", &pin).is_err());
             assert!(temp.0.join("src2").exists());
             assert_eq!(fs::read(temp.0.join("dst2")).unwrap(), b"third");
+        });
+    }
+
+    #[test]
+    fn replace_preserves_target_security_and_rejects_an_open_writer() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = Temp::new();
+            fs::write(temp.0.join("dst"), b"old").unwrap();
+            fs::write(temp.0.join("incoming"), b"new").unwrap();
+            let root = Directory::root(Side::Local, Some(temp.0.to_str().unwrap()), None)
+                .await
+                .unwrap();
+            let old = root.local_stamp("dst").unwrap().unwrap();
+            let new = root.local_stamp("incoming").unwrap().unwrap();
+            root.local_replace("incoming", "dst", &old, &new).unwrap();
+            assert_eq!(fs::read(temp.0.join("dst")).unwrap(), b"new");
+            let after = root.local_stamp("dst").unwrap().unwrap();
+            assert_eq!(after.security, old.security, "target ACL must be preserved");
+
+            // A writer holding the confirmed target with delete sharing makes
+            // the replacement abort and put the original back untouched.
+            fs::write(temp.0.join("dst2"), b"old2").unwrap();
+            fs::write(temp.0.join("incoming2"), b"new2").unwrap();
+            let old2 = root.local_stamp("dst2").unwrap().unwrap();
+            let new2 = root.local_stamp("incoming2").unwrap().unwrap();
+            let held = file::open_readonly_nofollow(&temp.0.join("dst2")).unwrap();
+            let error = root.local_replace("incoming2", "dst2", &old2, &new2).unwrap_err();
+            assert!(error.to_string().contains("занят"), "{error}");
+            drop(held);
+            assert_eq!(fs::read(temp.0.join("dst2")).unwrap(), b"old2");
+            assert_eq!(fs::read(temp.0.join("incoming2")).unwrap(), b"new2");
+        });
+    }
+
+    #[test]
+    fn recovery_skips_live_slot_and_ignores_completed_plans_on_next_list() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = Temp::new();
+            fs::write(temp.0.join("item"), b"old").unwrap();
+            let root = Directory::root(Side::Local, Some(temp.0.to_str().unwrap()), None)
+                .await
+                .unwrap();
+            let Directory::Local { native, _handle, .. } = &root else {
+                panic!("expected local directory");
+            };
+            let slot = native.join(format!(".fernruf-sftp-{}", uuid::Uuid::new_v4()));
+            file::create_private_dir(&slot).unwrap();
+            let old_file = file::open_readonly_nofollow(&native.join("item")).unwrap();
+            let old = LocalStamp::from_file(&old_file).unwrap();
+            drop(old_file);
+            write_plan(
+                &slot.join("recovery.json"),
+                &LocalPlan {
+                    parent: file::file_identity(_handle).unwrap(),
+                    name: "item".into(),
+                    original: old.clone(),
+                    incoming: LocalStamp {
+                        size: 0,
+                        ..old.clone()
+                    },
+                },
+            )
+            .unwrap();
+            file::replace_exclusive(&native.join("item"), &slot.join("original")).unwrap();
+            let live = lock_slot(&slot).unwrap();
+            let entries = root.entries().await.unwrap();
+            let (changed, warning) = root.local_recover(&entries).unwrap();
+            assert!(!changed, "live slot must be skipped");
+            assert!(warning.is_none(), "{warning:?}");
+            assert!(!native.join("item").exists());
+            drop(live);
+            let (changed, warning) = root.local_recover(&entries).unwrap();
+            assert!(changed);
+            assert!(warning.unwrap().contains("restored"));
+            assert_eq!(fs::read(native.join("item")).unwrap(), b"old");
+            let entries = root.entries().await.unwrap();
+            let (changed, warning) = root.local_recover(&entries).unwrap();
+            assert!(!changed);
+            assert!(warning.is_none(), "completed slot must not report an error: {warning:?}");
         });
     }
 }

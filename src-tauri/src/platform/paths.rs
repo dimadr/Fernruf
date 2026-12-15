@@ -27,30 +27,58 @@ pub const DATA_DIR_VAR: &str = "FERNRUF_DATA_DIR";
 ///
 /// Windows reads `FERNRUF_DATA_DIR` first. An absolute path there is the data
 /// root of an isolated profile, which keeps a verification run or a portable
-/// copy out of the account profile. The directory must hold the private DACL of
-/// every Fernruf file; one that cannot be made private is refused.
+/// copy out of the account profile. The root is validated once, canonicalized
+/// and stored; every consumer (including the WebView data directory) uses that
+/// same checked path.
+#[cfg(windows)]
+static WEBVIEW_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn validate_data_dir(dir: PathBuf) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err(format!("{DATA_DIR_VAR} must be an absolute path"));
+    }
+    crate::platform::windows::file::create_private_dir(&dir)
+        .map_err(|error| format!("{DATA_DIR_VAR}: {error}"))?;
+    let canonical = dir
+        .canonicalize()
+        .map_err(|error| format!("{DATA_DIR_VAR}: {error}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("{DATA_DIR_VAR}: не каталог"));
+    }
+    Ok(canonical)
+}
+
 pub fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
     #[cfg(windows)]
-    if let Some(dir) = std::env::var_os(DATA_DIR_VAR) {
-        let dir = PathBuf::from(dir);
-        if !dir.is_absolute() {
-            return Err(format!("{DATA_DIR_VAR} must be an absolute path"));
+    {
+        if let Some(dir) = std::env::var_os(DATA_DIR_VAR) {
+            let dir = validate_data_dir(PathBuf::from(dir))?;
+            let _ = WEBVIEW_DIR.set(Some(dir.join("webview")));
+            return Ok(dir);
         }
-        crate::platform::windows::file::create_private_dir(&dir)
+        let dir = app
+            .path()
+            .app_data_dir()
             .map_err(|error| error.to_string())?;
+        let _ = WEBVIEW_DIR.set(None);
         return Ok(dir);
     }
-    app.path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())
+    #[cfg(not(windows))]
+    {
+        app.path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())
+    }
 }
 
-/// Windows: where the webview keeps its data in an isolated profile. Without
-/// the variable the webview uses the account profile, as before.
+/// Windows: where the webview keeps its data in an isolated profile. It is
+/// derived only from the root validated by [`data_dir`], never from another
+/// environment read.
 #[cfg(windows)]
 pub fn webview_dir() -> Option<PathBuf> {
-    std::env::var_os(DATA_DIR_VAR).map(|dir| PathBuf::from(dir).join("webview"))
+    WEBVIEW_DIR.get().cloned().flatten()
 }
 
 #[cfg(test)]
@@ -59,5 +87,23 @@ mod tests {
     fn home_dir_is_absolute() {
         let home = super::home_dir().unwrap();
         assert!(home.is_absolute(), "{}", home.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_root_must_be_an_absolute_directory() {
+        assert!(super::validate_data_dir(std::path::PathBuf::from(r"relative\data")).is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "fernruf-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let validated = super::validate_data_dir(dir.clone()).unwrap();
+        assert!(validated.is_absolute());
+        assert!(validated.is_dir());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

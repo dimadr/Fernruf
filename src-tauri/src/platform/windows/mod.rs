@@ -14,6 +14,8 @@ pub mod agent;
 pub mod conpty;
 pub mod credentials;
 pub mod file;
+pub mod instance;
+pub mod session;
 
 /// A GUI process owns no console. Without `CREATE_NO_WINDOW`, every synchronous
 /// helper that does not inherit one allocates a fresh console and flashes a

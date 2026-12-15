@@ -119,11 +119,22 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
         }
     }
     #[cfg(windows)]
-    {
+    let sidecars: Vec<(PathBuf, bool)> = {
         // The main database may not exist yet; create it with the private DACL
-        // before SQLite opens it. Sidecars are fixed after WAL is enabled.
+        // before SQLite opens it. Remember which sidecars already existed so
+        // only freshly created SQLite files are sealed, never user files.
         private_file(path, true).map_err(|e| e.to_string())?;
-    }
+        ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .map(|suffix| {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                let existed = sidecar.try_exists().unwrap_or(false);
+                (sidecar, existed)
+            })
+            .collect()
+    };
     let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_secs(3))
@@ -138,13 +149,16 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
-        // SQLite creates -wal/-shm itself with inherited access. They are
-        // reachable only through the app-data directory, but apply the same
-        // private DACL and reparse checks as the main database.
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = path.as_os_str().to_owned();
-            sidecar.push(suffix);
-            match private_file(Path::new(&sidecar), false) {
+        // SQLite creates -wal/-shm itself with inherited access. For fresh
+        // sidecars seal them with the private DACL; pre-existing ones keep
+        // the normal verify-only path.
+        for (sidecar, existed) in sidecars {
+            let result = if existed {
+                private_file(&sidecar, false).map(|_| ())
+            } else {
+                crate::platform::windows::file::seal_created_file(&sidecar)
+            };
+            match result {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),

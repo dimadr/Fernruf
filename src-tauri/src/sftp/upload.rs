@@ -268,17 +268,23 @@ impl Journal {
     fn retire(self) -> Result<()> {
         let Self { root, dir, id, key } = self;
         drop(key);
-        // Windows keeps the lock file undeletable while the byte-range lock
-        // handle is open, so release it before removing the journal files.
-        dir.unlock();
-        for name in ["next", "original", "receipt", "lock"] {
-            dir.discard(name, false)?;
-        }
-        // The atomic private rename records a verified outcome before key deletion.
-        // On restart the tombstone alone suffices to finish, even if the key is gone.
-        drop(dir);
+        // Record the verified outcome as an atomic tombstone before deleting
+        // the receipt or the key. A stop after this rename is finished by the
+        // `completed-<id>` branch of finalize without needing the receipt.
         let done = format!("completed-{id}");
-        root.publish(&id, &done)?;
+        #[cfg(windows)]
+        {
+            // Windows keeps the lock file and directory undeletable while the
+            // byte-range lock/directory handles are open; release both first.
+            dir.unlock();
+            drop(dir);
+            root.publish(&id, &done)?;
+        }
+        #[cfg(not(windows))]
+        {
+            drop(dir);
+            root.publish(&id, &root, &done, false)?;
+        }
         finish_local(&root, &done, &id)
     }
 }
@@ -700,4 +706,47 @@ pub(super) async fn finalize(server: &Remote, parent: &str, job: &Job) -> Result
         return Err("Восстановление SFTP не завершено. Проверьте назначение и хранилище ключей.".into());
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod local_tests {
+    use super::*;
+
+    #[test]
+    fn retire_moves_to_completed_tombstone_before_cleaning() {
+        let temp = std::env::temp_dir().join(format!(
+            "fernruf-upload-retire-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = Dir::home(&temp).unwrap().ensure(LOCAL).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        root.mkdir(&id).unwrap();
+        let dir = root.dir(&id).unwrap();
+        dir.private().unwrap();
+        dir.lock(true).unwrap();
+        dir.write("receipt", b"receipt", 0o600).unwrap();
+        dir.write("original", b"original", 0o600).unwrap();
+        keep_key(&id, &[7u8; crypto::KEY]).unwrap();
+        let journal = Journal {
+            root,
+            dir,
+            id: id.clone(),
+            key: Zeroizing::new(vec![0u8; crypto::KEY]),
+        };
+        journal.retire().unwrap();
+        assert!(journal_root_missing(&temp, &id));
+        assert!(journal_root_missing(&temp, &format!("completed-{id}")));
+        assert!(load_key(&id).is_err(), "key must be forgotten after tombstone");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    fn journal_root_missing(dir: &std::path::Path, name: &str) -> bool {
+        let root = match Dir::home(dir).and_then(|home| home.dir(LOCAL)) {
+            Ok(root) => root,
+            Err(_) => return true,
+        };
+        matches!(root.dir(name), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    }
 }

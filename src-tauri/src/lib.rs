@@ -118,7 +118,11 @@ pub fn run() {
     let builder = builder.manage(sftp::Manager::default());
     builder
         .setup(|app| {
-            let data_dir = platform::paths::data_dir(app.handle());
+            // One validated profile root feeds every service and the WebView.
+            // A failed profile must stop startup before any window is created.
+            let data_dir = platform::paths::data_dir(app.handle())
+                .map_err(|error| std::io::Error::other(error))?;
+            let data_dir = Ok(data_dir);
             app.manage(applock::AppLock::new(data_dir.as_deref())?);
             app.manage(history::History::new(data_dir.clone()));
             app.manage(sync::Service::at(data_dir.clone()));

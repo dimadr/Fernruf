@@ -325,7 +325,11 @@ import { messages } from '../lib/i18n/messages';
       markActivity();
     }
     function onKeydown(event: KeyboardEvent) {
-      if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'l') {
+      const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
+      const modifier = isMac
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey;
+      if (modifier && !event.altKey && event.key.toLowerCase() === 'l') {
         event.preventDefault();
         void lockNow();
       }

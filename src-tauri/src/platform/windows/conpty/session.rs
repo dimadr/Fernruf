@@ -364,6 +364,11 @@ impl ConPty {
             strategy: self.strategy,
             ..CloseOutcome::default()
         };
+        // Switch the reader to discard mode before terminating the tree so a
+        // full bounded queue can never block ClosePseudoConsole.
+        if let Some(reader) = lock(&self.reader).as_ref() {
+            reader.begin_drain();
+        }
 
         if let Some(job) = &self.job {
             // Do not force-terminate an already empty job: TerminateJobObject
