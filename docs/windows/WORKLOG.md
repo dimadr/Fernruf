@@ -1,7 +1,7 @@
 # Fernruf Windows Stage 0–1 — полный журнал работ
 
-Дата работы: 2026-12-07 — 2026-12-13
-Последнее обновление: 2026-12-13
+Дата работы: 2026-12-07 — 2026-12-15
+Последнее обновление: 2026-12-15
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2); поверх — merge upstream `v0.8.5` (`fe9c5ac`)
 Коммиты Stage 0: `00d1f69`, `cf7a22d`
@@ -2045,3 +2045,18 @@ ssh 102, recheck-4.log — 7/7 PASS. Проверены альтернативн
 Полный прогон на ssh 102 выполнен один раз для a95abb36c3b458e3f678163d4c982aba04dc9e82 до изменения номера версии. Штатная интерактивная задача FernrufFullTest, cargo test --locked --lib -- --test-threads=1. Прошли 166, ошибок 0, пропущены 2, время 609,61 с. Лог E:\Development\Fernruf\fulltest.log. Оба ignored требуют внешних условий — локального sshd с паролем для ConPTY и лабораторного алиаса fernruf-test для SFTP. JS на том же стенде 120/120, npm run check — Svelte 0 ошибок и 0 предупреждений. Отдельно SvelteKit сообщает об устаревшем config.alias.
 
 По дополнительному указанию владельца первая сборка 0.8.5 считается промежуточной. В [эталоне macOS f1acc159](https://github.com/dimadr/Fernruf/blob/f1acc1591959c3bf5d6a94e5d972593a993fdaa6/CHANGELOG.md#L3) RC обозначает стадию, версия артефактов 0.8.6. Сверены package.json, package-lock.json, src-tauri/Cargo.toml, Cargo.lock и tauri.conf.json. Изменены только шесть значений версии приложения. Название Fernruf, идентификатор com.dimadr.sshmanager, описание и автор совпадали. Версии зависимостей сохранены. Обновлён [openssh.md, §5](openssh.md#5-agent).
+
+## 38. Windows 0.8.6 RC — финальные локальные артефакты
+
+Единый коммит сборки `f84582589dffa97b9c9836b9234571c6c594df93`, ветка windows-foundation. На ssh 102 до сборки сверены хеши 174 отслеживаемых файлов. Единственное расхождение — src-tauri/src/host_setup/tofu/tests.rs, исключённый на Windows условием cfg(all(test, unix)). Существующую копию этого теста на стенде не перезаписывали.
+
+Один вызов `node scripts/tauri.mjs build --bundles nsis --config D:\Development\Fernruf\.build\w21-086-tools.json -- --locked` с +crt-static. Настройка bundle.useLocalToolsDir=true оставляет кэш инструментов в каталоге сборки на D. Node 24.14.0, Tauri CLI 2.13.0, NSIS 3.13, nsis_tauri_utils 0.6.1. Лог .build/w21-086-package.log. Компиляция и makensis завершились успешно. Все 13 предупреждений Rust находятся в файлах вне изменений W21.
+
+| Артефакт | FileVersion / ProductVersion | Байт | SHA-256 |
+| --- | --- | ---: | --- |
+| Fernruf.exe | 0.8.6 / 0.8.6 | 9 228 800 | `317dfafd032d4be21305a05b9de2cbdae47ee8b5a224f54ea3c928637fa88482` |
+| Fernruf_0.8.6_x64-setup.exe | 0.8.6 / 0.8.6 | 3 331 811 | `cdc73da0498e2c037a753bee1fb5afb82b8e6053ff1dfcb3f40f2893939a3d88` |
+
+- Каталог на Windows `D:\Development\Fernruf\.build\artifacts\0.8.6-RC-f845825\`. Локальные копии и SHA256SUMS в `.build/artifacts/0.8.6-RC-f845825/` относительно корня Windows worktree. Размеры и SHA-256 совпали на обеих машинах.
+- Имя продукта Fernruf, BUNDLEID com.dimadr.sshmanager. Portable — копия ssh-manager.exe из release. NSIS использует тот же MAINBINARYSRCPATH. Оболочка установщика x86, приложение x64. После распаковки LZMA без запуска из 9 228 800 байт исполняемого файла различаются только три байта маркера Tauri BUNDLE_TYPE_VAR (UNK в Portable и NSS в NSIS). SHA-256 встроенного EXE `301ffb797468d182a53ff7b96c0ddb651b30be1bcd93b6363e39b08c5e0156c3`.
+- Таблицы встроенной подписи PE пусты. Установка, удаление и GUI-приёмка — NOT RUN. Службу ssh-agent не включали. Push, tag и публикация не выполнялись.
