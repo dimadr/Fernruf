@@ -50,10 +50,9 @@ use windows::{
             InitializeAcl, InitializeSecurityDescriptor, MakeSelfRelativeSD,
             OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
             SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED,
-            SE_SELF_RELATIVE, SetFileSecurityW, SetSecurityDescriptorControl,
+            SE_SELF_RELATIVE, SetSecurityDescriptorControl,
             SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
-            PROTECTED_DACL_SECURITY_INFORMATION,
-            Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
@@ -439,62 +438,6 @@ pub(crate) fn file_owned_by_current_user(file: &File) -> io::Result<bool> {
     owned
 }
 
-/// Applies the private DACL to a file that Fernruf itself just created
-/// through a third-party API (SQLite WAL sidecars inherit their directory's
-/// ACL). Existing pre-existing files are never passed here.
-pub(crate) fn seal_created_file(path: &Path) -> io::Result<()> {
-    let user = CurrentUser::new()?;
-    let acl = AclStorage::private_for(user.sid(), false)?;
-    let wide = wide(path);
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            (READ_CONTROL | WRITE_DAC).0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    }
-    .map_err(|error| win_error("CreateFileW(seal)", error))?;
-    let file = unsafe { File::from_raw_handle(handle.0) };
-    let handle = HANDLE(file.as_raw_handle());
-    let info = file_information(handle)?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(unsafe_file("reparse point"));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-        return Err(unsafe_file("not a regular file"));
-    }
-    if info.nNumberOfLinks != 1 {
-        return Err(unsafe_file("hard link count is not one"));
-    }
-    let (owner, _, security) = security_info(handle)?;
-    let owned = token_contains(&user, owner);
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(security)));
-    }
-    if !owned? {
-        return Err(unsafe_file("owner is not the current user"));
-    }
-    let status = unsafe {
-        SetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(acl.as_ptr()),
-            None,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(win32_error("SetSecurityInfo(seal)", status));
-    }
-    ensure_private_security(handle, &user, &acl, false)
-}
-
 /// Self-relative copy of a file's owner, group and DACL. It is stored in the
 /// SFTP local stamp so a replacement proves the destination policy did not
 /// change and can transfer the same policy to the new file.
@@ -559,29 +502,40 @@ pub(crate) fn file_security(file: &File) -> io::Result<Vec<u8>> {
     result
 }
 
-/// Applies a previously captured self-relative owner/group/DACL to `path`.
-/// Used on the incoming temporary file before it replaces an existing target.
-pub(crate) fn apply_file_security(path: &Path, security: &[u8]) -> io::Result<()> {
-    if security.is_empty() {
-        return Err(io::Error::other("empty file security descriptor"));
-    }
-    let path = wide(path);
-    // Setting OWNER/GROUP needs WRITE_OWNER, which a normal user token does
-    // not hold even when the owner is unchanged. The owner/group are verified
-    // to match before publication; only the DACL is transferred here.
-    let result = unsafe {
-        SetFileSecurityW(
-            PCWSTR(path.as_ptr()),
-            DACL_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR(security.as_ptr() as *mut c_void),
+/// Copy only the live handle's DACL. Never pass deserialized plan bytes
+/// to Win32. Owner, group and effective descriptor are checked by the caller.
+pub(crate) fn copy_dacl(source: &File, destination: &File) -> io::Result<()> {
+    use windows::Win32::Security::SetKernelObjectSecurity;
+    let mut descriptor = file_security(source)?;
+    unsafe {
+        SetKernelObjectSecurity(
+            HANDLE(destination.as_raw_handle()), DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR(descriptor.as_mut_ptr().cast()),
         )
+    }.map_err(|error| win_error("SetKernelObjectSecurity", error))
+}
+
+/// No-replace move by the held file handle. FILE_RENAME_INFO has a
+/// variable-sized UTF-16 tail and must be pointer-aligned.
+pub(crate) fn rename_held(file: &File, destination: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
     };
-    if result.as_bool() {
-        Ok(())
-    } else {
-        let error = io::Error::last_os_error();
-        Err(io::Error::new(error.kind(), format!("SetFileSecurityW: {error}")))
+    let name = wide(destination);
+    let bytes = (name.len() - 1) * size_of::<u16>();
+    if !destination.is_absolute() || bytes > 65534 {
+        return Err(io::Error::other("Invalid move destination"));
     }
+    let size = size_of::<FILE_RENAME_INFO>() + bytes;
+    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        // RootDirectory and ReplaceIfExists remain zero.
+        (*info).FileNameLength = bytes as u32;
+        ptr::copy_nonoverlapping(name.as_ptr(), ptr::addr_of_mut!((*info).FileName).cast(), name.len());
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo,
+            info.cast(), size as u32)
+    }.map_err(|error| win_error("FileRenameInfo", error))
 }
 
 pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {

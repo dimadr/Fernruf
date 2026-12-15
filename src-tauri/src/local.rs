@@ -119,21 +119,23 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
         }
     }
     #[cfg(windows)]
-    let sidecars: Vec<(PathBuf, bool)> = {
-        // The main database may not exist yet; create it with the private DACL
-        // before SQLite opens it. Remember which sidecars already existed so
-        // only freshly created SQLite files are sealed, never user files.
+    let sidecars = {
+        // OPEN_ALWAYS sets the private descriptor atomically on creation
+        // only. Never infer ownership from an earlier absence check.
         private_file(path, true).map_err(|e| e.to_string())?;
-        ["-wal", "-shm", "-journal"]
-            .into_iter()
-            .map(|suffix| {
-                let mut sidecar = path.as_os_str().to_owned();
-                sidecar.push(suffix);
-                let sidecar = PathBuf::from(sidecar);
-                let existed = sidecar.try_exists().unwrap_or(false);
-                (sidecar, existed)
-            })
-            .collect()
+        let names = ["-wal", "-shm", "-journal"].map(|suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        });
+        for (index, sidecar) in names.iter().enumerate() {
+            match private_file(sidecar, index < 2) {
+                Ok(_) => {}
+                Err(e) if index == 2 && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        names
     };
     let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
@@ -148,21 +150,11 @@ pub fn open(path: &Path, schema: &str) -> Result<Connection, String> {
     conn.execute_batch(&format!("PRAGMA synchronous=NORMAL;\n{schema}"))
         .map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    {
-        // SQLite creates -wal/-shm itself with inherited access. For fresh
-        // sidecars seal them with the private DACL; pre-existing ones keep
-        // the normal verify-only path.
-        for (sidecar, existed) in sidecars {
-            let result = if existed {
-                private_file(&sidecar, false).map(|_| ())
-            } else {
-                crate::platform::windows::file::seal_created_file(&sidecar)
-            };
-            match result {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            }
+    for sidecar in sidecars {
+        match private_file(&sidecar, false) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
     }
     Ok(conn)
@@ -197,5 +189,26 @@ pub fn rename_exclusive(dir: i32, from: &std::ffi::OsStr, to: &std::ffi::OsStr) 
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sidecar_tests {
+    use super::*;
+    use crate::platform::windows::file;
+
+    #[test]
+    fn foreign_sidecar_is_rejected_without_rewriting_acl() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let db = dir.join("test.db");
+        let wal = dir.join("test.db-wal");
+        fs::write(&wal, b"external").unwrap();
+        let security = || file::file_security(&fs::File::open(&wal).unwrap()).unwrap();
+        let before = security();
+        assert!(open(&db, "CREATE TABLE t(x)").is_err());
+        assert_eq!(fs::read(&wal).unwrap(), b"external");
+        assert_eq!(security(), before);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
