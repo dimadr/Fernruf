@@ -866,6 +866,18 @@ impl CurrentUser {
     }
 }
 
+/// Stable across logon sessions and independent of the profile directory.
+pub(super) fn user_scope() -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let user = CurrentUser::new()?;
+    let sid = user.sid();
+    // The SID is owned by the token buffer in user for this entire scope.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize)
+    };
+    Ok(Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
 struct AclStorage {
     // `Vec<u32>` keeps the ACL aligned to 4 bytes.
     words: Vec<u32>,

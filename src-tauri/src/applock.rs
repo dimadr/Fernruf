@@ -288,6 +288,14 @@ impl Inner {
         Ok(())
     }
 
+    fn revoke(&mut self, now: Instant, invalidate: impl FnOnce()) -> LockStatus {
+        self.locked = true;
+        self.lock_epoch += 1;
+        self.last_activity = now;
+        invalidate();
+        self.status(now, self.biometric_available)
+    }
+
     fn mark_unlocked(&mut self, now: Instant) {
         self.locked = false;
         self.retry_after = None;
@@ -315,7 +323,8 @@ pub struct AppLock {
     #[cfg(target_os = "macos")]
     _instance: Option<nix::fcntl::Flock<std::fs::File>>,
     #[cfg(windows)]
-    shared_credentials: bool,
+    credential_scope: Option<String>,
+    application: std::sync::OnceLock<std::sync::Weak<AppHandle>>,
     store: Box<dyn RecordStore>,
     biometric: Arc<dyn Biometric>,
 }
@@ -341,10 +350,14 @@ impl AppLock {
         };
         #[cfg(not(target_os = "macos"))]
         let _ = data_dir;
+        #[cfg(windows)]
+        let scope = crate::platform::windows::instance::pin_scope()?;
+        #[cfg(windows)]
+        let _startup = crate::platform::windows::instance::lock_scope(&scope, Duration::from_secs(5))?;
         let lock = Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric));
         #[cfg(windows)]
         let lock = Self {
-            shared_credentials: true,
+            credential_scope: Some(scope),
             ..lock
         };
         #[cfg(target_os = "macos")]
@@ -373,7 +386,8 @@ impl AppLock {
             #[cfg(target_os = "macos")]
             _instance: None,
             #[cfg(windows)]
-            shared_credentials: false,
+            credential_scope: None,
+            application: Default::default(),
             store,
             biometric,
         }
@@ -385,14 +399,9 @@ impl AppLock {
             .try_lock()
             .map_err(|_| "Операция App Lock уже выполняется".to_string())?;
         #[cfg(windows)]
-        let instance = if self.shared_credentials {
-            Some(crate::platform::windows::instance::lock_scope(
-                "Local\\FernrufAppLock-pin-v1",
-                Duration::from_secs(5),
-            )?)
-        } else {
-            None
-        };
+        let instance = self.credential_scope.as_deref()
+            .map(|name| crate::platform::windows::instance::lock_scope(name, Duration::from_secs(5)))
+            .transpose()?;
         Ok(Operation {
             _local: local,
             #[cfg(windows)]
@@ -404,19 +413,36 @@ impl AppLock {
     /// second instance cannot write a record from its stale startup snapshot.
     fn refresh_credentials(&self, now: Instant) -> Result<(), String> {
         let fresh = load_credentials(self.store.as_ref());
-        let record = fresh.clone()?;
         let mut inner = self.inner.lock().unwrap();
-        let previous = inner.credentials.as_ref().ok().cloned();
-        let changed = previous.as_ref() != Some(&record);
-        inner.credentials = Ok(record);
+        let changed = inner.credentials != fresh;
+        inner.credentials = fresh.clone();
         inner.retry_after = restore_delay(&fresh, Instant::now());
-        let current = inner.credentials.as_ref().ok().and_then(Option::as_ref);
-        if current.is_none() {
+        if matches!(fresh, Ok(None)) {
             inner.mark_unlocked(now);
         } else if changed {
-            inner.locked = true;
+            let app = self.application.get().and_then(std::sync::Weak::upgrade);
+            let status = inner.revoke(now, || {
+                if let Some(app) = &app {
+                    app.state::<crate::terminal::TerminalState>().invalidate();
+                }
+            });
+            drop(inner);
+            if let Some(app) = app {
+                notify_revocation(&app, status);
+            }
         }
-        Ok(())
+        fresh.map(|_| ())
+    }
+
+    #[cfg(windows)]
+    fn check_shared_pin(&self) {
+        // Confirm a change under both gates before acting on a sample.
+        let observed = load_credentials(self.store.as_ref());
+        if self.inner.lock().unwrap().credentials != observed {
+            if let Ok(_operation) = self.credential_operation() {
+                let _ = self.refresh_credentials(Instant::now());
+            }
+        }
     }
 
     pub fn status(&self, now: Instant) -> LockStatus {
@@ -647,13 +673,7 @@ impl AppLock {
         {
             return None;
         }
-        inner.locked = true;
-        inner.lock_epoch += 1;
-        inner.last_activity = now;
-        // Hold the App Lock mutex until the terminal generation has been revoked,
-        // so even immediate authentication cannot overtake the transition.
-        invalidate_terminals();
-        Some(inner.status(now, inner.biometric_available))
+        Some(inner.revoke(now, invalidate_terminals))
     }
 
     pub fn touch(&self, now: Instant) {
@@ -815,6 +835,10 @@ fn lock_and_notify(app: &AppHandle, source: LockSource, now: Instant) {
     }) else {
         return;
     };
+    notify_revocation(app, status);
+}
+
+fn notify_revocation(app: &AppHandle, status: LockStatus) {
     clear_sensitive_caches(app);
     let _ = app.emit("applock-locked", status);
 }
@@ -824,9 +848,20 @@ fn lock_event(slept: bool, screen_locked_now: bool, was_screen_locked: bool) -> 
 }
 
 pub fn spawn_watcher(app: AppHandle) {
+    let app = Arc::new(app);
+    let _ = app.state::<AppLock>().application.set(Arc::downgrade(&app));
     #[cfg(windows)]
-    crate::platform::windows::session::spawn_listener();
-    let _ = std::thread::Builder::new()
+    {
+        crate::platform::windows::session::spawn_listener();
+        let shared = app.clone();
+        // Credential I/O must never delay the WTS/power watcher.
+        std::thread::Builder::new().name("applock-credentials".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                shared.state::<AppLock>().check_shared_pin();
+            }).expect("Cannot start credential watcher");
+    }
+    std::thread::Builder::new()
         .name("applock-watcher".into())
         .spawn(move || {
             let mut previous = SystemTime::now();
@@ -845,7 +880,8 @@ pub fn spawn_watcher(app: AppHandle) {
                     .is_ok_and(|elapsed| elapsed > Duration::from_secs(5));
                 previous = wall;
                 #[cfg(windows)]
-                let power = crate::platform::windows::session::take_power();
+                let power = crate::platform::windows::session::take_power()
+                    | crate::platform::windows::session::take_lock_event();
                 #[cfg(not(windows))]
                 let power = false;
                 let is_locked = screen_locked();
@@ -857,7 +893,7 @@ pub fn spawn_watcher(app: AppHandle) {
                     lock_and_notify(&app, LockSource::Idle, now);
                 }
             }
-        });
+        }).expect("Cannot start App Lock watcher");
 }
 
 #[tauri::command]
@@ -1419,6 +1455,10 @@ pub(crate) mod tests {
             .err()
             .expect("second setup must fail");
         assert!(error.contains("PIN уже настроен"), "{error}");
+        let revoked = second.status(now);
+        assert!(revoked.locked);
+        assert_eq!(revoked.lock_epoch, 1);
+        assert!(second.guard(now).is_err());
         let stored = state.lock().unwrap().record.clone().unwrap();
         assert!(verifies("123456", &stored));
         assert!(!verifies("654321", &stored));

@@ -16,8 +16,12 @@ use windows::{
 pub struct ScopeGuard {
     handle: HANDLE,
 }
-unsafe impl Send for ScopeGuard {}
-unsafe impl Sync for ScopeGuard {}
+
+// Mutex ownership is bound to the acquiring thread.
+pub fn pin_scope() -> Result<String, String> {
+    let user = super::file::user_scope().map_err(|e| e.to_string())?;
+    Ok(format!(r"Global\FernrufAppLock-pin-v1-{user}"))
+}
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
@@ -50,6 +54,27 @@ pub fn lock_scope(name: &str, wait: Duration) -> Result<ScopeGuard, String> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn global_scope_excludes_a_second_process() {
+        let scope = pin_scope().unwrap();
+        assert!(scope.starts_with(r"Global\"));
+        // Test a unique suffix, never take the production PIN mutex.
+        if let Ok(id) = std::env::var("FERNRUF_SCOPE_CHILD") {
+            assert!(lock_scope(&format!("{scope}-{id}"), Duration::from_millis(100)).is_err());
+            return;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = format!("{scope}-{id}");
+        let first = lock_scope(&name, Duration::from_secs(2)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::windows::instance::tests::global_scope_excludes_a_second_process"])
+            .env("FERNRUF_SCOPE_CHILD", id).output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        drop(first);
+        assert!(lock_scope(&name, Duration::ZERO).is_ok());
+    }
 
     #[test]
     fn scope_serializes_threads_and_recovers_after_release() {

@@ -10,7 +10,7 @@ use std::{
     mem::zeroed,
     sync::{
         atomic::{AtomicBool, AtomicIsize, Ordering},
-        Condvar, Mutex, OnceLock,
+        Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -20,7 +20,7 @@ use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
-        RemoteDesktop::WTSRegisterSessionNotification,
+        RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification},
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
@@ -38,7 +38,8 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
 static POWER: AtomicBool = AtomicBool::new(false);
 static WAKE: Mutex<bool> = Mutex::new(false);
 static WAKE_CV: Condvar = Condvar::new();
-static STARTED: OnceLock<()> = OnceLock::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+static LOCK_EVENT: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 fn signal() {
@@ -58,6 +59,7 @@ unsafe extern "system" fn wndproc(
         match wparam.0 as u32 {
             WTS_SESSION_LOCK => {
                 LOCKED.store(true, Ordering::Release);
+                LOCK_EVENT.store(true, Ordering::Release);
                 signal();
             }
             WTS_SESSION_UNLOCK => {
@@ -78,15 +80,26 @@ unsafe extern "system" fn wndproc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// Starts the hidden notification window once. Failure is non-fatal: the
-/// watcher still detects wall-clock jumps, but no events are delivered.
+// Failed initialization or an ended message loop is retried by the
+// watcher. Latch a lock request during any gap in coverage.
+struct Listener;
+impl Drop for Listener {
+    fn drop(&mut self) {
+        WINDOW.store(0, Ordering::Release);
+        LOCK_EVENT.store(true, Ordering::Release);
+        STARTED.store(false, Ordering::Release);
+    }
+}
+
 pub fn spawn_listener() {
-    if STARTED.set(()).is_err() {
+    if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let guard = Listener;
     let _ = thread::Builder::new()
         .name("fernruf-session-events".into())
-        .spawn(|| unsafe {
+        .spawn(move || unsafe {
+            let _guard = guard;
             let module = match GetModuleHandleW(None) {
                 Ok(module) => module,
                 Err(_) => return,
@@ -116,19 +129,27 @@ pub fn spawn_listener() {
                 Ok(hwnd) => hwnd,
                 Err(_) => return,
             };
-            let _ = WTSRegisterSessionNotification(hwnd, 0);
+            if WTSRegisterSessionNotification(hwnd, 0).is_err() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                return;
+            }
             WINDOW.store(hwnd.0 as isize, Ordering::Release);
             let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            let _ = hwnd;
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         });
 }
 
 pub fn screen_locked() -> bool {
     LOCKED.load(Ordering::Acquire)
+}
+
+pub fn take_lock_event() -> bool {
+    LOCK_EVENT.swap(false, Ordering::AcqRel)
 }
 
 pub fn take_power() -> bool {
@@ -137,22 +158,12 @@ pub fn take_power() -> bool {
 
 /// Waits up to `timeout` for a session or power notification.
 pub fn wait(timeout: Duration) {
-    if let Ok(wake) = WAKE.lock() {
-        let wake = if *wake {
-            wake
-        } else {
-            WAKE_CV
-                .wait_timeout(wake, timeout)
-                .map(|(wake, _)| wake)
-                .unwrap_or_else(|poisoned| poisoned.into_inner().0)
-        };
-        drop(wake);
-        if let Ok(mut wake) = WAKE.lock() {
-            *wake = false;
-        }
-    } else {
-        thread::sleep(timeout);
-    }
+    let wake = WAKE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut wake, _) = WAKE_CV.wait_timeout_while(wake, timeout, |wake| !*wake)
+        .unwrap_or_else(|e| e.into_inner());
+    *wake = false;
+    drop(wake);
+    spawn_listener();
 }
 
 #[cfg(test)]
@@ -192,6 +203,8 @@ mod tests {
             );
         }
         assert!(!screen_locked());
+        assert!(take_lock_event(), "unlock must not erase a pending lock");
+        assert!(!take_lock_event());
         assert!(!take_power());
         unsafe {
             SendMessageW(
