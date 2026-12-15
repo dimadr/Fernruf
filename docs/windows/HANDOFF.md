@@ -16,9 +16,10 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 `OpenSSH_for_Windows_9.5p2` (`WORKLOG.md` §26). NSIS собран (§27:
 `Fernruf_0.8.5_x64-setup.exe`, 3 272 589 байт, без подписи); установка не
 выполнялась, потому что per-user NSIS пишет в профиль на `C:` и нужно
-отдельное разрешение. Остаются внешний SFTP E2E к Windows OpenSSH,
-проверка установщика и пересборка portable exe. Актуальный статус и
-история — `WORKLOG.md`, раздел «Stage 1 — Current Status», §18–27.
+отдельное разрешение. Portable exe пересобран 15.12 (§27: 9 055 232 байта,
+SHA-256 `CC4F0B86…E5A604C5`, без подписи). Остаются внешний SFTP E2E к
+Windows OpenSSH и проверка установщика. Актуальный статус и история —
+`WORKLOG.md`, раздел «Stage 1 — Current Status», §18–27.
 
 Добавлено 13.12, вечер: причина регрессии SSH 0.8.5 установлена и
 исправлена (`49410ca`: пропуск операций стал разделяемым, как на Unix);
@@ -47,7 +48,7 @@ resize, код 255) и классификатор слов Windows OpenSSH (refu
 auth/hostkey/changed). Добавлен native-тест `probe_exclusive`; попутно
 исправлена классификация sharing violation по Win32-коду. Полный набор
 после правок — 132 passed, 0 failed, 2 ignored. Собран NSIS-установщик
-(см. ниже). Push, tag, release не выполнялись.
+(§27). Push, tag, release не выполнялись.
 Push, tag, release не выполнялись; `main` и macOS-worktree не изменялись.
 
 ## 1. Цель этапа
