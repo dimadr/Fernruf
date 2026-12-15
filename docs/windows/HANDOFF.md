@@ -1,6 +1,6 @@
 # HANDOFF — Windows Stage 1 (0.8.5)
 
-Дата: 2026-12-07; обновлено: 2026-12-13
+Дата: 2026-12-07; обновлено: 2026-12-15
 Ветка: `windows-foundation`
 База: `1f0db3b` (0.8.2); поверх — merge upstream `v0.8.5` (`fe9c5ac`, коммит `91e2deb`)
 Worktree: `/Volumes/WORK1/Development/Windows`
@@ -11,8 +11,8 @@ Worktree: `/Volumes/WORK1/Development/Windows`
 Статус на 2026-12-15: Stage 0 lab закрыт (9/9 unit, 8/8 integration,
 `degraded=false`). В Windows включены SecureFs, ConPTY/Job,
 `backup`, `host_setup`, `workspace_snapshot`, `sftp` и `sync`; upstream 0.8.5
-влит. Полный Rust-набор в обычном интерактивном сеансе — 130 passed,
-0 failed, 1 ignored; FR-011/FR-012 проверены на реальном
+влит. Полный Rust-набор в обычном интерактивном сеансе — 132 passed,
+0 failed, 2 ignored; FR-011/FR-012 проверены на реальном
 `OpenSSH_for_Windows_9.5p2` (`WORKLOG.md` §26). Остаются внешний SFTP E2E к
 Windows OpenSSH, NSIS и финальная пересборка exe. Актуальный статус и
 история — `WORKLOG.md`, раздел «Stage 1 — Current Status», §18–26.
@@ -37,6 +37,14 @@ Windows Credential Manager, проверяемое переименование 
 `.build\glm\Fernruf.exe` (14.12.2026 12:51:34, 9 029 632 байта) скриптом
 `.build\build-release.cmd`. Временная задача `FernrufGui` удалена, процесс
 PID 8960 остановлен. Подробности — `WORKLOG.md`, §23–24.
+
+Добавлено 15.12: коммит `06227e4` — FR-011/FR-012 подтверждены на реальном
+`ssh.exe` 9.5p2: opt-in ConPTY-тест пароля (приглашение, отсутствие эха,
+resize, код 255) и классификатор слов Windows OpenSSH (refused/timeout/DNS/
+auth/hostkey/changed). Добавлен native-тест `probe_exclusive`; попутно
+исправлена классификация sharing violation по Win32-коду. Полный набор
+после правок — 132 passed, 0 failed, 2 ignored. Собран NSIS-установщик
+(см. ниже). Push, tag, release не выполнялись.
 Push, tag, release не выполнялись; `main` и macOS-worktree не изменялись.
 
 ## 1. Цель этапа
@@ -420,24 +428,27 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
 
 ## 7. Блокеры
 
-1. **`sync` всё ещё Unix-only.** Модуль и его команды вырезаны на Windows;
-   адаптация OperationGuard начата, см. §20. Для backup остаются гонки
-   при замене и откате, а также восстановление после аварии.
-2. **`applock.rs`:** вне macOS стоит заглушка `PlatformStore`; Windows
-   Credential Manager/Hello не реализованы.
-3. **OpenSSH-агент выключен.** Служба `ssh-agent` — `Stopped`/`Disabled`;
-   FR-011/FR-012 и key-agent сценарии не проверены. Включать службу без
-   разрешения владельца нельзя.
+1. ~~`sync` всё ещё Unix-only.~~ Снято 14.12 (`02c8e09`): Windows-guard
+   на `LockFileEx`, ASTRA-тесты зелёные.
+2. ~~`applock.rs`: заглушка `PlatformStore`.~~ Снято 14.12: Windows
+   Credential Manager, см. §23. Ограничение: в повышенном токене
+   `CRED_PERSIST_LOCAL_MACHINE` возвращает `0x80070520`; приложение
+   работает per-user без повышения.
+3. **OpenSSH-агент выключен.** Служба `ssh-agent` — `Stopped`/`Disabled`.
+   FR-011/FR-012 проверены 15.12, а key-agent сценарии (`ssh-add -c/-t`)
+   нет. Включать службу без разрешения владельца нельзя.
 4. **Windows OpenSSH как SFTP-сервер.** Синтетические Unix-права не
    позволяют подтвердить `0600`; клиент отказывает, это осознанный
-   fail-closed. Для Fernruf-клиента это не блокер, но ограничение нужно
-   указать в документации.
-5. **Tauri/WebView2/NSIS** требуют нативной сборки; иконки, ресурсы и
-   installer не проверялись.
+   fail-closed. Внешний SFTP E2E к Windows OpenSSH не выполнен.
+5. **NSIS.** Portable `Fernruf.exe` собран и проверен в GUI; установщик
+   собирается 15.12, после сборки нужны установка, запуск и удаление на
+   стенде.
 6. **Среда сборки на exFAT.** `rustup` не работает из-за hardlink; нужен
    standalone Rust или NTFS-раздел. Cargo не распаковывает некоторые crates
    с mtime 1970 (`os error 87`); помогает предварительная распаковка
    `tar.exe -xmf` и `.cargo-ok`. Это ограничение стенда, не продукта.
+7. **Символические ссылки без developer mode** не создаются (`1314`);
+   соответствующие тесты пропускаются, а не падают.
 
 ## 8. OpenSSH и FR-011/FR-012
 
@@ -454,12 +465,17 @@ smoke CloseReport: degraded=false, active_processes=0, errors=[]
   resolver должен читать stderr как данные, а не как сбой PowerShell.
 - FR-011 в 0.8.3: запись `PreferredAuthentications password,keyboard-interactive`
   и `PubkeyAuthentication no`; пароль вводится пользователем в PTY; приложение
-  его не хранит и не передаёт. На Windows prompt в ConPTY ещё не проверен.
-- FR-012: классификатор опирается на английские слова OpenSSH и код 255;
-  на Windows нужно снять реальную матрицу refused/timeout/DNS/auth/hostkey,
-  включая CRLF и возможные Winsock-формулировки. Не угадывать причину.
-- `ssh -G`, `Include`/`Match`, ProxyJump/ProxyCommand и `known_hosts` CRLF
-  остаются непроверенными; см. `docs/windows/openssh.md`.
+  его не хранит и не передаёт. На Windows подтверждено 15.12: приглашение
+  появляется в ConPTY, ввод не эхом, resize не ломает сессию, отказ даёт код
+  255 (`WORKLOG.md` §26). Backspace отдельно не проверялся.
+- FR-012: классификатор опирается на английские слова OpenSSH и код 255.
+  Матрица реального 9.5p2 снята 15.12 (refused/timeout/DNS/auth/hostkey/
+  changed, CRLF, локальный DNS-хвост) и закреплена тестом
+  `windows_openssh_error_words_are_classified`, см. §26.
+- `ssh -G` с приватным staging-DACL подтверждён тестом
+  `save_remove_and_backup_work_on_windows`. `Include`/`Match`,
+  ProxyJump/ProxyCommand и `known_hosts` CRLF остаются непроверенными; см.
+  `docs/windows/openssh.md`.
 - Работа GLM не дублируется: macOS-код FR-011/FR-012 не менялся; Windows-ветка
   только описывает адаптацию и фиксирует probe.
 

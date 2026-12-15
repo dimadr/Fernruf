@@ -42,8 +42,8 @@ release и GitHub Actions не выполнялись.
 
 Обновлено 2026-12-15. Ветка включает upstream 0.8.5 (`91e2deb`) и
 Windows SFTP/восстановление (§19, §25). Sync и App Lock портированы
-(`02c8e09`); полный Rust-набор в обычном интерактивном сеансе — 130 passed,
-0 failed, 1 ignored. Регрессия SSH 0.8.5 (`LockFileEx`) исправлена в
+(`02c8e09`); полный Rust-набор в обычном интерактивном сеансе — 132 passed,
+0 failed, 2 ignored. Регрессия SSH 0.8.5 (`LockFileEx`) исправлена в
 `49410ca`; GUI подтвердил подключение — §22. FR-011/FR-012 сняты на
 реальном `ssh.exe` — §26.
 Ветка: `windows-foundation`. macOS-ветка не изменяется.
@@ -1708,11 +1708,14 @@ DACL. Это закрывает native-проверку `ssh -G` с private DACL
 
 ### Полный набор
 
-Интерактивная задача планировщика без повышения прав:
-`130 passed; 0 failed; 1 ignored; finished in 560.23s`. Ignored —
-`windows_openssh_server_is_rejected_by_the_private_file_gate` (нужен
-локальный alias `fernruf-test` к Windows OpenSSH server, которого нет в
-пользовательском `~/.ssh/config`).
+Интерактивная задача планировщика без повышения прав. Первый прогон до
+новых тестов: `130 passed; 0 failed; 1 ignored` (560 s). Итоговый прогон
+после всех правок (§26): `132 passed; 0 failed; 2 ignored` (549 s).
+Ignored: `windows_openssh_server_is_rejected_by_the_private_file_gate`
+(нужен локальный alias `fernruf-test` к Windows OpenSSH server, которого
+нет в пользовательском `~/.ssh/config`) и opt-in
+`ssh_password_prompt_is_not_echoed_and_survives_resize` (не выполняется
+на чужих машинах автоматически).
 
 Причины, по которым полный набор нельзя запускать с `RunLevel Highest`:
 
@@ -1731,4 +1734,35 @@ DACL. Это закрывает native-проверку `ssh -G` с private DACL
 
 Добавлен тест `platform::windows::file::tests::probe_exclusive_sees_another_open_handle`:
 пустой режим совместного доступа даёт `WouldBlock`, пока файл удерживает
-другой дескриптор, и успех после его закрытия.
+другой дескриптор, и успех после его закрытия; результат — 1 passed.
+`probe_exclusive` теперь распознаёт sharing violation по Win32-коду из
+`Error::code()`, потому что `win_error` сохраняет HRESULT, но не
+`raw_os_error`.
+
+## 27. NSIS-установщик — 2026-12-15T11:56+03:00
+
+Сборка: `.build/build-installer.cmd` (добавлен в этом же коммите, что и
+§26) — `node scripts/tauri.mjs build --bundles nsis`. Все кэши и профили
+сборки выведены на `D:`/`E:`: `CARGO_HOME`, `CARGO_TARGET_DIR`, `TEMP`,
+`TMP`, `USERPROFILE`, `LOCALAPPDATA`, `APPDATA`, `npm_config_cache`.
+Бандлер скачал NSIS 3.13 и `nsis_tauri_utils` 0.6.1 в кэш на `E:`;
+`C:` в сборке не участвовал. `RUSTUP_HOME` не переопределяется: с
+переопределением `cargo metadata` не находил toolchain.
+
+Результат:
+
+- `D:\Development\Fernruf\.build\product-target\release\bundle\nsis\Fernruf_0.8.5_x64-setup.exe`;
+- размер 3 272 589 байт, SHA-256
+  `C7322BB5FCB3810C8DEA9E12D339C159D9A8E94105A0AC080D536BEF89D19B9A`;
+- `Get-AuthenticodeSignature` — `NotSigned` (сертификата подписи нет,
+  как и у portable exe); для распространения потребуется подпись;
+- `makensis` завершился успешно, Tauri напечатал `Finished 1 bundle`,
+  скрипт — `INSTALLER_OK`.
+
+Установка, запуск и удаление на стенде **не выполнялись**: NSIS-шаблон
+Tauri ставит приложение per-user в `%LOCALAPPDATA%\Fernruf` и пишет
+ярлыки/реестр в профиль на `C:`, а доступ к `C:` запрещён без отдельного
+разрешения владельца. Проверка установщика ограничена успешной сборкой и
+валидацией файла; для функциональной проверки нужно разрешение на
+установку в профиль пользователя (или сборка с `installMode`, который
+явно указывает каталог на `D:`/`E:`).
