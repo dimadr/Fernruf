@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lockTimeouts, remainingDelay, staleLockStatus, timeoutLabel, validPin } from '../src/lib/app-lock.ts';
+import { consumeLockShortcut, lockTimeouts, remainingDelay, staleLockStatus, timeoutLabel, validPin } from '../src/lib/app-lock.ts';
 import { setTabState } from '../src/lib/terminal-tabs.ts';
 import {
   createWorkspace, defaultWorkspaces, getWorkspace, mountedWorkspaceTabs, openWorkspaceTab,
@@ -62,4 +62,30 @@ test('locking clears mounts across workspaces and preserves the exact layout for
   const restarted = startRestoredTab(stopped, 1, 'fixture-a');
   assert.deepEqual(mountedWorkspaceTabs(restarted).map(tab => tab.id), [1]);
   assert.deepEqual(workspaceSnapshot(restarted), workspaceSnapshot(stopped));
+});
+
+function shortcut(overrides, isMac = false) {
+  const effects = [];
+  const lock = consumeLockShortcut({
+    code: 'KeyL', key: 'L', ctrlKey: true, shiftKey: true, metaKey: false, altKey: false,
+    preventDefault: () => effects.push('prevent'),
+    stopPropagation: () => effects.push('stop'),
+    ...overrides
+  }, isMac);
+  return [lock, ...effects];
+}
+
+test('Windows App Lock reserves Ctrl+Shift+L and leaves Ctrl+L to the terminal', () => {
+  assert.deepEqual(shortcut({}), [true, 'prevent', 'stop']);
+  assert.deepEqual(shortcut({ key: 'Д' }), [true, 'prevent', 'stop']);
+  assert.deepEqual(shortcut({ shiftKey: false, key: 'l' }), [false]);
+  assert.deepEqual(shortcut({ repeat: true }), [false, 'prevent', 'stop']);
+});
+
+test('App Lock excludes modified input and retains the macOS shortcut', () => {
+  for (const other of [{ altKey: true }, { metaKey: true }, { isComposing: true }, { code: 'KeyK', key: 'K' }]) {
+    assert.deepEqual(shortcut(other), [false]);
+  }
+  assert.deepEqual(shortcut({}, true), [false]);
+  assert.deepEqual(shortcut({ ctrlKey: false, shiftKey: false, metaKey: true }, true), [true, 'prevent', 'stop']);
 });

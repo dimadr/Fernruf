@@ -34,13 +34,23 @@ pub struct ProcessTree {
 }
 
 impl ProcessTree {
-    pub fn spawn(mut command: Command) -> io::Result<Self> {
+    pub fn spawn(command: Command) -> io::Result<Self> {
+        Self::spawn_checked(command, || Ok(()))
+    }
+
+    pub fn spawn_checked(mut command: Command, admit: impl FnOnce() -> io::Result<()>) -> io::Result<Self> {
         #[cfg(windows)]
         {
             // CREATE_NO_WINDOW | CREATE_SUSPENDED: the child cannot execute
             // until AssignProcessToJobObject and ResumeThread succeed.
             command.creation_flags(0x0800_0000 | 0x0000_0004);
+            let image = crate::platform::openssh::pin_for_spawn(
+                std::path::Path::new(command.as_std().get_program()),
+            ).map_err(io::Error::other)?;
+            // Signature verification may have outlived the document.
+            admit()?;
             let mut child = command.spawn()?;
+            drop(image);
             let pid = child.id().ok_or_else(|| {
                 io::Error::other("spawned process has no process id")
             })?;
@@ -54,6 +64,7 @@ impl ProcessTree {
         }
         #[cfg(not(windows))]
         {
+            admit()?;
             Ok(Self {
                 child: command.spawn()?,
             })
@@ -77,7 +88,21 @@ impl ProcessTree {
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        #[cfg(windows)]
+        if self.job.active_processes()? != 0 {
+            // A helper can outlive a normally exiting leader. Do not release
+            // the caller's slot/lease while its job is still winding down.
+            self.job.terminate()?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while self.job.active_processes()? != 0 {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Job teardown timed out"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        Ok(status)
     }
 
     /// Number of processes currently in the Windows Job (the leader and every
@@ -264,6 +289,15 @@ mod tests {
 
     #[test]
     fn job_object_owns_and_terminates_the_descendant_tree() {
+        verify_teardown(false);
+    }
+
+    #[test]
+    fn wait_reaps_helpers_after_leader_exits() {
+        verify_teardown(true);
+    }
+
+    fn verify_teardown(leader_only: bool) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -291,19 +325,13 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tree.terminate();
-            tree.wait().await.unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                if tree.active_processes().unwrap() == 0 {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "descendants survived termination"
-                );
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            if leader_only {
+                tree.child.start_kill().unwrap();
+            } else {
+                tree.terminate();
             }
+            tree.wait().await.unwrap();
+            assert_eq!(tree.active_processes().unwrap(), 0, "wait returned before job teardown");
         });
     }
 }

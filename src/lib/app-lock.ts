@@ -19,6 +19,19 @@ export function staleLockStatus(current: LockVersion, incoming: LockVersion): bo
   return (!current.locked && incoming.locked) || (!current.error && !!incoming.error);
 }
 
+// Intercept the application shortcut before xterm's textarea handles it.
+// Leave all other combinations (especially Ctrl+L) to the focused control.
+export function consumeLockShortcut(event: KeyboardEvent, isMac: boolean): boolean {
+  if (event.altKey || event.isComposing) return false;
+  const modifier = isMac
+    ? event.metaKey && !event.ctrlKey && !event.shiftKey
+    : event.ctrlKey && event.shiftKey && !event.metaKey;
+  if (!modifier || (event.code !== 'KeyL' && event.key.toLowerCase() !== 'l')) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  return !event.repeat;
+}
+
 export function validPin(value: string): boolean {
   return /^\d{6}$/.test(value);
 }

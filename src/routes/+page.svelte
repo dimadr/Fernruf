@@ -23,7 +23,7 @@ import { sshError, type SshErrorKind } from '../lib/ssh-error';
 import { messages } from '../lib/i18n/messages';
   import { appearanceColorKey, normalizeHex } from '../lib/appearance';
   import { defaultLayout, layoutKey, monitorShown, readLayout, writeLayout, type TerminalLayout } from '../lib/terminal-layout';
-  import { remainingDelay, staleLockStatus, validPin, type LockStatus } from '../lib/app-lock';
+  import { consumeLockShortcut, remainingDelay, staleLockStatus, validPin, type LockStatus } from '../lib/app-lock';
   import { closeView, openSettings as enterSettings, selectServer, type Panel, type View as PaneView } from '../lib/server-selection';
   import { activateTab, closeTab, customTitle, needsConfirmation, renameTab, setTabState, TAB_MAX, type Tab, type TabKind, type Tabs } from '../lib/terminal-tabs';
   import { activateWindow, canAddWindow, getPane, listPanes, MAX_WINDOWS, resizeSplit, selectPane, selectedPane,
@@ -324,14 +324,11 @@ import { messages } from '../lib/i18n/messages';
     function activity() {
       markActivity();
     }
+    const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
     function onKeydown(event: KeyboardEvent) {
-      const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
-      const modifier = isMac
-        ? event.metaKey && !event.ctrlKey
-        : event.ctrlKey && !event.metaKey;
-      if (modifier && !event.altKey && event.key.toLowerCase() === 'l') {
-        event.preventDefault();
+      if (lockState?.configured && !lockState.locked && consumeLockShortcut(event, isMac)) {
         void lockNow();
+        return;
       }
       markActivity();
     }
@@ -345,7 +342,7 @@ import { messages } from '../lib/i18n/messages';
     const lockTimer = setInterval(() => {
       if (lockState?.locked) void refreshLock();
     }, 5000);
-    window.addEventListener('keydown', onKeydown);
+    window.addEventListener('keydown', onKeydown, true);
     window.addEventListener('pointerdown', activity);
     window.addEventListener('wheel', activity, { passive: true });
     window.addEventListener('fernruf-applock-changed', lockSettingsChanged);
@@ -356,7 +353,7 @@ import { messages } from '../lib/i18n/messages';
       disposed = true;
       unlistenLock?.();
       window.removeEventListener('pagehide', pageHide);
-      window.removeEventListener('keydown', onKeydown);
+      window.removeEventListener('keydown', onKeydown, true);
       window.removeEventListener('pointerdown', activity);
       window.removeEventListener('wheel', activity);
       window.removeEventListener('fernruf-applock-changed', lockSettingsChanged);

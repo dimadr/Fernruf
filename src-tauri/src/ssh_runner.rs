@@ -117,8 +117,23 @@ pub async fn bounded_in(
     command: Command,
     timeout: Duration,
 ) -> Result<Output, String> {
+    bounded_output(document, command, timeout, STREAM_LIMIT).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn config_in(document: &Document, command: Command) -> Result<Output, String> {
+    // Effective configurations may exceed the normal dashboard stream cap.
+    bounded_output(document, command, TIME_LIMIT, 256 * 1024).await
+}
+
+async fn bounded_output(
+    document: &Document,
+    command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+) -> Result<Output, String> {
     document.check()?;
-    let result = start(command, &SSH_SLOTS, timeout, document.0.clone())
+    let result = start(command, &SSH_SLOTS, timeout, document.0.clone(), stdout_limit)
         .map_err(|e| e.to_string())?
         .await
         .map_err(|e| e.to_string())?;
@@ -131,6 +146,7 @@ fn start(
     slots: &'static Semaphore,
     timeout: Duration,
     stop: watch::Receiver<bool>,
+    stdout_limit: usize,
 ) -> io::Result<JoinHandle<io::Result<Output>>> {
     if *stop.borrow() {
         return Err(io::Error::new(
@@ -152,24 +168,23 @@ fn start(
         #[cfg(not(test))]
         let _access = access;
         let _permit = permit;
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SSH command timed out",
-            ));
-        }
-        if stop.has_changed().unwrap_or(true) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Dashboard closed",
-            ));
-        }
-        let mut child = spawn_piped(command)?;
-        supervise(&mut child, deadline, stop).await
+        let mut child = spawn_piped(command, || {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "SSH command timed out"));
+            }
+            if stop.has_changed().unwrap_or(true) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Dashboard closed"));
+            }
+            Ok(())
+        })?;
+        supervise(&mut child, deadline, stop, stdout_limit).await
     }))
 }
 
-fn spawn_piped(mut command: Command) -> io::Result<crate::process_group::ProcessTree> {
+fn spawn_piped(
+    mut command: Command,
+    admit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<crate::process_group::ProcessTree> {
     #[cfg(unix)]
     command.process_group(0);
     // Windows: ProcessTree::spawn starts the child suspended, assigns it to a
@@ -179,20 +194,20 @@ fn spawn_piped(mut command: Command) -> io::Result<crate::process_group::Process
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    crate::process_group::ProcessTree::spawn(command)
+    crate::process_group::ProcessTree::spawn_checked(command, admit)
 }
 
-async fn read_stream(stream: impl AsyncRead + Unpin, name: &str) -> io::Result<Vec<u8>> {
+async fn read_stream(stream: impl AsyncRead + Unpin, name: &str, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     // One extra byte distinguishes a full, valid response from an overflow.
     stream
-        .take(STREAM_LIMIT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() > STREAM_LIMIT {
+    if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("SSH {name} exceeds 64 KiB"),
+            format!("SSH {name} exceeds {} KiB", limit / 1024),
         ));
     }
     Ok(bytes)
@@ -202,12 +217,16 @@ async fn supervise(
     child: &mut crate::process_group::ProcessTree,
     deadline: Instant,
     mut stop: watch::Receiver<bool>,
+    stdout_limit: usize,
 ) -> io::Result<Output> {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let capture = async {
         let (stdout, stderr) =
-            try_join(read_stream(stdout, "stdout"), read_stream(stderr, "stderr")).await?;
+            try_join(
+                read_stream(stdout, "stdout", stdout_limit),
+                read_stream(stderr, "stderr", STREAM_LIMIT),
+            ).await?;
         Ok(Output {
             status: child.wait().await?,
             stdout,
@@ -257,8 +276,8 @@ mod tests {
     }
 
     async fn output(script: &str, timeout: Duration) -> io::Result<Output> {
-        let mut child = spawn_piped(shell(script)).unwrap();
-        let result = supervise(&mut child, Instant::now() + timeout, CLOSING.subscribe()).await;
+        let mut child = spawn_piped(shell(script), || Ok(())).unwrap();
+        let result = supervise(&mut child, Instant::now() + timeout, CLOSING.subscribe(), STREAM_LIMIT).await;
         assert!(child.id().is_none(), "supervisor returned before reap");
         result
     }
@@ -345,10 +364,10 @@ mod tests {
     fn closing_dashboard_interrupts_and_reaps_inflight_poll() {
         check(async {
             let (signal, receiver) = watch::channel(false);
-            let mut child = spawn_piped(shell("exec sleep 10")).unwrap();
+            let mut child = spawn_piped(shell("exec sleep 10"), || Ok(())).unwrap();
             let deadline = Instant::now() + TIME_LIMIT;
             let (result, ()) =
-                futures_util::future::join(supervise(&mut child, deadline, receiver), async {
+                futures_util::future::join(supervise(&mut child, deadline, receiver, STREAM_LIMIT), async {
                     tokio::task::yield_now().await;
                     signal.send_replace(true);
                 })
@@ -362,7 +381,7 @@ mod tests {
     #[test]
     fn owned_group_cleanup_closes_helper_pipes() {
         check(async {
-            let mut child = spawn_piped(shell("sleep 5 & printf x; wait")).unwrap();
+            let mut child = spawn_piped(shell("sleep 5 & printf x; wait"), || Ok(())).unwrap();
             let mut out = child.stdout.take().unwrap();
             out.read_exact(&mut [0; 1]).await.unwrap();
             crate::process_group::kill_owned(child.id());
@@ -381,10 +400,10 @@ mod tests {
             let mut running = Vec::new();
             for _ in 0..4 {
                 running
-                    .push(start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe()).unwrap());
+                    .push(start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe(), STREAM_LIMIT).unwrap());
             }
             assert_eq!(
-                start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe())
+                start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe(), STREAM_LIMIT)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::WouldBlock
@@ -393,7 +412,7 @@ mod tests {
                 assert!(task.await.unwrap().unwrap().status.success());
             }
             assert!(
-                start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe())
+                start(shell("exit 0"), &SLOTS, TIME_LIMIT, CLOSING.subscribe(), STREAM_LIMIT)
                     .unwrap()
                     .await
                     .unwrap()
@@ -401,6 +420,32 @@ mod tests {
                     .status
                     .success()
             );
+        });
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn config_command_honors_the_original_document() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (lifecycle, rx) = watch::channel(false);
+            let stale = Document(rx);
+            let command = || {
+                let mut cmd = Command::new(crate::platform::openssh::program("ssh").unwrap());
+                // Config dump only, with no user or system SSH configuration.
+                cmd.args(["-G", "-T", "-F", "none", "lab.invalid"]);
+                cmd
+            };
+            revoke(&lifecycle, false);
+            assert!(config_in(&stale, command()).await.unwrap_err().contains("Dashboard closed"));
+            let out = config_in(&Document(lifecycle.subscribe()), command()).await.unwrap();
+            assert!(out.status.success());
+            assert!(String::from_utf8_lossy(&out.stdout).contains("hostname lab.invalid"));
         });
     }
 }

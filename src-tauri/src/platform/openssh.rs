@@ -18,7 +18,7 @@ const WINDOWS_TOOLS: &[&str] = &["ssh", "ssh-add", "ssh-keygen"];
 pub fn program(name: &str) -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        windows_program(name)
+        windows_program(name).map(|(path, _)| path)
     }
     #[cfg(not(windows))]
     {
@@ -28,11 +28,35 @@ pub fn program(name: &str) -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_program(name: &str) -> Result<PathBuf> {
+pub(crate) struct PinnedTool {
+    _directory: std::fs::File,
+    _image: std::fs::File,
+}
+
+/// ProcessTree and ConPTY also launch ordinary shells. Only the OpenSSH
+/// tools have a system-installation trust policy. Keep both handles until
+/// CreateProcess returns, including during a ConPTY fallback attempt.
+#[cfg(windows)]
+pub(crate) fn pin_for_spawn(path: &std::path::Path) -> Result<Option<PinnedTool>> {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    let Some(&name) = WINDOWS_TOOLS.iter().find(|name| name.eq_ignore_ascii_case(stem)) else {
+        return Ok(None);
+    };
+    let (trusted, pin) = windows_program(name)?;
+    if path.as_os_str() != trusted.as_os_str() {
+        return Err(format!("Unexpected OpenSSH executable path ({name})"));
+    }
+    Ok(Some(pin))
+}
+
+#[cfg(windows)]
+fn windows_program(name: &str) -> Result<(PathBuf, PinnedTool)> {
     use std::{
         collections::HashMap,
         fs,
-        os::windows::fs::MetadataExt,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
         sync::{LazyLock, Mutex},
     };
 
@@ -53,6 +77,8 @@ fn windows_program(name: &str) -> Result<PathBuf> {
     if dir_meta.file_attributes() & 0x400 != 0 || !dir_meta.is_dir() {
         return Err("Системный каталог OpenSSH перенаправлен или не является каталогом".into());
     }
+    let directory = crate::platform::windows::file::open_directory(&openssh)
+        .map_err(|error| error.to_string())?;
     let candidate = openssh.join(format!("{name}.exe"));
     let meta = fs::symlink_metadata(&candidate)
         .map_err(|error| format!("Системный OpenSSH {name} не найден: {error}"))?;
@@ -67,28 +93,26 @@ fn windows_program(name: &str) -> Result<PathBuf> {
         return Err(format!("Путь OpenSSH {name} перенаправлен"));
     }
 
-    let handle = crate::platform::windows::file::open_readonly_nofollow(&candidate)
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&candidate)
         .map_err(|error| format!("Не удалось открыть OpenSSH {name}: {error}"))?;
+    let pinned = handle.metadata().map_err(|e| e.to_string())?;
+    if !pinned.is_file() || pinned.file_attributes() & 0x400 != 0 || pinned.len() == 0 {
+        return Err(format!("Системный OpenSSH {name} не является обычным файлом"));
+    }
     let identity = crate::platform::windows::file::file_identity(&handle)
         .map_err(|error| format!("Не удалось определить идентичность OpenSSH {name}: {error}"))?;
-    {
-        let mut known = IDENTITIES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(previous) = known.get(name) {
-            if *previous != identity {
-                return Err(format!(
-                    "Исполняемый файл OpenSSH {name} изменился после проверки"
-                ));
-            }
-        }
-    }
     verify_authenticode(&candidate, name)?;
-    IDENTITIES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(name.to_string(), identity);
-    Ok(candidate)
+    // Compare and publish the first trusted identity in one critical section.
+    let mut known = IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+    if *known.entry(name.to_string()).or_insert(identity) != identity {
+        return Err(format!("Исполняемый файл OpenSSH {name} изменился после проверки"));
+    }
+    Ok((candidate, PinnedTool { _directory: directory, _image: handle }))
 }
 
 #[cfg(windows)]
@@ -387,6 +411,15 @@ mod tests {
         let path = program("ssh").unwrap();
         assert!(path.ends_with("OpenSSH\\ssh.exe"), "{}", path.display());
         assert!(path.is_absolute());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_rejects_an_alternate_path_and_accepts_the_system_image() {
+        let trusted = program("ssh").unwrap();
+        assert!(pin_for_spawn(&trusted).unwrap().is_some());
+        assert!(pin_for_spawn(&std::env::temp_dir().join("SSH.EXE")).is_err());
+        assert!(pin_for_spawn(std::path::Path::new("ssh")).is_err());
     }
 
     #[cfg(windows)]

@@ -167,6 +167,8 @@ impl ConPty {
         }
 
         let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let image = crate::platform::openssh::pin_for_spawn(&request.program)
+            .map_err(Error::Message)?;
         let create_result = unsafe {
             CreateProcessW(
                 PCWSTR(application.as_ptr()),
@@ -183,6 +185,7 @@ impl ConPty {
             )
         };
 
+        drop(image);
         if let Err(error) = create_result {
             if use_job_attribute && is_unsupported(error_win32_code(&error)) {
                 return Err(Error::UnsupportedAttribute(format!(

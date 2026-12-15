@@ -456,6 +456,7 @@ fn pump(
 fn pump_windows(
     id: u32,
     pty: Arc<ConPty>,
+    lease: Arc<Mutex<Option<crate::backup::transaction::Access>>>,
     flow: Arc<Flow>,
     finished: Arc<AtomicBool>,
     channel: Channel<TerminalEvent>,
@@ -525,7 +526,13 @@ fn pump_windows(
         eprintln!("terminal {id}: degraded close: {:?}", report.errors);
     }
     let code = report.exit_code.unwrap_or(255);
-    finished.store(true, Ordering::Release);
+    // Serialize with attach_lease even if the child exited during startup.
+    // The UI can keep its exited tab for as long as it needs the scrollback.
+    {
+        let mut slot = lease.lock().unwrap_or_else(|e| e.into_inner());
+        drop(slot.take());
+        finished.store(true, Ordering::Release);
+    }
     if !document.as_ref().is_some_and(Document::revoked) {
         let _ = channel.send(TerminalEvent::Exit { code });
     }
@@ -931,8 +938,9 @@ fn start_windows(
     let pty = Arc::new(pty);
     let flow = Arc::new(Flow::default());
     let finished = Arc::new(AtomicBool::new(false));
+    let lease = Arc::new(Mutex::new(None));
     let session = Arc::new(Session {
-        restore_lease: Arc::new(Mutex::new(None)),
+        restore_lease: lease.clone(),
         document: document.clone(),
         pty: pty.clone(),
         flow: flow.clone(),
@@ -941,7 +949,7 @@ fn start_windows(
 
     let worker = std::thread::Builder::new()
         .name("terminal-output".into())
-        .spawn(move || pump_windows(id, pty, flow, finished, channel, document));
+        .spawn(move || pump_windows(id, pty, lease, flow, finished, channel, document));
     if worker.is_err() {
         session.signal();
         return Err("Cannot start the terminal output thread".to_string());
@@ -1653,6 +1661,15 @@ mod windows_tests {
 
     #[test]
     fn windows_session_holds_restore_lease_until_closed() {
+        verify_restore_lease(false);
+    }
+
+    #[test]
+    fn natural_exit_releases_lease_while_tab_remains_open() {
+        verify_restore_lease(true);
+    }
+
+    fn verify_restore_lease(natural: bool) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1668,7 +1685,7 @@ mod windows_tests {
             program: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
                 .join("System32")
                 .join("cmd.exe"),
-            arguments: vec!["/c".into(), "ping -n 30 127.0.0.1".into()],
+            arguments: vec!["/d".into(), "/q".into(), "/c".into(), "set /p answer=".into()],
             cwd: None,
             environment: Vec::new(),
             cols: 80,
@@ -1684,10 +1701,15 @@ mod windows_tests {
             file::lock_exclusive_nonblock(probe).is_err(),
             "lease must block restore"
         );
-        session.signal();
-        drop(session);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        if natural {
+            session.pty.write(b"done\r\n", Duration::from_secs(2)).unwrap();
+        } else {
+            session.signal();
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
+            let sent = session.flow.state.lock().unwrap().sent;
+            session.flow.ack(sent);
             let probe = file::private_file(&access_path, true).unwrap();
             if file::lock_exclusive_nonblock(probe).is_ok() {
                 break;
@@ -1695,6 +1717,11 @@ mod windows_tests {
             assert!(Instant::now() < deadline, "lease was not released after close");
             std::thread::sleep(Duration::from_millis(20));
         }
+        let slot = session.restore_lease.lock().unwrap();
+        assert!(session.finished.load(Ordering::Acquire));
+        assert!(slot.is_none());
+        drop(slot);
+        drop(session);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

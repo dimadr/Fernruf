@@ -463,20 +463,25 @@ fn parse_details(alias: &str, output: &str) -> HostDetails {
 }
 
 /// `ssh -G` prints the effective configuration without connecting.
-pub(crate) fn details(alias: &str) -> Result<HostDetails, String> {
+fn details(document: &crate::ssh_runner::Document, alias: &str) -> Result<HostDetails, String> {
+    document.check()?;
     if !valid_alias(alias) {
         return Err("Invalid SSH alias".into());
     }
     let program = crate::platform::openssh::program("ssh")?;
-    let mut command = std::process::Command::new(program);
-    command
-        .args(["-G", "-T"])
-        .arg(alias)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
     #[cfg(windows)]
-    crate::platform::windows::no_window(&mut command);
-    let output = command.output().map_err(|e| e.to_string())?;
+    let output = {
+        let mut command = tokio::process::Command::new(program);
+        command.args(["-G", "-T", alias]);
+        tauri::async_runtime::block_on(crate::ssh_runner::config_in(document, command))?
+    };
+    #[cfg(not(windows))]
+    let output = std::process::Command::new(program)
+        .args(["-G", "-T", alias])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output().map_err(|e| e.to_string())?;
+    document.check()?;
     if !output.status.success() {
         return Err("Не удалось прочитать настройки SSH".into());
     }
@@ -552,11 +557,12 @@ pub async fn terminal_forwardings(
     alias: String,
 ) -> Result<Vec<ForwardingConflict>, String> {
     lock.guard(Instant::now())?;
+    let document = crate::ssh_runner::document()?;
     // `ssh -G` and the test binds run off the UI thread: a conflict can only be
     // reported, never felt as a frozen window.
     tauri::async_runtime::spawn_blocking(move || {
         let _access = crate::backup::transaction::access()?;
-        Ok::<_, String>(forwarding_conflicts(&details(&alias)?))
+        Ok::<_, String>(forwarding_conflicts(&details(&document, &alias)?))
     })
         .await
         .map_err(|e| e.to_string())?
@@ -573,20 +579,26 @@ pub async fn ssh_host_details(
     if aliases.len() > DETAILS_LIMIT {
         return Err("Слишком много серверов".into());
     }
+    let document = crate::ssh_runner::document()?;
     let access = std::sync::Arc::new(crate::backup::transaction::access()?);
     let mut unique = aliases;
     unique.sort();
     unique.dedup();
     let mut result = Vec::with_capacity(unique.len());
     for alias in unique.into_iter().filter(|alias| valid_alias(alias)) {
+        document.check()?;
+        lock.guard(Instant::now())?;
+        let current = document.clone();
         let lease = access.clone();
         if let Ok(Ok(details)) = tauri::async_runtime::spawn_blocking(move || {
             let _lease = lease;
-            details(&alias)
+            details(&current, &alias)
         }).await {
             result.push(details);
         }
     }
+    document.check()?;
+    lock.guard(Instant::now())?;
     Ok(result)
 }
 
@@ -713,8 +725,9 @@ mod tests {
 
     #[test]
     fn invalid_alias_is_rejected_before_running_ssh() {
-        assert!(details("-oProxyCommand=x").is_err());
-        assert!(details("").is_err());
+        let document = crate::ssh_runner::document().unwrap();
+        assert!(details(&document, "-oProxyCommand=x").is_err());
+        assert!(details(&document, "").is_err());
     }
 
     #[test]
