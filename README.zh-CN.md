@@ -1,15 +1,26 @@
 # Fernruf
 
-## 下载 · 0.8.6 RC
+**macOS：** [下载 DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)  
+**Windows：** [下载安装程序](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows)
 
-| 平台 | 下载 | 发布说明 |
-| --- | --- | --- |
-| macOS 13+ · ARM64 | [DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | [说明](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/SHA256SUMS) |
-| Windows 11 · x64 | [安装包 EXE](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | [说明](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) |
+macOS 13+ · Apple Silicon (ARM64) · Windows 11 x64 · 免费 · FSAL-1.0
 
-本地优先的 SSH 客户端，集成服务器监控、终端工作区和双面板 SFTP，沿用现有的 OpenSSH 配置。
+**你的服务器。你的密钥。你的基础设施。**
 
-[English](README.md) · [Русский](README.ru.md) · [文档](#功能) · [安全性](SECURITY.md) · [更新日志](CHANGELOG.md)
+面向系统管理员、开发者和自托管爱好者的轻量级、本地优先 SSH 客户端与服务器管理应用。
+
+在一个桌面应用中集成 SSH 终端、实时服务器指标、历史图表和双面板 SFTP 文件管理器。基于系统 OpenSSH，而非专有连接服务。
+
+[English](README.md) · [Русский](README.ru.md) · [安全性](SECURITY.md) · [加密同步](SYNC.md) · [更新日志](CHANGELOG.md) · [发行版本](https://github.com/dimadr/Fernruf/releases)
+
+![版本](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
+![状态](https://img.shields.io/badge/status-pre--release-777777)
+![平台](https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Windows%20x64-555555)
+![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
+
+> **v0.8.6 RC** — 支持 Apple Silicon 上的 macOS 13+ 和 Windows 11 x64。[变更与原生验收结果](CHANGELOG.md)。
+
+## 界面截图
 
 ![macOS 上的 Fernruf 仪表板](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
 
@@ -134,9 +145,9 @@ Fernruf 专注于一种简单的组合：沿用现有 OpenSSH 基础设施、直
 
 ## 安装与开发
 
-Windows 11 x64：运行 NSIS 安装包，或解压便携版 ZIP 后启动 `Fernruf.exe`。Windows 构建未经代码签名。Windows 源码位于 [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation) 分支。
+macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。
 
-macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 现可下载。APP 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。本次发行不提供 Intel Mac 和 Linux 安装包。
+Windows 安装包要求 Windows 11 x64。可以使用 NSIS 安装程序，也可以解压便携版 ZIP 后运行 `Fernruf.exe`。两个 Windows 构建均未进行数字签名。Windows 源代码维护在 [`windows-foundation` 分支](https://github.com/dimadr/Fernruf/tree/windows-foundation)。本次发行不提供 Intel Mac 和 Linux 安装包。
 
 **SFTP 文件覆盖：** 现有远程文件不得超过 32 MiB；在发布替换文件的过程中，该文件名会暂时不可用。通过保留的恢复日志和钥匙串密钥，可在发起传输的原始 Mac 上恢复中断的传输。有关前提条件和恢复方法，请参见 [SECURITY.md](SECURITY.md)。
 
@@ -184,9 +195,8 @@ node --test tests/*.test.mjs
 | 0.8.3 | 通过系统 OpenSSH 进行密码认证、SSH 错误分类与对话框、品牌图标 | 已完成 |
 | 0.8.4 | 使用最新 SSH 配置记录、修复 FR-013、更安全的 SFTP 文件覆盖 | 已完成 |
 | 0.8.5 RC | SSH 文件事务式恢复、中断的 SFTP 传输恢复、安全性增强、FSAL-1.0、首个公开发布的 macOS ARM64 版本 | 已发布 |
-| **0.8.6 RC** | 提高 SFTP 重命名安全性、备份与同步可靠性、加强 App Lock、修复 SSH 进程生命周期问题、验证 macOS 打包 | **已发布** |
-| **0.8.6 RC · Windows** | Windows 11 x64，便携版 ZIP 和 NSIS 安装包；Windows 原生验收 | **已发布（预发行版）** |
-| 0.9 | macOS、Windows 和 Linux 跨平台支持，GitHub Actions | 进行中 |
+| **0.8.6 RC** | 提高 SFTP 重命名安全性、备份与同步可靠性、加强 App Lock、修复 SSH 进程生命周期问题；已发布 macOS ARM64 和 Windows x64 构建 | **已发布** |
+| 0.9 | Linux 支持、跨平台统一维护和 GitHub Actions | 进行中 |
 | 1.0 | 独立安全审计、稳定性完善及首个跨平台稳定发行版 | 已规划 |
 
 离线备份/导入是一项独立的显式操作，不改变自动同步排除 SSH 密钥和认证凭据的规则。
