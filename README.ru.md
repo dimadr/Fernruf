@@ -2,6 +2,8 @@
 
 **[Скачать Fernruf 0.8.6 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg)** · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)
 
+**Windows 11 x64 · 0.8.6 RC:** [Установщик NSIS](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [Контрольные суммы SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) · [Описание релиза](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows). Сборки не подписаны; Windows может показать предупреждение SmartScreen.
+
 macOS 13+ · Apple Silicon (ARM64) · Бесплатно · FSAL-1.0
 
 **Ваши серверы. Ваши ключи. Ваша инфраструктура.**
@@ -120,7 +122,7 @@ Rust + Tauri 2 — настольное приложение и backend; SvelteK
 
 ## Установка и сборка
 
-Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.6 RC доступен для скачивания. APP имеет ad-hoc подпись, не нотариализован; Gatekeeper может блокировать первый запуск. Сборки для Intel Mac, Windows и Linux в этом выпуске отсутствуют.
+Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.6 RC доступен для скачивания. APP имеет ad-hoc подпись, не нотариализован; Gatekeeper может блокировать первый запуск. Сборки для Intel Mac и Linux в этом выпуске отсутствуют.
 
 **Перезапись SFTP:** размер существующего удалённого файла — не более 32 МиБ; имя назначения временно недоступно при публикации. Прерванную передачу можно восстановить на исходном Mac при сохранённом журнале и ключе Keychain. Требования и порядок восстановления описаны в [SECURITY.md](SECURITY.md).
 
@@ -169,6 +171,7 @@ node --test tests/*.test.mjs
 | 0.8.4 | Актуализация SSH-профилей, исправление FR-013, безопасная перезапись файлов SFTP | Выполнено |
 | 0.8.5 RC | Транзакционное восстановление SSH-файлов, восстановление прерванных операций SFTP, усиление безопасности, FSAL-1.0, первый публичный релиз macOS ARM64 | Опубликовано |
 | **0.8.6 RC** | Безопасное переименование SFTP, надёжность резервного копирования и синхронизации, усиление App Lock, исправления жизненного цикла процессов SSH, проверка упаковки macOS | **Опубликовано** |
+| **0.8.6 RC · Windows** | Windows 11 x64, Portable ZIP и установщик NSIS; нативная приёмка Windows | **Опубликовано (pre-release)** |
 | 0.9 | Кроссплатформенная поддержка macOS, Windows и Linux, GitHub Actions | В работе |
 | 1.0 | Независимый аудит безопасности, стабилизация и первый стабильный кроссплатформенный релиз | План |
 
