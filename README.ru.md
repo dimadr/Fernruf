@@ -1,15 +1,21 @@
 # Fernruf
 
-## Скачать · 0.8.6 RC
+**macOS:** [Скачать DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)  
+**Windows:** [Скачать установщик](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows)
 
-| Платформа | Скачать | Описание релиза |
-| --- | --- | --- |
-| macOS 13+ · ARM64 | [DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | [Описание](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/SHA256SUMS) |
-| Windows 11 · x64 | [Установщик EXE](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | [Описание](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) |
+macOS 13+ · Apple Silicon (ARM64) · Windows 11 x64 · Бесплатно · FSAL-1.0
 
-Локальный SSH-клиент с мониторингом серверов, рабочими пространствами терминалов и двухпанельным SFTP. Использует существующую конфигурацию OpenSSH.
+**Ваши серверы. Ваши ключи. Ваша инфраструктура.**
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Документация](#возможности) · [Безопасность](SECURITY.md) · [Журнал изменений](CHANGELOG.md)
+Легковесный локальный SSH-клиент и инструмент управления серверами для системных администраторов, разработчиков и пользователей собственной инфраструктуры.
+
+SSH-терминал, оперативный мониторинг серверов, история метрик и двухпанельный SFTP-файловый менеджер в одном настольном приложении. В основе — системный OpenSSH, а не проприетарный сервис подключения.
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
+
+**Текущая версия — 0.8.6 RC.** macOS 13+ на Apple Silicon и Windows 11 x64. [Изменения и результаты нативной приёмки](CHANGELOG.md).
+
+## Интерфейс
 
 ![Интерфейс Fernruf на macOS](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
 
@@ -115,9 +121,9 @@ Rust + Tauri 2 — настольное приложение и backend; SvelteK
 
 ## Установка и сборка
 
-Windows 11 x64: используйте установщик NSIS или распакуйте Portable ZIP и запустите `Fernruf.exe`. Сборки Windows не подписаны. Исходники Windows находятся в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
+Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.6 RC имеет ad-hoc подпись и не нотариализован; Gatekeeper может блокировать первый запуск.
 
-Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.6 RC доступен для скачивания. APP имеет ad-hoc подпись, не нотариализован; Gatekeeper может блокировать первый запуск. Сборки для Intel Mac и Linux в этом выпуске отсутствуют.
+Для Windows требуется Windows 11 x64. Используйте установщик NSIS или распакуйте portable ZIP и запустите `Fernruf.exe`. Оба Windows-артефакта не имеют цифровой подписи. Исходный код Windows поддерживается в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation). Сборки для Intel Mac и Linux в этом выпуске отсутствуют.
 
 **Перезапись SFTP:** размер существующего удалённого файла — не более 32 МиБ; имя назначения временно недоступно при публикации. Прерванную передачу можно восстановить на исходном Mac при сохранённом журнале и ключе Keychain. Требования и порядок восстановления описаны в [SECURITY.md](SECURITY.md).
 
@@ -165,9 +171,8 @@ node --test tests/*.test.mjs
 | 0.8.3 | Парольная аутентификация через системный OpenSSH, классификация и диалог ошибок SSH, фирменная иконка | Выполнено |
 | 0.8.4 | Актуализация SSH-профилей, исправление FR-013, безопасная перезапись файлов SFTP | Выполнено |
 | 0.8.5 RC | Транзакционное восстановление SSH-файлов, восстановление прерванных операций SFTP, усиление безопасности, FSAL-1.0, первый публичный релиз macOS ARM64 | Опубликовано |
-| **0.8.6 RC** | Безопасное переименование SFTP, надёжность резервного копирования и синхронизации, усиление App Lock, исправления жизненного цикла процессов SSH, проверка упаковки macOS | **Опубликовано** |
-| **0.8.6 RC · Windows** | Windows 11 x64, Portable ZIP и установщик NSIS; нативная приёмка Windows | **Опубликовано (pre-release)** |
-| 0.9 | Кроссплатформенная поддержка macOS, Windows и Linux, GitHub Actions | В работе |
+| **0.8.6 RC** | Безопасное переименование SFTP, надёжность резервного копирования и синхронизации, усиление App Lock, исправления жизненного цикла процессов SSH; опубликованы сборки для macOS ARM64 и Windows x64 | **Опубликовано** |
+| 0.9 | Поддержка Linux, общее сопровождение платформ и GitHub Actions | В работе |
 | 1.0 | Независимый аудит безопасности, стабилизация и первый стабильный кроссплатформенный релиз | План |
 
 Резервное копирование ключей остаётся отдельной явной операцией и не меняет запрет на передачу ключей при автоматической синхронизации.
