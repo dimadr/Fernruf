@@ -3,7 +3,7 @@
 **macOS:** [Скачать DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)  
 **Windows:** [Скачать установщик](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows)
 
-macOS 13+ · Apple Silicon (ARM64) · Windows 11 x64 · Бесплатно · FSAL-1.0
+macOS 13+ · Apple Silicon (ARM64) · Windows 10/11 x64 · Бесплатно · FSAL-1.0
 
 **Ваши серверы. Ваши ключи. Ваша инфраструктура.**
 
@@ -13,7 +13,7 @@ SSH-терминал, оперативный мониторинг серверо
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
 
-**Текущая версия — 0.8.6 RC.** macOS 13+ на Apple Silicon и Windows 11 x64. [Изменения и результаты нативной приёмки](CHANGELOG.md).
+**Текущая версия — 0.8.6 RC.** macOS 13+ на Apple Silicon и Windows 10/11 x64. [Изменения и результаты нативной приёмки](CHANGELOG.md).
 
 ## Интерфейс
 
@@ -123,7 +123,7 @@ Rust + Tauri 2 — настольное приложение и backend; SvelteK
 
 Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.6 RC имеет ad-hoc подпись и не нотариализован; Gatekeeper может блокировать первый запуск.
 
-Для Windows требуется Windows 11 x64. Используйте установщик NSIS или распакуйте portable ZIP и запустите `Fernruf.exe`. Оба Windows-артефакта не имеют цифровой подписи. Исходный код Windows поддерживается в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation). Сборки для Intel Mac и Linux в этом выпуске отсутствуют.
+Для Windows требуется Windows 10/11 x64. Используйте установщик NSIS или распакуйте portable ZIP и запустите `Fernruf.exe`. Оба Windows-артефакта не имеют цифровой подписи. Исходный код Windows поддерживается в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation). Сборки для Intel Mac и Linux в этом выпуске отсутствуют.
 
 **Перезапись SFTP:** размер существующего удалённого файла — не более 32 МиБ; имя назначения временно недоступно при публикации. Прерванную передачу можно восстановить на исходном Mac при сохранённом журнале и ключе Keychain. Требования и порядок восстановления описаны в [SECURITY.md](SECURITY.md).
 
