@@ -2,6 +2,8 @@
 
 **[下载 Fernruf 0.8.6 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg)** · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)
 
+**Windows 11 x64 · 0.8.6 RC：**[NSIS 安装包](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) · [发布说明](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows)。Windows 安装包未经代码签名，系统可能显示 SmartScreen 警告。
+
 macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 
 **你的服务器。你的密钥。你的基础设施。**
@@ -14,7 +16,7 @@ macOS 13+ · Apple Silicon (ARM64) · 免费 · FSAL-1.0
 
 ![版本](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
 ![状态](https://img.shields.io/badge/status-pre--release-777777)
-![平台](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
+![平台](https://img.shields.io/badge/macOS%20ARM64%20%7C%20Windows%20x64-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
 > **v0.8.6 RC** — 支持 Apple Silicon (ARM64) 和 macOS 13 或更高版本。[变更与原生验收结果](CHANGELOG.md)。
@@ -144,7 +146,7 @@ Fernruf 专注于一种简单的组合：沿用现有 OpenSSH 基础设施、直
 
 ## 安装与开发
 
-macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 现可下载。APP 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。本次发行不提供 Intel Mac、Windows 和 Linux 安装包。
+macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 现可下载。APP 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。本次发行不提供 Intel Mac 和 Linux 安装包。
 
 **SFTP 文件覆盖：** 现有远程文件不得超过 32 MiB；在发布替换文件的过程中，该文件名会暂时不可用。通过保留的恢复日志和钥匙串密钥，可在发起传输的原始 Mac 上恢复中断的传输。有关前提条件和恢复方法，请参见 [SECURITY.md](SECURITY.md)。
 
@@ -193,6 +195,7 @@ node --test tests/*.test.mjs
 | 0.8.4 | 使用最新 SSH 配置记录、修复 FR-013、更安全的 SFTP 文件覆盖 | 已完成 |
 | 0.8.5 RC | SSH 文件事务式恢复、中断的 SFTP 传输恢复、安全性增强、FSAL-1.0、首个公开发布的 macOS ARM64 版本 | 已发布 |
 | **0.8.6 RC** | 提高 SFTP 重命名安全性、备份与同步可靠性、加强 App Lock、修复 SSH 进程生命周期问题、验证 macOS 打包 | **已发布** |
+| **0.8.6 RC · Windows** | Windows 11 x64，便携版 ZIP 和 NSIS 安装包；Windows 原生验收 | **已发布（预发行版）** |
 | 0.9 | macOS、Windows 和 Linux 跨平台支持，GitHub Actions | 进行中 |
 | 1.0 | 独立安全审计、稳定性完善及首个跨平台稳定发行版 | 已规划 |
 
