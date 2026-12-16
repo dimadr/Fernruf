@@ -7,21 +7,9 @@
 | macOS 13+ · ARM64 | [DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | [Описание](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/SHA256SUMS) |
 | Windows 11 · x64 | [Установщик EXE](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | [Описание](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) |
 
-Бесплатно · FSAL-1.0 · Pre-release
+Локальный SSH-клиент с мониторингом серверов, рабочими пространствами терминалов и двухпанельным SFTP. Использует существующую конфигурацию OpenSSH.
 
-<sub>macOS: подпись ad-hoc, без нотариализации. Windows: без цифровой подписи.</sub>
-
-**Ваши серверы. Ваши ключи. Ваша инфраструктура.**
-
-Легковесный локальный SSH-клиент и инструмент управления серверами для системных администраторов, разработчиков и пользователей собственной инфраструктуры.
-
-SSH-терминал, оперативный мониторинг серверов, история метрик и двухпанельный SFTP-файловый менеджер в одном настольном приложении. В основе — системный OpenSSH, а не проприетарный сервис подключения.
-
-[English](README.md) · [简体中文](README.zh-CN.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
-
-**Текущая версия — 0.8.6 RC.** Apple Silicon (ARM64), macOS 13 и новее. [Изменения и результаты нативной приёмки](CHANGELOG.md).
-
-## Интерфейс
+[English](README.md) · [简体中文](README.zh-CN.md) · [Документация](#возможности) · [Безопасность](SECURITY.md) · [Журнал изменений](CHANGELOG.md)
 
 ![Интерфейс Fernruf на macOS](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
 
@@ -126,6 +114,8 @@ Rust + Tauri 2 — настольное приложение и backend; SvelteK
 Строки интерфейса лежат в одном каталоге (`src/lib/i18n/messages.ts`). Сообщения бэкенда сопоставляются по точному тексту или шаблону. Общие компоненты Button и Dialog из shadcn-svelte используют семантические токены цвета. Диалоги отображаются внутри оболочки приложения. `TerminalArea` управляет разделением мониторинга и терминалов.
 
 ## Установка и сборка
+
+Windows 11 x64: используйте установщик NSIS или распакуйте Portable ZIP и запустите `Fernruf.exe`. Сборки Windows не подписаны. Исходники Windows находятся в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
 
 Для пакета macOS требуется macOS 13 или новее на Apple Silicon. DMG версии 0.8.6 RC доступен для скачивания. APP имеет ad-hoc подпись, не нотариализован; Gatekeeper может блокировать первый запуск. Сборки для Intel Mac и Linux в этом выпуске отсутствуют.
 
