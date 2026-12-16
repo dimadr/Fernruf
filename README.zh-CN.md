@@ -3,7 +3,7 @@
 **macOS：** [下载 DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)  
 **Windows：** [下载安装程序](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [发行说明与 SHA-256 校验值](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows)
 
-macOS 13+ · Apple Silicon (ARM64) · Windows 11 x64 · 免费 · FSAL-1.0
+macOS 13+ · Apple Silicon (ARM64) · Windows 10/11 x64 · 免费 · FSAL-1.0
 
 **你的服务器。你的密钥。你的基础设施。**
 
@@ -18,7 +18,7 @@ macOS 13+ · Apple Silicon (ARM64) · Windows 11 x64 · 免费 · FSAL-1.0
 ![平台](https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Windows%20x64-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.6 RC** — 支持 Apple Silicon 上的 macOS 13+ 和 Windows 11 x64。[变更与原生验收结果](CHANGELOG.md)。
+> **v0.8.6 RC** — 支持 Apple Silicon 上的 macOS 13+ 和 Windows 10/11 x64。[变更与原生验收结果](CHANGELOG.md)。
 
 ## 界面截图
 
@@ -147,7 +147,7 @@ Fernruf 专注于一种简单的组合：沿用现有 OpenSSH 基础设施、直
 
 macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。
 
-Windows 安装包要求 Windows 11 x64。可以使用 NSIS 安装程序，也可以解压便携版 ZIP 后运行 `Fernruf.exe`。两个 Windows 构建均未进行数字签名。Windows 源代码维护在 [`windows-foundation` 分支](https://github.com/dimadr/Fernruf/tree/windows-foundation)。本次发行不提供 Intel Mac 和 Linux 安装包。
+Windows 安装包要求 Windows 10/11 x64。可以使用 NSIS 安装程序，也可以解压便携版 ZIP 后运行 `Fernruf.exe`。两个 Windows 构建均未进行数字签名。Windows 源代码维护在 [`windows-foundation` 分支](https://github.com/dimadr/Fernruf/tree/windows-foundation)。本次发行不提供 Intel Mac 和 Linux 安装包。
 
 **SFTP 文件覆盖：** 现有远程文件不得超过 32 MiB；在发布替换文件的过程中，该文件名会暂时不可用。通过保留的恢复日志和钥匙串密钥，可在发起传输的原始 Mac 上恢复中断的传输。有关前提条件和恢复方法，请参见 [SECURITY.md](SECURITY.md)。
 
