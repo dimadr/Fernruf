@@ -3,7 +3,7 @@
 **macOS:** [Download DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) · [Release notes and SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)  
 **Windows:** [Download installer](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [Release notes and SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows)
 
-macOS 13+ · Apple Silicon (ARM64) · Windows 11 x64 · Free · FSAL-1.0
+macOS 13+ · Apple Silicon (ARM64) · Windows 10/11 x64 · Free · FSAL-1.0
 
 **Your servers. Your keys. Your infrastructure.**
 
@@ -18,7 +18,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Windows%20x64-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.6 RC** — macOS 13+ on Apple Silicon and Windows 11 x64. [Changes and native acceptance results](CHANGELOG.md).
+> **v0.8.6 RC** — macOS 13+ on Apple Silicon and Windows 10/11 x64. [Changes and native acceptance results](CHANGELOG.md).
 
 ## Screenshot
 
@@ -147,7 +147,7 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.6 RC DMG is ad-hoc signed, not notarized, and Gatekeeper may block its first launch.
 
-The Windows package requires Windows 11 x64. Use the NSIS installer or extract the portable ZIP and run `Fernruf.exe`. Both Windows artifacts are unsigned. Windows sources are maintained in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation). Intel Mac and Linux packages are not provided in this release.
+The Windows package requires Windows 10/11 x64. Use the NSIS installer or extract the portable ZIP and run `Fernruf.exe`. Both Windows artifacts are unsigned. Windows sources are maintained in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation). Intel Mac and Linux packages are not provided in this release.
 
 **SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
 
