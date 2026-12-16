@@ -1,10 +1,15 @@
 # Fernruf
 
-**[Скачать Fernruf 0.8.6 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg)** · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)
+## Скачать · 0.8.6 RC
 
-**Windows 11 x64 · 0.8.6 RC:** [Установщик NSIS](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) · [Контрольные суммы SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) · [Описание релиза](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows). Сборки не подписаны; Windows может показать предупреждение SmartScreen.
+| Платформа | Скачать | Описание релиза |
+| --- | --- | --- |
+| macOS 13+ · ARM64 | [DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | [Описание](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/SHA256SUMS) |
+| Windows 11 · x64 | [Установщик EXE](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | [Описание](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) |
 
-macOS 13+ · Apple Silicon (ARM64) · Бесплатно · FSAL-1.0
+Бесплатно · FSAL-1.0 · Pre-release
+
+<sub>macOS: подпись ad-hoc, без нотариализации. Windows: без цифровой подписи.</sub>
 
 **Ваши серверы. Ваши ключи. Ваша инфраструктура.**
 
