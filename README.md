@@ -7,26 +7,9 @@
 | macOS 13+ · ARM64 | [DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | [Notes](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/SHA256SUMS) |
 | Windows 11 · x64 | [Installer EXE](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | [Notes](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) |
 
-Free · FSAL-1.0 · Pre-release
+A local-first SSH client with server monitoring, terminal workspaces and dual-pane SFTP. Uses your existing OpenSSH configuration.
 
-<sub>macOS: ad-hoc signed, not notarized. Windows: unsigned.</sub>
-
-**Your servers. Your keys. Your infrastructure.**
-
-A lightweight, local-first SSH client and server management application for system administrators, developers and self-hosting enthusiasts.
-
-SSH terminals, live server metrics, historical charts and a dual-pane SFTP file manager in a single desktop application. Built around system OpenSSH, not a proprietary connection service.
-
-[Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
-
-![Version](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
-![Status](https://img.shields.io/badge/status-pre--release-777777)
-![Platform](https://img.shields.io/badge/macOS%20ARM64%20%7C%20Windows%20x64-555555)
-![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
-
-> **v0.8.6 RC** — Apple Silicon (ARM64), macOS 13 or later. [Changes and native acceptance results](CHANGELOG.md).
-
-## Screenshot
+[Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Documentation](#features) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ![Fernruf dashboard on macOS](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
 
@@ -150,6 +133,8 @@ Competitor descriptions are based on their linked official documentation as of 2
 - RustCrypto — authenticated synchronization containers.
 
 ## Installation and development
+
+Windows 11 x64: use the NSIS installer or extract the portable ZIP and run `Fernruf.exe`. Windows builds are unsigned. The Windows source is on [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
 
 The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.6 RC DMG is available for download. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac and Linux packages are not provided in this release.
 
