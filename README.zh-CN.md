@@ -7,26 +7,9 @@
 | macOS 13+ · ARM64 | [DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | [说明](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/SHA256SUMS) |
 | Windows 11 · x64 | [安装包 EXE](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | [说明](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/SHA256SUMS.release) |
 
-免费 · FSAL-1.0 · 预发行版
+本地优先的 SSH 客户端，集成服务器监控、终端工作区和双面板 SFTP，沿用现有的 OpenSSH 配置。
 
-<sub>macOS：ad-hoc 签名，未经公证。Windows：未经代码签名。</sub>
-
-**你的服务器。你的密钥。你的基础设施。**
-
-面向系统管理员、开发者和自托管爱好者的轻量级、本地优先 SSH 客户端与服务器管理应用。
-
-在一个桌面应用中集成 SSH 终端、实时服务器指标、历史图表和双面板 SFTP 文件管理器。基于系统 OpenSSH，而非专有连接服务。
-
-[English](README.md) · [Русский](README.ru.md) · [安全性](SECURITY.md) · [加密同步](SYNC.md) · [更新日志](CHANGELOG.md) · [发行版本](https://github.com/dimadr/Fernruf/releases)
-
-![版本](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
-![状态](https://img.shields.io/badge/status-pre--release-777777)
-![平台](https://img.shields.io/badge/macOS%20ARM64%20%7C%20Windows%20x64-555555)
-![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
-
-> **v0.8.6 RC** — 支持 Apple Silicon (ARM64) 和 macOS 13 或更高版本。[变更与原生验收结果](CHANGELOG.md)。
-
-## 界面截图
+[English](README.md) · [Русский](README.ru.md) · [文档](#功能) · [安全性](SECURITY.md) · [更新日志](CHANGELOG.md)
 
 ![macOS 上的 Fernruf 仪表板](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
 
@@ -150,6 +133,8 @@ Fernruf 专注于一种简单的组合：沿用现有 OpenSSH 基础设施、直
 - RustCrypto — 采用认证加密的同步容器。
 
 ## 安装与开发
+
+Windows 11 x64：运行 NSIS 安装包，或解压便携版 ZIP 后启动 `Fernruf.exe`。Windows 构建未经代码签名。Windows 源码位于 [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation) 分支。
 
 macOS 安装包要求 Apple Silicon 芯片和 macOS 13 或更高版本。v0.8.6 RC DMG 现可下载。APP 使用临时签名 (ad-hoc)，未经过 Apple 公证 (notarization)，首次启动时可能被 Gatekeeper 阻止。本次发行不提供 Intel Mac 和 Linux 安装包。
 
