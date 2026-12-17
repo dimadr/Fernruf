@@ -92,7 +92,7 @@ fn check_pending_restore(app: &tauri::AppHandle) {
         Ok(())
     });
     if let Err(message) = result {
-        app.dialog().message(message).title("Fernruf — Restore").show(|_| {});
+        app.dialog().message(message).title("Fernruf").show(|_| {});
     }
 }
 
