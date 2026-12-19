@@ -6,22 +6,31 @@ A lightweight, local-first SSH client and server management application for syst
 
 [Русский](README.ru.md) · [Deutsch](README.de.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Sync Spec](SYNC.md) · [Changelog](CHANGELOG.md) · [Website](https://dimadr.github.io/fernruf-site/)
 
-SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file manager in a single desktop application. Built around system **OpenSSH**, not a proprietary connection service.
+SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file manager in a single desktop application. Built around system **OpenSSH**, not a proprietary connection service. All core features are identical across **macOS**, **Windows**, and **Linux**.
 
 ## Downloads
 
-| Platform | Package | Requirements | Checksums & Notes |
+| Platform | Package | Requirements | How to use & Checksums |
 | --- | --- | --- | --- |
-| **macOS** | [Download DMG](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
-| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
-| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
+| **macOS** | [Fernruf_0.9.0_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | Open the image and drag Fernruf to Applications · [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
+| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) · [Standalone (`Fernruf.exe`)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf.exe) | Windows 10/11 · x64 | Run the NSIS installer, extract the portable ZIP, or run `Fernruf.exe` · [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
+| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) | Debian 13 / Ubuntu 26.04 · x86-64 | `chmod +x` + run AppImage, or `sudo apt install ./Fernruf_0.9.0_amd64.deb` · [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
 
 > [!NOTE]
-> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
+> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS).
+> Fernruf uses system OpenSSH. The macOS app is ad-hoc signed and not notarized by Apple; Windows binaries are unsigned. **Linux testing note:** App Lock behaviour across suspend and resume still needs verification on physical x86-64 hardware.
+
+### Verify your download
+
+Download [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS) and compare the entry for your file with the local SHA-256 digest (run from the download directory and substitute your filename if needed):
+
+- **macOS:** `shasum -a 256 Fernruf_0.9.0_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.0_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.0_amd64.AppImage`
 
 ## Screenshot
 
-![Fernruf dashboard on macOS](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+![Fernruf dashboard (screenshot on macOS; identical interface and features on macOS, Windows, and Linux)](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
 
 ## Table of Contents
 
@@ -63,7 +72,7 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 | **Window** | Start size fits four server cards (2×2); the user's window size is restored between launches and capped to the screen work area with scaling applied. |
 | **Synchronization** | Optional encrypted SFTP synchronization of host aliases, group metadata, and selected settings; conflict handling and explicit deletion records. |
 | **Backup** | Explicit encrypted `.fernbackup` export and import of profiles, settings, and workspace layouts, with preview and support for restoring SSH configuration and keys from earlier archives. |
-| **App Lock** | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake, and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state. |
+| **App Lock** | Optional six-digit PIN across all platforms (plus Touch ID on macOS); automatic lock at startup, on OS screen lock or sleep/wake, and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L` / `Ctrl+L`; escalating delays after failed attempts; backend-enforced lock state. |
 | **Appearance** | Light and dark themes, Russian, English, German, and Simplified Chinese interface, and a custom interface color with readable text contrast and reset to defaults. |
 | **New SSH host** | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, existing key, new Ed25519 key from system `ssh-keygen`, or password authentication; config preview, backup before appending, and connection test. |
 | **Work area** | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, remembered between launches; maximize, restore, and collapse. |
@@ -74,7 +83,9 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 
 ### v0.9.0
 
-Linux desktop packages for Debian 13 and Ubuntu 26.04, with German interface updates across all three platforms. Select **Deutsch** in Settings. Fernruf remembers the choice on this device.
+- **Cross-platform parity.** Brings **macOS**, **Windows**, and **Linux** to the same `0.9.0` release number with the same core feature set across all three operating systems.
+- **Linux desktop packages.** Official `AppImage` and `.deb` packages for Debian 13 and Ubuntu 26.04 (x86-64), with theme-matched controls, distinct destructive actions, and localized SSH recovery startup warnings (SSH stays blocked while recovery is pending).
+- **German interface.** German translations aligned across macOS, Windows, and Linux with platform-specific prompts (macOS Keychain, Windows Credential Manager). Select **Deutsch** in Settings; Fernruf remembers your choice on this device.
 
 ### v0.8.6 RC
 
@@ -113,7 +124,7 @@ Fernruf uses the system OpenSSH executable and its trust model. Connection param
 - **Encrypted synchronization:** Disabled by default. Uses **Argon2id** for key derivation and **XChaCha20-Poly1305** authenticated encryption over user-owned SFTP storage. The server stores an encrypted settings container and can observe metadata such as file size and update times.
 - **Sync exclusions:** SSH private keys, public keys, passwords, key passphrases, SSH configuration, `known_hosts`, terminal contents, and monitoring history are excluded from automatic synchronization.
 - **Backups:** Encrypted `.fernbackup` archives hold profiles, settings, and workspace layouts. Earlier archives can restore SSH configuration and keys with preview, overwrite confirmation, staged writes, a restore journal, and rollback. Import and export use native file dialogs and remember the last directory.
-- **App Lock:** Optional and stored locally on macOS. Keychain holds a random salt and Argon2id verifier (never the PIN); Touch ID uses macOS `LocalAuthentication`. The Rust backend owns the lock state and rejects sensitive commands while locked, clearing cached secrets and terminal buffers and terminating terminal processes and port forwards while leaving active SFTP transfers running. To reset a forgotten PIN, remove `com.dimadr.sshmanager.applock` in Keychain Access.
+- **App Lock:** Optional and stored locally in the operating system's credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service). Holds a random salt and Argon2id verifier (never the PIN); Touch ID on macOS uses `LocalAuthentication`. The Rust backend owns the lock state and rejects sensitive commands while locked, clearing cached secrets and terminal buffers and terminating terminal processes and port forwards while leaving active SFTP transfers running. To reset a forgotten PIN, remove the `com.dimadr.sshmanager.applock` entry from your system credential store (e.g., Keychain Access on macOS).
 
 > [!IMPORTANT]
 > Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. Local databases are not encrypted by the sync passphrase.
@@ -157,9 +168,11 @@ Public positioning summary based on linked official documentation as of `2026-12
 
 ### Platform Notes
 
-- **macOS:** Requires macOS 13+ on Apple Silicon. The v0.9.0 DMG is ad-hoc signed, not notarized; Gatekeeper may block first launch.
-- **Windows:** Requires Windows 10/11 x64. Use the NSIS installer or extract the portable ZIP and run `Fernruf.exe`. Both artifacts are unsigned. Windows sources live in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
+All three platforms provide the same core Fernruf features and use the system OpenSSH client:
+
+- **macOS:** Requires macOS 13+ on Apple Silicon (ARM64). Open `Fernruf_0.9.0_aarch64.dmg` and drag Fernruf to Applications. The DMG is ad-hoc signed, not notarized by Apple; Gatekeeper may warn on first launch.
+- **Windows:** Requires Windows 10/11 x64. Use the NSIS installer (`Fernruf_0.9.0_x64-setup.exe`), extract the portable ZIP (`Fernruf_0.9.0_x64-portable.zip`), or run standalone `Fernruf.exe` (the same executable as in the ZIP). Windows binaries are unsigned; SmartScreen may warn on first launch. Windows sources live in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation).
+- **Linux:** Targets Debian 13 / Ubuntu 26.04 (x86-64). Install `Fernruf_0.9.0_amd64.deb` via `sudo apt install ./Fernruf_0.9.0_amd64.deb`, or run `chmod +x Fernruf_0.9.0_amd64.AppImage && ./Fernruf_0.9.0_amd64.AppImage`. App Lock behaviour across suspend and resume still needs verification on physical x86-64 hardware. Linux sources live in the [`linux-port` branch](https://github.com/dimadr/Fernruf/tree/linux-port).
 
 > [!WARNING]
 > **SFTP replacement limit:** The existing remote file must be no larger than `32 MiB`, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for details.
@@ -208,8 +221,8 @@ node --test tests/*.test.mjs
 | `0.8.3` | Password auth through system OpenSSH, SSH error classification dialog, brand icon | Completed |
 | `0.8.4` | Current SSH profile resolution, FR-013 fix, safer SFTP file replacement | Completed |
 | `0.8.5 RC` | Transactional SSH file restore, SFTP recovery, FSAL-1.0, first public macOS ARM64 release | Published |
-| **`0.8.6 RC`** | SFTP rename safety, backup/sync reliability, App Lock & SSH lifecycle fixes (macOS ARM64, Windows x64) | **Published** |
-| **`0.9.0`** | macOS · Windows · Linux · Deutsch | **Released** |
+| **`0.8.6 RC`** | SFTP rename safety, backup/sync reliability, App Lock & SSH lifecycle fixes (macOS ARM64, Windows x64) | Published |
+| **`0.9.0`** | **macOS · Windows · Linux · Deutsch** (cross-platform feature & release parity) | **Released** |
 | `1.0` | Independent security audit, stabilization, and first stable cross-platform release | Planned |
 
 ## Support and Feedback
