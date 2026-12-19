@@ -8,12 +8,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.5-477a68)
-![Status](https://img.shields.io/badge/status-pre--release-777777)
-![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
+![Version](https://img.shields.io/badge/version-0.9.0-477a68)
+![Status](https://img.shields.io/badge/status-Release-777777)
+![Platform](https://img.shields.io/badge/Windows-x64-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.5** — Apple Silicon (ARM64), macOS 13 or later. The macOS build has passed targeted regression checks and artifact verification. Public download is pending. Windows and Linux are planned.
+**Fernruf 0.9.0 Release · Windows x64** — Select **Deutsch** in Settings. Fernruf remembers the choice on this computer.
 
 ## Why Fernruf?
 
@@ -42,7 +42,7 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 | Window | Start size fits four server cards (2×2); the user's window size is restored between launches and capped to the screen work area with scaling applied |
 | Synchronization | Optional encrypted SFTP synchronization of host aliases, group metadata and selected settings; conflict handling and explicit deletion records |
 | Backup | Explicit encrypted `.fernbackup` export and import of profiles, settings and workspace layouts, with preview and support for restoring SSH configuration and keys from earlier archives |
-| App Lock | Optional six-digit PIN and Touch ID; automatic lock at startup, after macOS screen lock, on sleep/wake and after 1–30 minutes of inactivity; manual lock from the sidebar or `Cmd+L`; escalating delays after failed attempts; backend-enforced lock state |
+| App Lock | Optional six-digit PIN, automatic session locking and manual lock with Ctrl+Shift+L |
 | Appearance | Light and dark themes, Russian, English, German and Simplified Chinese interface, and a custom interface colour with readable text contrast and reset to defaults |
 | New SSH host | Dialog for a new `~/.ssh/config` entry: alias, hostname, user, port, SSH agent, an existing key, a new Ed25519 key from the system `ssh-keygen` or password authentication; config preview, backup before appending and a connection test |
 | Work area | The terminal fills the work area while monitoring is hidden; with active monitoring a splitter sets the proportion, which is remembered between launches; maximize, restore and collapse |
@@ -88,9 +88,9 @@ An encrypted `.fernbackup` holds profiles, settings and workspace layouts. Apply
 
 Synchronization is disabled by default. Choose a configured SSH alias for the SFTP destination. OpenSSH supplies the address, port and user on each connection. Disabling it does not remove local SSH, monitoring or SFTP functionality. Local databases are not encrypted by the sync passphrase.
 
-App Lock is optional and stored only on this Mac. The Keychain holds a random salt and an Argon2id verifier, never the PIN itself; Touch ID is evaluated through macOS LocalAuthentication. The Rust backend owns the lock state and rejects sensitive commands while locked, including terminal input, new SFTP operations, key unlocking, synchronization and backup. Locking clears cached synchronization and backup secrets, clears terminal buffers, and stops Fernruf’s terminal processes and their SSH port forwards. Workspaces and layouts remain available for manual terminal launch after unlocking. SFTP transfers already in progress continue. If Keychain cannot be read, App Lock stays locked and offers a retry. The PIN verifier is excluded from synchronization and from `.fernbackup` archives. A forgotten PIN cannot be recovered from the application; remove the `com.dimadr.sshmanager.applock` item in Keychain Access to disable the lock.
+App Lock uses Windows Credential Manager. The Rust backend blocks sensitive actions while locked. Ctrl+Shift+L locks Fernruf and Ctrl+L remains available to the terminal.
 
-Read the full [security model](SECURITY.md) and [synchronization specification](SYNC.md) before enabling synchronization. Keep independent backups. Targeted regression checks have passed; full regression and cross-version macOS testing have not been completed.
+See [Windows OpenSSH](docs/windows/openssh.md), [Security](SECURITY.md) and [Sync](SYNC.md). Keep independent backups.
 
 ## How Fernruf fits among SSH tools
 
@@ -131,11 +131,11 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.5 DMG has been built and verified; public distribution is pending. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
+Choose `Fernruf_0.9.0_x64-setup.exe` for installation or extract `Fernruf_0.9.0_x64-portable.zip` and run `Fernruf.exe`. Check the package against `SHA256SUMS`.
 
-**SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
+Both formats use Windows OpenSSH. See the [Windows instructions](docs/windows/openssh.md).
 
-To build from source, install Rust, Node.js/npm, OpenSSH and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). On macOS, install the Xcode command-line tools. Use an account with repository access while the project is private.
+Building requires Rust, Node.js/npm and the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ~~~sh
 git clone https://github.com/dimadr/Fernruf.git
@@ -144,14 +144,11 @@ npm ci
 npm run tauri dev
 ~~~
 
-Build and verify a macOS disk image:
+Build the Windows installer with the x64 MSVC toolchain.
 
 ~~~sh
-npm run tauri build -- --bundles app
-npm run package:macos
+npm run tauri build -- --bundles nsis -- --locked
 ~~~
-
-The packaging script signs the APP with the configured identity or an ad-hoc signature. It checks the APP signature before packaging and after mounting, and checks the disk image with `hdiutil verify`.
 
 Check the frontend and backend:
 
@@ -177,7 +174,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.8.0 | Workspaces with up to four terminal windows, open sessions listed in the sidebar and moved between workspaces by drag-and-drop | Completed |
 | 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
 | 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Pending acceptance |
-| 0.9 | macOS and Linux packages; GitHub Actions | Planned |
+| **0.9.0 Release** | macOS, Windows, Linux | German interface |
 | 1.0 | Final independent security audit and release readiness | Planned |
 
 Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.

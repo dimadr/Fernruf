@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0 Release · 2026-12-19 (UTC+3)
+
+- Completed German interface labels and adapted SSH host verification, PIN and Credential Manager messages for Windows.
+- Aligned the Windows x64 version with macOS and Linux.
+
 ## 0.8.5 · 2026-12-11
 
 - Added recovery for interrupted SSH restores and SFTP uploads. SFTP maintains the destination inode and its access controls. During replacement the destination name is temporarily unavailable.
