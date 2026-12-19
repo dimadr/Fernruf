@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.6 RC · 2026-12-12
+
+- SFTP now checks the identity of the destination before replacing it during a rename on supported OpenSSH servers. Interrupted transfers retain recovery information.
+- Backup distinguishes committed imports from pending cleanup and reports unconfirmed writes. Changing the archive clears the preview, selected files and overwrite approvals.
+- Sync separates recovery records by effective SSH destination and invalidates stale passphrase operations.
+- Updated App Lock, SSH confirmation handling and child process cleanup. Exited terminals release their session slots.
+- macOS packaging checks the APP against its build receipt and source files.
+
+### Native acceptance completed · 2026-12-12
+
+- AST-01 — PASS: main and secondary WebView IPC access restrictions and App Lock.
+- AST-10 — PASS: manual input, trusted system paste, native file picker, stale token rejection, consent reset and retry without a second panel import call.
+- R-02 — PASS: WebView reload, TOFU token revocation and exit with an active SSH key generator via AppHandle.exit; process reaped without publishing generated files.
+
+All 16 Astra findings are closed according to the completed acceptance. Native tests used an isolated test APP on macOS 27.3 with the unchanged product code at `f1acc1591959c3bf5d6a94e5d972593a993fdaa6`. Only the test harness changed after packaging. The maintainer confirmed the published DMG matches the local build SHA-256; no rebuild or asset replacement is required. The release remains an RC. Native acceptance does not constitute a full regression run on every supported macOS version.
+
 ## 0.8.5 · 2026-12-11
 
 - Added recovery for interrupted SSH restores and SFTP uploads. SFTP maintains the destination inode and its access controls. During replacement the destination name is temporarily unavailable.

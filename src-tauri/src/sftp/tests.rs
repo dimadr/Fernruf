@@ -532,3 +532,288 @@ fn cancel_during_destination_write_rolls_back() {
         Ok(())
     });
 }
+
+pub(super) fn cut(point: &str) {
+    if std::env::var("ASTRA_CUT").as_deref() == Ok(point) {
+        unsafe {
+            nix::libc::raise(nix::libc::SIGKILL);
+        }
+        panic!("signal failed");
+    }
+}
+
+fn child_case(test: &str, tmp: &Temp, stage: &str, killed: bool) {
+    use std::os::unix::process::ExitStatusExt;
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("sftp::tests::{test}"),
+            "--test-threads=1",
+        ])
+        .env("ASTRA_CHILD", &tmp.0)
+        .env("ASTRA_CUT", stage)
+        .env("ASTRA_KEY_DIR", tmp.0.join("keys"))
+        .output()
+        .unwrap();
+    assert!(
+        if killed {
+            run.status.signal() == Some(nix::libc::SIGKILL)
+        } else {
+            run.status.success()
+        },
+        "{test} {stage} status {} {}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+fn child_transfer(root: &Path, side: Side) {
+    check(async {
+        let a = root.join("source");
+        let b = root.join("dest");
+        let mut h = Harness::new(true, false);
+        h.job.data_dir = root.into();
+        let stage = std::env::var("ASTRA_CUT").unwrap();
+        if stage == "recover" {
+            let other = if side == Side::Local {
+                Side::Remote
+            } else {
+                Side::Local
+            };
+            h.run(request(other, b.to_str().unwrap(), Action::List))
+                .await?;
+        } else {
+            if stage == "rmdir-reply" {
+                crate::astra_fault::arm("rmdir-reply");
+            }
+            if stage == "forget" {
+                crate::astra_fault::arm("forget");
+            }
+            let result = h
+                .run(copy(side, a.to_str().unwrap(), b.to_str().unwrap(), "item"))
+                .await;
+            assert!(result.is_err(), "expected injected failure");
+        }
+        Ok(())
+    });
+}
+fn prepare() -> Temp {
+    let tmp = Temp::new();
+    fs::write(Path::new(&tmp.dir("source")).join("item"), b"new").unwrap();
+    fs::write(Path::new(&tmp.dir("dest")).join("item"), b"old").unwrap();
+    tmp.dir("keys");
+    tmp
+}
+#[test]
+#[cfg(target_os = "macos")]
+fn astra_download_crash() {
+    if let Some(root) = std::env::var_os("ASTRA_CHILD") {
+        return child_transfer(Path::new(&root), Side::Remote);
+    }
+    for point in [
+        "before-incoming",
+        "after-incoming",
+        "before-original",
+        "after-original",
+        "before-publish",
+        "after-publish",
+        "before-undo",
+        "after-undo",
+        "conflict",
+    ] {
+        let tmp = prepare();
+        let target = tmp.0.join("dest/item");
+        let conflict = point == "conflict";
+        child_case(
+            "astra_download_crash",
+            &tmp,
+            if conflict { "after-original" } else { point },
+            true,
+        );
+        if conflict {
+            fs::write(&target, b"third").unwrap();
+        }
+        child_case("astra_download_crash", &tmp, "recover", false);
+        if conflict {
+            assert_eq!(fs::read(&target).unwrap(), b"third");
+            fs::rename(&target, tmp.0.join("third")).unwrap();
+            child_case("astra_download_crash", &tmp, "recover", false);
+            assert_eq!(fs::read(tmp.0.join("third")).unwrap(), b"third");
+        }
+        assert_eq!(
+            fs::read(target).unwrap(),
+            if point == "after-publish" {
+                b"new"
+            } else {
+                b"old"
+            },
+            "{point}"
+        );
+    }
+}
+#[test]
+fn astra_upload_finish() {
+    if let Some(root) = std::env::var_os("ASTRA_CHILD") {
+        return child_transfer(Path::new(&root), Side::Local);
+    }
+    for point in ["rmdir-reply", "remote-clean", "forget"] {
+        let tmp = prepare();
+        let target = tmp.0.join("dest/item");
+        child_case("astra_upload_finish", &tmp, point, point == "remote-clean");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let keys = || fs::read_dir(tmp.0.join("keys")).unwrap().count();
+        assert_eq!(keys(), 1);
+        if point == "rmdir-reply" {
+            fs::write(&target, b"xxx").unwrap();
+            child_case("astra_upload_finish", &tmp, "recover", false);
+            assert_eq!(keys(), 1);
+            fs::write(&target, b"new").unwrap();
+        }
+        child_case("astra_upload_finish", &tmp, "recover", false);
+        child_case("astra_upload_finish", &tmp, "recover", false);
+        assert_eq!(keys(), 0, "{point}");
+        assert_eq!(
+            fs::read_dir(tmp.0.join("sftp-recovery")).unwrap().count(),
+            0
+        );
+    }
+}
+#[test]
+fn astra_rename_identity() {
+    check(async {
+        for side in [Side::Local, Side::Remote] {
+            let tmp = Temp::new();
+            let root = tmp.dir("rename");
+            let dir = Path::new(&root);
+            let request_rename = || {
+                request(
+                    side,
+                    &root,
+                    Action::Rename {
+                        name: "a".into(),
+                        to: "b".into(),
+                    },
+                )
+            };
+            fs::write(dir.join("a"), b"normal")?;
+            Harness::new(true, false).run(request_rename()).await?;
+            assert_eq!(fs::read(dir.join("b"))?, b"normal");
+            fs::write(dir.join("a"), b"source")?;
+            let mut h = Harness::new(true, false);
+            let notify = h.job.notify;
+            let path = dir.to_owned();
+            h.job.notify = Box::new(move |u| {
+                if matches!(u, Update::Overwrite { .. }) {
+                    let res = std::process::Command::new("/bin/sh")
+                        .current_dir(&path)
+                        .args(["-c", "mv b saved && printf racing >b"])
+                        .status()?;
+                    assert!(res.success());
+                }
+                notify(u)
+            });
+            assert!(h.run(request_rename()).await.is_err());
+            assert_eq!(fs::read(dir.join("b"))?, b"racing");
+            assert_eq!(fs::read(dir.join("saved"))?, b"normal");
+            assert_eq!(fs::read(dir.join("a"))?, b"source");
+            let mut denied = Harness::new(false, false);
+            assert!(denied.run(request_rename()).await.is_err());
+            assert_eq!(fs::read(dir.join("a"))?, b"source");
+            assert_eq!(fs::read(dir.join("b"))?, b"racing");
+            let mut accepted = Harness::new(true, false);
+            accepted.run(request_rename()).await?;
+            assert_eq!(accepted.prompts.load(Ordering::Relaxed),1);
+            assert_eq!(fs::read(dir.join("b"))?, b"source");
+            assert!(!dir.join("a").exists());
+            assert_eq!(fs::read_dir(dir)?.count(),2);
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn astra_remote_same_bytes_new_inode() {
+    check(async {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = Temp::new();
+        let root = tmp.dir("equal");
+        let dir = Path::new(&root);
+        fs::write(dir.join("a"), b"first")?;
+        fs::write(dir.join("b"), b"other")?;
+        let original = fs::metadata(dir.join("b"))?.ino();
+        let mut h = Harness::new(true, false);
+        let notify = h.job.notify;
+        let path = dir.to_owned();
+        h.job.notify = Box::new(move |u| {
+            if matches!(u, Update::Overwrite { .. }) {
+                let r = std::process::Command::new("/bin/sh")
+                    .current_dir(&path)
+                    .args(["-c", "mv b saved && cp -p saved b"])
+                    .status()?;
+                assert!(r.success());
+            }
+            notify(u)
+        });
+        let result = h
+            .run(request(
+                Side::Remote,
+                &root,
+                Action::Rename {
+                    name: "a".into(),
+                    to: "b".into(),
+                },
+            ))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(h.prompts.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::metadata(dir.join("saved"))?.ino(), original);
+        assert_ne!(fs::metadata(dir.join("b"))?.ino(), original);
+        assert_eq!(fs::read(dir.join("a"))?, b"first");
+        assert_eq!(fs::read(dir.join("b"))?, b"other");
+        assert_eq!(fs::read_dir(dir)?.count(), 3);
+        Ok(())
+    });
+}
+
+#[test]
+fn astra_remote_exclusive_publication() {
+    check(async {
+        let temp = Temp::new();
+        let root = temp.dir("race");
+        let dir = Path::new(&root);
+        fs::write(dir.join("a"), b"source")?;
+        fs::write(dir.join("b"), b"previous")?;
+        let dest = dir.join("b");
+        rename::BEFORE_PUBLISH.set(Some(Box::new(move || {
+            let r = std::process::Command::new("/bin/sh")
+                .args(["-c", "set -C; printf newcomer > \"$1\"", "fixture"])
+                .arg(&dest)
+                .status()
+                .unwrap();
+            assert!(r.success());
+        })));
+        let mut h = Harness::new(true, false);
+        let err = h
+            .run(request(
+                Side::Remote,
+                &root,
+                Action::Rename {
+                    name: "a".into(),
+                    to: "b".into(),
+                },
+            ))
+            .await;
+        assert!(err.is_err());
+        assert_eq!(fs::read(dir.join("b"))?, b"newcomer");
+        assert_eq!(fs::read(dir.join("a"))?, b"source");
+        let slot = fs::read_dir(dir)?
+            .filter_map(|x| x.ok())
+            .find(|x| {
+                x.file_name()
+                    .to_string_lossy()
+                    .starts_with(".fernruf-rename-")
+            })
+            .unwrap();
+        assert_eq!(fs::read(slot.path().join("b"))?, b"previous");
+        Ok(())
+    });
+}

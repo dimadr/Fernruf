@@ -65,6 +65,7 @@ pub struct TestResult {
 type Secret = Arc<Zeroizing<String>>;
 #[derive(Clone, PartialEq, Eq)]
 struct Endpoint {
+    hostname: String,
     port: u16,
     user: String,
     // Scope the in-memory passphrase to the effective OpenSSH route as well as the alias.
@@ -79,6 +80,7 @@ async fn endpoint(alias: &str) -> Result<Endpoint, String> {
     let text = std::str::from_utf8(&result.stdout).map_err(|e| e.to_string())?;
     let field = |key| text.lines().find_map(|line| line.strip_prefix(key));
     Ok(Endpoint {
+        hostname: field("hostname ").filter(|s| !s.is_empty()).ok_or("Нет имени SSH-сервера")?.to_ascii_lowercase(),
         port: field("port ").and_then(|v| v.parse().ok()).ok_or("Укажите корректный порт")?,
         user: field("user ").ok_or("Укажите Username")?.to_owned(),
         route: model::stable_id("ssh-config", text),
@@ -271,6 +273,21 @@ fn status(data: &LocalData, passphrase_cached: bool) -> SyncStatus {
     }
 }
 
+fn intent_key(config: &SyncConfig, endpoint: &Endpoint) -> Result<String, String> {
+    let identity = serde_json::to_string(&(
+        &config.host,
+        &endpoint.hostname,
+        endpoint.port,
+        &endpoint.user,
+        &config.remote_path,
+    ))
+    .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "sync.lock.v2.{}",
+        model::stable_id("target", &identity)
+    ))
+}
+
 async fn execute(
     store: &Store,
     remote: &mut Transport,
@@ -297,7 +314,15 @@ async fn execute(
         &path,
     ))
     .map_err(|e| e.to_string())?;
-    let intent = format!("sync.lock.{}", model::stable_id("target", &target));
+    let legacy = format!("sync.lock.{}", model::stable_id("target", &target));
+    if let Some(old) = store.lock_intent(legacy.clone()).await? {
+        // Old keys lack HostName. Absence on this server proves nothing about the old target.
+        if network(stop, remote.owns_recovery(&path, &old)).await? {
+            network(stop, remote.recover_lock(&path, &old)).await?;
+            store.set_lock_intent(legacy, None).await?;
+        }
+    }
+    let intent = intent_key(&data.config, endpoint)?;
     if let Some(old) = store.lock_intent(intent.clone()).await? {
         network(stop, remote.recover_lock(&path, &old)).await?;
     }
@@ -311,6 +336,8 @@ async fn execute(
     network(stop, remote.acquire_lock(&path, &token, LOCK_WAIT)).await?;
     let result = run(store, remote, data, passphrases, now, &path, &token, stop).await;
     release(remote.release_lock(&path, &token)).await?;
+    #[cfg(test)]
+    crate::astra_fault::check("intent").map_err(|e| e.to_string())?;
     store.set_lock_intent(intent, None).await?;
     current(stop)?;
     result
@@ -522,6 +549,21 @@ pub async fn sync_test_connection(
     })
 }
 
+struct Admission {
+    generation: u64,
+    stop: tokio::sync::watch::Receiver<()>,
+}
+impl Service {
+    fn admit(&self, lock: &crate::applock::AppLock) -> Result<Admission, String> {
+        lock.with_unlocked(|| {
+            Ok(Admission {
+                stop: self.document()?,
+                generation: self.secrets.lock().unwrap().generation,
+            })
+        })
+    }
+}
+
 #[tauri::command]
 pub async fn sync_now(
     app: tauri::AppHandle,
@@ -533,8 +575,7 @@ pub async fn sync_now(
     state_token: Option<String>,
     lock: State<'_, crate::applock::AppLock>,
 ) -> Result<SyncOutcome, String> {
-    lock.guard(std::time::Instant::now())?;
-    let stop = service.document()?;
+    let admission = service.admit(&lock)?;
     // The operation owns its permit, transport, and release even if the IPC
     // receiver is destroyed. Shutdown waits for that permit or relies on intent.
     tauri::async_runtime::spawn(async move {
@@ -547,7 +588,9 @@ pub async fn sync_now(
             new_passphrase.map(Zeroizing::new),
             config,
             state_token,
-            stop,
+            admission,
+            #[cfg(test)]
+            None,
         )
         .await
     })
@@ -562,18 +605,26 @@ async fn sync_now_in(
     replacement: Option<Zeroizing<String>>,
     config: SyncConfig,
     state_token: Option<String>,
-    mut stop: tokio::sync::watch::Receiver<()>,
+    admission: Admission,
+    #[cfg(test)] adapter: Option<(Endpoint, Transport)>,
 ) -> Result<SyncOutcome, String> {
+    let mut stop = admission.stop;
     current(&stop)?;
     let _operation = service.operation()?;
     let store = service.store()?;
-    let generation = service.secrets.lock().unwrap().generation;
+    let generation = admission.generation;
     let data = store.load().await?;
     check_view(&data, &config, &state_token)?;
     if !data.config.enabled {
         return Err("Синхронизация отключена".into());
     }
+    #[cfg(not(test))]
     let route = network(&mut stop, endpoint(&config.host)).await?;
+    #[cfg(test)]
+    let route = match &adapter {
+        Some((ep, _)) => ep.clone(),
+        None => network(&mut stop, endpoint(&config.host)).await?,
+    };
     let secret = {
         let cache = service.secrets.lock().unwrap();
         let secret = match supplied {
@@ -589,8 +640,18 @@ async fn sync_now_in(
     };
     let passphrases = Passphrases::new(secret, replacement)?;
     let cached = passphrases.after_success();
-    let mut remote = match network(&mut stop, connect(&config)).await {
-        Ok(remote) => Transport::Sftp(remote),
+    let connection = async {
+        #[cfg(test)]
+        if let Some((_, remote)) = adapter {
+            return Ok(remote);
+        }
+        network(&mut stop, connect(&config))
+            .await
+            .map(Transport::Sftp)
+    }
+    .await;
+    let mut remote = match connection {
+        Ok(remote) => remote,
         Err(error) => {
             current(&stop)?;
             let _ = store
@@ -599,6 +660,14 @@ async fn sync_now_in(
             return Err(error);
         }
     };
+    // A lost write or release reply may mean the server has already rotated.
+    // Invalidate before the first possible publish, even if the worker is cancelled.
+    if passphrases.replacement.is_some() {
+        let mut cache = service.secrets.lock().unwrap();
+        if cache.generation == generation {
+            cache.cached = None;
+        }
+    }
     let result = execute(
         store,
         &mut remote,

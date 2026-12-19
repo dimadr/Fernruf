@@ -47,7 +47,12 @@ fn check(test: impl std::future::Future<Output = ()>) {
 }
 
 fn fixture_endpoint() -> Endpoint {
-    Endpoint { port: 22, user: "tester".into(), route: "fixture".into() }
+    Endpoint {
+        hostname: "fixture.invalid".into(),
+        port: 22,
+        user: "tester".into(),
+        route: "fixture".into(),
+    }
 }
 
 fn config(remote: &Path) -> SyncConfig {
@@ -677,10 +682,7 @@ fn durable_intent_survives_lock_request_failures_and_recovery_is_repeatable() {
             let path = temp.file("sync.bin");
             let store = store(&temp, "device", &path).await;
             let cfg = store.load().await.unwrap().config;
-            let target =
-                serde_json::to_string(&(&cfg.host, 22, "tester", &cfg.remote_path))
-                    .unwrap();
-            let intent = format!("sync.lock.{}", model::stable_id("target", &target));
+            let intent = intent_key(&cfg, &fixture_endpoint()).unwrap();
             let input = || input(&[("test-host", None)], json!({}));
             sync(&store, &mut local(), input(), "fixture test phrase", 10)
                 .await
@@ -769,10 +771,7 @@ fn cancelled_sync_releases_or_leaves_recoverable_intent() {
             assert!(run.await.is_err());
             assert!(current(&stop).is_err());
             service.drain().await;
-            let target =
-                serde_json::to_string(&(&cfg.host, 22, "tester", &cfg.remote_path))
-                    .unwrap();
-            let intent = format!("sync.lock.{}", model::stable_id("target", &target));
+            let intent = intent_key(&cfg, &fixture_endpoint()).unwrap();
             let pending = store.lock_intent(intent.clone()).await.unwrap();
             assert_eq!(pending.is_some(), close);
             assert!(!temp.file("sync.bin.lock").exists());
@@ -1322,4 +1321,169 @@ fn encrypted_workspace_sync_preserves_nested_layout_and_resolves_concurrent_edit
         b.resolve(conflict.id.clone(), true, 105).await.unwrap();
         assert_eq!(b.load().await.unwrap().state().workspaces, Some(remote));
     });
+}
+
+#[test]
+fn astra_alias_switch() {
+    check(async {
+        let temp = Temp::new();
+        let mount = temp.dir("mounted");
+        let archive = mount.join("data");
+        let store = store(&temp, "client", &archive).await;
+        let endpoint = |name: &str| Endpoint {
+            hostname: name.into(),
+            route: name.into(),
+            ..fixture_endpoint()
+        };
+        async fn exchange(
+            store: &Store,
+            ep: &Endpoint,
+            remote: &mut Transport,
+        ) -> Result<SyncOutcome, String> {
+            let (_tx, mut stop) = tokio::sync::watch::channel(());
+            execute(
+                store,
+                remote,
+                ep,
+                store.load().await.unwrap(),
+                input(&[], json!({})),
+                Passphrases::new(
+                    Arc::new(Zeroizing::new("synthetic passphrase".into())),
+                    None,
+                )
+                .unwrap(),
+                1,
+                &mut stop,
+            )
+            .await
+        }
+        let mut cut = Transport::Local(LocalRemote {
+            fault: Some(LockFault::AcquireReply),
+            ..Default::default()
+        });
+        assert!(exchange(&store, &endpoint("a"), &mut cut).await.is_err());
+        assert!(mount.join("data.lock").is_file());
+        fs::rename(&mount, temp.file("server-a")).unwrap();
+        fs::create_dir(&mount).unwrap();
+        exchange(&store, &endpoint("b"), &mut local())
+            .await
+            .unwrap();
+        fs::rename(&mount, temp.file("server-b")).unwrap();
+        fs::rename(temp.file("server-a"), &mount).unwrap();
+        exchange(&store, &endpoint("a"), &mut local())
+            .await
+            .unwrap();
+        assert!(!mount.join("data.lock").exists());
+    });
+}
+
+#[test]
+fn astra_rotation_cleanup() {
+    check(async {
+        for lost_reply in [true, false] {
+            let tmp = Temp::new();
+            let service = Service::at(Ok(tmp.dir("device")));
+            let store = service.store().unwrap();
+            let path = tmp.file("container");
+            let cfg = config(&path);
+            store.save_settings(cfg.clone()).await.unwrap();
+            let app = crate::applock::tests::app();
+            let old = "old fixture phrase";
+            let new = "new fixture phrase";
+            let body = || input(&[("dummy", None)], json!({}));
+            sync(store, &mut local(), body(), old, 1).await.unwrap();
+            service.secrets.lock().unwrap().remember(
+                0,
+                &cfg,
+                &fixture_endpoint(),
+                Arc::new(Zeroizing::new(old.into())),
+            );
+            let token = store.load().await.unwrap().state_token;
+            let remote = Transport::Local(LocalRemote {
+                fault: lost_reply.then_some(LockFault::ReleaseReply),
+                ..Default::default()
+            });
+            if !lost_reply {
+                crate::astra_fault::arm("intent");
+            }
+            let run = |pass, replacement, remote| {
+                sync_now_in(
+                    &service,
+                    body(),
+                    pass,
+                    replacement,
+                    cfg.clone(),
+                    token.clone(),
+                    service.admit(&app).unwrap(),
+                    Some((fixture_endpoint(), remote)),
+                )
+            };
+            assert!(
+                run(None, Some(Zeroizing::new(new.into())), remote)
+                    .await
+                    .is_err()
+            );
+            assert!(crypto::open(new.as_bytes(), &fs::read(&path).unwrap()).is_ok());
+            assert!(service.secrets.lock().unwrap().cached.is_none());
+            assert!(run(None, None, local()).await.is_err());
+            run(Some(Zeroizing::new(new.into())), None, local())
+                .await
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn astra_admission_barrier() {
+    use crate::applock::tests::{app, lock};
+    use std::{sync::Barrier, time::Instant};
+    for (quick, rotate) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tmp = Temp::new();
+        let service = Service::at(Ok(tmp.dir("device")));
+        let cfg = config(&tmp.file("container"));
+        let app = app();
+        app.setup("123456", 60, false, Instant::now()).unwrap();
+        let gate = Barrier::new(2);
+        let body = || input(&[("dummy", None)], json!({}));
+        let pass = "old fixture phrase";
+        check(async {
+            let store = service.store().unwrap();
+            store.save_settings(cfg.clone()).await.unwrap();
+            if rotate {
+                sync(store, &mut local(), body(), pass, 1).await.unwrap();
+            }
+        });
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let ticket = service.admit(&app).unwrap();
+                gate.wait();
+                gate.wait();
+                check(async {
+                    let token = service.store().unwrap().load().await.unwrap().state_token;
+                    let result = sync_now_in(
+                        &service,
+                        body(),
+                        Some(Zeroizing::new(pass.into())),
+                        rotate.then(|| Zeroizing::new("new fixture phrase".into())),
+                        cfg.clone(),
+                        token,
+                        ticket,
+                        Some((fixture_endpoint(), local())),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!result.status.passphrase_cached);
+                });
+            });
+            gate.wait();
+            lock(&app, 0);
+            service.clear_cached_secret();
+            if quick {
+                app.unlock("123456", Instant::now()).unwrap();
+            }
+            gate.wait();
+            worker.join().unwrap();
+        });
+        assert!(service.secrets.lock().unwrap().cached.is_none());
+    }
 }

@@ -666,7 +666,9 @@ fn export(home: &Path, request: ExportRequest) -> Result<ExportResult, String> {
     })();
     let _ = fs::remove_file(&temp);
     result?;
-    sync_parent(&path);
+    sync_parent(&path).map_err(|e| {
+        format!("Архив создан, но сохранность записи каталога не подтверждена: {e}")
+    })?;
     let bytes = fs::metadata(&path)
         .map_err(|error| error.to_string())?
         .len();
@@ -808,6 +810,7 @@ pub struct ImportJournalEntry {
 
 #[derive(Debug, Serialize)]
 pub struct ImportResult {
+    pub cleanup_pending: bool,
     pub profiles: Vec<ProfileInput>,
     pub groups: Vec<GroupInput>,
     /// Favourites whose server is part of the imported selection.
@@ -844,11 +847,16 @@ impl From<&fs::Metadata> for FileVersion {
     }
 }
 
-fn sync_parent(path: &Path) {
+fn sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        let _ = File::open(parent).and_then(|file| file.sync_all());
+        File::open(parent).and_then(|file| {
+            #[cfg(test)]
+            crate::astra_fault::check("parent")?;
+            file.sync_all()
+        })?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -929,9 +937,8 @@ fn import_inner(
             files.push(transaction::Input::new(format!("{}.pub", key.path), public.as_bytes(), 0o644, overwrite_keys));
         }
     }
-    if !files.is_empty() {
-        transaction::restore(home, &files, selection.targets.as_ref(), should_fail)?;
-    }
+    let cleanup_pending = !files.is_empty()
+        && transaction::restore(home, &files, selection.targets.as_ref(), should_fail)?;
 
     let written = archive
         .config
@@ -984,6 +991,7 @@ fn import_inner(
         .cloned()
         .collect();
     Ok(ImportResult {
+        cleanup_pending,
         profiles: selected_profiles,
         groups: selected_groups,
         favourites,
@@ -1237,6 +1245,35 @@ pub async fn backup_preview(
         .await
 }
 
+impl Backup {
+    fn discard_preview(&self, token: &str) -> Result<(), String> {
+        let removed = {
+            let mut slot = self
+                .0
+                .pending
+                .lock()
+                .map_err(|_| "Состояние архива недоступно")?;
+            if slot.as_ref().is_some_and(|p| p.token == token) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn backup_discard_preview(
+    state: State<'_, Backup>,
+    token: String,
+    lock: State<'_, crate::applock::AppLock>,
+) -> Result<(), String> {
+    lock.guard(Instant::now())?;
+    state.discard_preview(&token)
+}
+
 #[tauri::command]
 pub async fn backup_import(
     state: State<'_, Backup>,
@@ -1295,6 +1332,65 @@ mod tests {
 
     const KEY: &str =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n-----END OPENSSH PRIVATE KEY-----\n";
+
+    #[test]
+    fn astra_committed_mixed_import() {
+        let home = Temp::new();
+        let archive = legacy_archive(&[(".ssh/config", "Host synthetic")], false);
+        let sel = ImportSelection {
+            settings: vec!["theme".into()],
+            config: vec![".ssh/config".into()],
+            ..Default::default()
+        };
+        crate::astra_fault::arm("committed");
+        let result = import_inner(home.path(), &archive, &sel, false, false, |_| false).unwrap();
+        assert_eq!(result.settings["theme"], "light");
+        assert_eq!(
+            fs::read(home.path().join(".ssh/config")).unwrap(),
+            b"Host synthetic"
+        );
+        assert!(
+            serde_json::to_value(&result).unwrap()["cleanup_pending"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(transaction::restore(home.path(), &[], None, |_| false).is_ok());
+    }
+
+    #[test]
+    fn astra_two_archives_revoke() {
+        let home = Temp::new();
+        let state = Backup::default();
+        let g = state.generation().unwrap();
+        let preview = |alias: &str| {
+            let path = home.path().join(format!("{alias}.fernbackup"));
+            let mut req = request(&path);
+            req.profiles[0].alias = alias.to_string();
+            export(home.path(), req).unwrap();
+            let (archive, preview) =
+                read_preview(home.path(), path.to_str().unwrap(), PASS).unwrap();
+            state.publish(g, archive, preview).unwrap().token
+        };
+        let a = preview("alpha");
+        state.discard_preview(&a).unwrap();
+        assert!(state.take(g, &a).is_err());
+        let b = preview("beta");
+        state.discard_preview(&a).unwrap();
+        assert_eq!(state.take(g, &b).unwrap().archive.profiles[0].alias, "beta");
+        assert!(state.take(g, &b).is_err());
+    }
+
+    #[test]
+    fn astra_export_dir_sync() {
+        let t = Temp::new();
+        let path = t.path().join("export.fernbackup");
+        crate::astra_fault::arm("parent");
+        assert!(export(t.path(), request(&path)).is_err());
+        let published = fs::read(&path).unwrap();
+        assert!(open(PASS, &published).is_ok());
+        assert!(export(t.path(), request(&path)).is_err());
+        assert_eq!(published, fs::read(&path).unwrap());
+    }
 
     fn request(path: &Path) -> ExportRequest {
         ExportRequest {

@@ -7,7 +7,7 @@ commands.allow = [
   "ssh_aliases", "ssh_host_details", "terminal_forwardings", "ssh_probe", "ssh_metrics", "history_series", "history_set_retention", "ssh_unlock_keys", "ssh_unlock",
   "sftp_open", "sftp_run", "sftp_control",
   "sync_status", "sync_save_config", "sync_forget_passphrase", "sync_test_connection", "sync_now", "sync_resolve_conflict",
-  "backup_export", "backup_preview", "backup_import",
+  "backup_export", "backup_preview", "backup_import", "backup_reconcile", "backup_discard_preview",
   "terminal_generation", "terminal_open", "terminal_write", "terminal_ack",
   "terminal_resize", "terminal_close", "terminal_shell",
   "ssh_keys", "ssh_key_generate", "ssh_public_key",

@@ -35,7 +35,20 @@ pub async fn drain() {
     let _all = SSH_SLOTS.acquire_many(MAX_PROCESSES as u32).await;
 }
 
+#[derive(Clone)]
 pub struct Document(watch::Receiver<bool>);
+
+#[cfg(test)]
+pub(crate) fn isolated_document() -> (Document, impl Fn(bool)) {
+    let (tx, rx) = watch::channel(false);
+    (Document(rx), move |closing| revoke(&tx, closing))
+}
+
+pub(crate) fn claim(doc: &Document) -> Result<tokio::sync::SemaphorePermit<'static>, String> {
+    let slot = SSH_SLOTS.try_acquire().map_err(|e| e.to_string())?;
+    doc.check()?;
+    Ok(slot)
+}
 
 impl Document {
     pub fn check(&self) -> Result<(), String> {
