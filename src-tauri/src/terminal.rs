@@ -103,6 +103,39 @@ impl Document {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct JobAnchor(Option<Arc<crate::terminal_linux::Anchor>>);
+
+#[cfg(target_os = "linux")]
+impl JobAnchor {
+    fn new(child: &Process) -> Self {
+        Self(crate::terminal_linux::Anchor::new(child.process_id()).map(Arc::new))
+    }
+    fn signal_group(&self) -> bool {
+        if let Some(anchor) = &self.0 {
+            anchor.signal_group();
+            true
+        } else {
+            false
+        }
+    }
+    fn stop_jobs(&self) {
+        if let Some(anchor) = &self.0 {
+            anchor.stop_jobs();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone)]
+struct JobAnchor;
+
+#[cfg(not(target_os = "linux"))]
+impl JobAnchor {
+    fn new(_: &Process) -> Self { Self }
+}
+
 struct Session {
     restore_lease: Arc<Mutex<Option<crate::backup::transaction::Access>>>,
     document: Option<Document>,
@@ -115,6 +148,7 @@ struct Session {
     child: Arc<Mutex<Option<Process>>>,
     flow: Arc<Flow>,
     finished: Arc<AtomicBool>,
+    jobs: JobAnchor,
 }
 
 impl Session {
@@ -131,8 +165,16 @@ impl Session {
         self.flow.close();
         if let Ok(slot) = slot {
             if let Some(child) = slot.as_ref() {
+                #[cfg(target_os = "linux")]
+                if !self.jobs.signal_group() {
+                    crate::process_group::kill_owned(child.process_id());
+                }
                 #[cfg(target_os = "macos")]
-                stop_terminal_jobs(child.process_id());
+                {
+                    stop_terminal_jobs(child.process_id());
+                    crate::process_group::kill_owned(child.process_id());
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 crate::process_group::kill_owned(child.process_id());
             }
         }
@@ -148,17 +190,18 @@ impl Drop for Session {
             if let Some(child) = slot.take() {
                 let orphan = Arc::new(Mutex::new(Some(child)));
                 let mine = orphan.clone();
+                let jobs = self.jobs.clone();
                 let reaper = std::thread::Builder::new()
                     .name("terminal-reap".into())
                     .spawn(move || {
                         if let Some(mut child) = mine.lock().ok().and_then(|mut slot| slot.take()) {
-                            let _ = child.wait();
+                            stop(&mut child, &jobs);
                         }
                     });
                 if reaper.is_err() {
                     // No thread could be started: this is the only place that may wait.
                     if let Some(mut child) = orphan.lock().ok().and_then(|mut slot| slot.take()) {
-                        stop(&mut child);
+                        stop(&mut child, &self.jobs);
                     }
                 }
             }
@@ -204,8 +247,20 @@ fn stop_terminal_jobs(id: Option<u32>) {
 }
 
 /// Kills the whole process group and waits for its leader. Blocking: only a reaper thread calls it.
-fn stop(child: &mut Process) -> u32 {
-    crate::process_group::kill_owned(child.process_id());
+fn stop(child: &mut Process, jobs: &JobAnchor) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if jobs.0.is_some() {
+            jobs.stop_jobs();
+        } else {
+            crate::process_group::kill_owned(child.process_id());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = jobs;
+        crate::process_group::kill_owned(child.process_id());
+    }
     child.wait().map_or(255, |status| status.exit_code())
 }
 
@@ -336,6 +391,7 @@ fn pump(
     finished: Arc<AtomicBool>,
     channel: Channel<TerminalEvent>,
     document: Option<Document>,
+    jobs: JobAnchor,
 ) {
     let mut buffer = [0u8; FRAME];
     // The PTY itself reported the end; otherwise the loop was ended by closing the session.
@@ -381,6 +437,10 @@ fn pump(
 
     // macOS lets a process finish its exit only while its PTY is being read, so a
     // closed session keeps draining until the slave side is gone.
+    #[cfg(target_os = "linux")]
+    if flow.closed() {
+        jobs.stop_jobs();
+    }
     if !ended && flow.closed() {
         drain(&mut reader, DRAIN_LIMIT);
     }
@@ -390,7 +450,7 @@ fn pump(
         .lock()
         .ok()
         .and_then(|mut slot| slot.take())
-        .map_or(255, |mut child| stop(&mut child));
+        .map_or(255, |mut child| stop(&mut child, &jobs));
 
     {
         let mut slot = lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -631,6 +691,12 @@ pub fn terminal_shell(lock: State<'_, crate::applock::AppLock>) -> Result<String
     Ok(shell_name())
 }
 
+#[cfg(target_os = "linux")]
+fn shell() -> String {
+    crate::terminal_linux::login_shell()
+}
+
+#[cfg(not(target_os = "linux"))]
 fn shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
 }
@@ -720,10 +786,11 @@ fn start(
     channel: Channel<TerminalEvent>,
     document: Option<Document>,
 ) -> Result<Arc<Session>, String> {
+    let jobs = JobAnchor::new(&child);
     let (reader, writer) = match handles(master.as_ref()) {
         Ok(handles) => handles,
         Err(error) => {
-            stop(&mut child);
+            stop(&mut child, &jobs);
             return Err(error);
         }
     };
@@ -740,11 +807,12 @@ fn start(
         writer: Arc::new(tokio::sync::Mutex::new(writer)),
         child: child.clone(),
         finished: finished.clone(),
+        jobs: jobs.clone(),
     });
 
     let worker = std::thread::Builder::new()
         .name("terminal-output".into())
-        .spawn(move || pump(lease, id, reader, flow, child, finished, channel, document));
+        .spawn(move || pump(lease, id, reader, flow, child, finished, channel, document, jobs));
     if worker.is_err() {
         // Dropping the session stops its process without blocking.
         return Err("Cannot start the terminal output thread".to_string());
@@ -1237,6 +1305,19 @@ pub(crate) mod tests {
         assert_eq!(sessions[0].2.text(), before_lock);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn screen_revocation_does_not_wait_for_launch_gate() {
+        let state=Arc::new(TerminalState::default());
+        let generation=state.generation();
+        let launch=state.launch_gate.lock().unwrap();
+        let other=state.clone();
+        within(Duration::from_secs(1),move||other.revoke_document(false));
+        assert!(state.check_generation(generation).is_err());
+        drop(launch);
+        assert!(state.open_in_generation(generation, |_|panic!("stale launch")).is_err());
+    }
+
     #[test]
     fn invalidation_reaps_a_process_started_before_registration_and_rejects_stale_launch() {
         let state = Arc::new(TerminalState::default());
@@ -1272,6 +1353,41 @@ pub(crate) mod tests {
         assert!(state.read().is_empty());
         assert!(eventually(Duration::from_secs(5), || !alive(pid)));
         assert!(state.open_in_generation(generation, |_| panic!("old generation spawned")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalidation_stops_local_jobs_in_a_separate_process_group_linux() {
+        use nix::unistd::getpgid;
+        let state = Arc::new(TerminalState::default());
+        let mut bash = CommandBuilder::new("/bin/bash");
+        bash.args(["--noprofile", "--norc", "-m", "-c",
+            "/bin/sleep 30 & printf 'JOB:%s\\n' $!; wait"]);
+        let (_, session, view) = open(&state, bash);
+        view.wire(&session.flow);
+        assert!(eventually(Duration::from_secs(5), || {
+            view.text().split_inclusive(|&byte| byte == b'\n')
+                .any(|line| line.starts_with(b"JOB:") && line.ends_with(b"\n"))
+        }));
+        let output = view.text();
+        let text = String::from_utf8_lossy(&output);
+        let child: i32 = text.lines().find_map(|line| line.trim().strip_prefix("JOB:"))
+            .unwrap_or_else(|| panic!("missing local job: {text:?}"))
+            .parse().unwrap();
+        let pgrp = getpgid(Some(Pid::from_raw(child))).unwrap();
+        assert_ne!(pgrp.as_raw() as u32, pid(&session).unwrap());
+        let external = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut external = Reap(external);
+        state.invalidate();
+        assert!(eventually(Duration::from_secs(5), || !alive(pgrp.as_raw() as u32)));
+        assert!(external.0.try_wait().unwrap().is_none());
     }
 
     #[cfg(target_os = "macos")]

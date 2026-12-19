@@ -222,7 +222,7 @@
         </div>
         {#if side === 'remote'}
           {#each p.entries.filter(entry => entry.kind === 'directory' && /^\.fernruf-upload-[0-9a-f-]{36}$/.test(entry.name)) as entry}
-            <Button type="button" disabled={!ready} onclick={() => act(side, { type: 'recover', name: entry.name })}>
+            <Button type="button" variant="unstyled" class="fr-btn-sftp" disabled={!ready} onclick={() => act(side, { type: 'recover', name: entry.name })}>
               {t('sftp.recoverOriginal')} · {entry.name}
             </Button>
           {/each}
@@ -264,10 +264,10 @@
         <label>{edit.type==='mkdir'?t('sftp.newFolder'):t('sftp.newName')} <input bind:value={input} required /></label>
       {/if}
       <Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>edit=undefined}>{t('app.cancel')}</Button>
-      <Button type="submit" variant="unstyled" class={['fr-btn-sftp', { danger: edit.type==='delete' }]} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?t('sftp.delete'):edit.type==='mkdir'?t('sftp.create'):t('sftp.rename')}</Button>
+      <Button type="submit" variant="unstyled" class={['fr-btn-sftp', { 'fr-btn-danger': edit.type==='delete' }]} disabled={edit.type!=='delete' && (!input || input==='.' || input==='..' || input.includes('/'))}>{edit.type==='delete'?t('sftp.delete'):edit.type==='mkdir'?t('sftp.create'):t('sftp.rename')}</Button>
     </form>
   {:else if conflict}
-    <div class="prompt" role="alert"><strong>{t('sftp.replace', { name: conflict.path })}</strong><Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>answer(false)}>{t('app.cancel')}</Button><Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>answer(true)}>{t('sftp.replaceYes')}</Button></div>
+    <div class="prompt" role="alert"><strong>{t('sftp.replace', { name: conflict.path })}</strong><Button type="button" variant="unstyled" class="fr-btn-sftp" onclick={()=>answer(false)}>{t('app.cancel')}</Button><Button type="button" variant="unstyled" class="fr-btn-sftp fr-btn-danger" onclick={()=>answer(true)}>{t('sftp.replaceYes')}</Button></div>
   {:else if status}
     <div class="progress" role="status">
       <span>{progress?progress.path:status}</span>
@@ -290,8 +290,9 @@
   h2{margin:0;font-size:15px;overflow:hidden;text-overflow:ellipsis}
   small,p,label,td{font-size:11px}
   small,p,label{color:var(--muted-foreground)}
-  input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:4px 7px;min-width:0}
-  .address,.tools{margin:0 10px 7px}.address input{flex:1;font-size:12px}.tools,.prompt,.progress{flex-wrap:wrap}
+  .address,.tools{margin:0 10px 7px}.address input{flex:1;font-size:12px;border-radius:9px;padding:4px 7px}
+  .prompt input{border-radius:9px;padding:4px 7px}
+  .tools,.prompt,.progress{flex-wrap:wrap}
   label{display:inline-flex;align-items:center;gap:3px}input[type=checkbox],progress{accent-color:var(--ring)}
   .files{flex:1;overflow:auto;border-block:1px solid var(--line)}
   table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}

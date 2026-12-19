@@ -1,0 +1,44 @@
+{
+  "missing": {
+    "ru": "В Secret Service нет ключа восстановления SSH.",
+    "en": "The SSH restore key is missing from Secret Service.",
+    "de": "Der Schlüssel zur SSH-Wiederherstellung fehlt im Secret Service.",
+    "zh": "Secret Service 中缺少 SSH 恢复密钥。"
+  },
+  "invalid": {
+    "ru": "Ключ восстановления SSH в Secret Service недействителен.",
+    "en": "The SSH restore key in Secret Service is invalid.",
+    "de": "Der Schlüssel zur SSH-Wiederherstellung im Secret Service ist ungültig.",
+    "zh": "Secret Service 中的 SSH 恢复密钥无效。"
+  },
+  "service": {
+    "ru": "Не удалось получить ключ восстановления SSH из Secret Service.",
+    "en": "Could not retrieve the SSH restore key from Secret Service.",
+    "de": "Der Schlüssel zur SSH-Wiederherstellung konnte nicht vom Secret Service abgerufen werden.",
+    "zh": "无法从 Secret Service 获取 SSH 恢复密钥。"
+  },
+  "conflict": {
+    "ru": "Конфликт восстановления SSH. Сохраните внешние изменения отдельно.",
+    "en": "SSH restore conflict. Save external changes separately.",
+    "de": "Konflikt bei der SSH-Wiederherstellung. Speichern Sie externe Änderungen separat.",
+    "zh": "SSH 恢复冲突。请另行保存外部更改。"
+  },
+  "journal": {
+    "ru": "Не удалось прочитать журнал восстановления SSH.",
+    "en": "Could not read the SSH restore journal.",
+    "de": "Das Protokoll der SSH-Wiederherstellung konnte nicht gelesen werden.",
+    "zh": "无法读取 SSH 恢复日志。"
+  },
+  "other": {
+    "ru": "Не удалось завершить проверку восстановления SSH.",
+    "en": "Could not complete the SSH recovery check.",
+    "de": "Die Prüfung der SSH-Wiederherstellung konnte nicht abgeschlossen werden.",
+    "zh": "无法完成 SSH 恢复检查。"
+  },
+  "retry": {
+    "ru": "Не удаляйте журнал. Откройте «Настройки → Резервная копия → Восстановить SSH-файлы».",
+    "en": "Keep the journal. Open Settings → Backup → Recover SSH files.",
+    "de": "Löschen Sie das Protokoll nicht. Öffnen Sie Einstellungen → Sicherung → SSH-Dateien wiederherstellen.",
+    "zh": "请勿删除日志。请打开“设置 → 备份 → 恢复 SSH 文件”。"
+  }
+}

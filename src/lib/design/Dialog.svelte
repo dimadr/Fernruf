@@ -35,7 +35,7 @@
     <header class="fr-dialog-header">
       <Dialog.Title class="fr-dialog-title">{title}</Dialog.Title>
       {#if !busy}
-        <Button type="button" variant="ghost" class="fr-btn fr-dialog-dismiss" onclick={onClose} aria-label={t('app.close')}>×</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-dialog-dismiss" onclick={onClose} aria-label={t('app.close')}>×</Button>
       {/if}
     </header>
     <div class="fr-dialog-body">

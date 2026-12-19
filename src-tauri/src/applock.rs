@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod linux;
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +20,7 @@ const P_COST: u32 = 1;
 const MIN_TIMEOUT: u64 = 60;
 const MAX_TIMEOUT: u64 = 30 * 60;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Record {
     version: u8,
     salt: String,
@@ -33,18 +35,21 @@ struct Record {
 
 #[derive(Clone, Serialize)]
 pub struct LockStatus {
-    configured: bool,
-    locked: bool,
-    lock_epoch: u64,
-    timeout_secs: u64,
-    biometric: bool,
-    biometric_available: bool,
-    retry_after_secs: u64,
-    error: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub(crate) screen_ready: bool,
+    pub(crate) configured: bool,
+    pub(crate) locked: bool,
+    pub(crate) lock_epoch: u64,
+    pub(crate) timeout_secs: u64,
+    pub(crate) biometric: bool,
+    pub(crate) biometric_available: bool,
+    pub(crate) retry_after_secs: u64,
+    pub(crate) error: Option<String>,
 }
 
 trait RecordStore: Send + Sync {
     fn load(&self) -> Result<Option<Record>, String>;
+    fn retry(&self) -> Result<Option<Record>, String> { self.load() }
     fn create(&self, record: &Record) -> Result<(), String>;
     fn save(&self, record: &Record) -> Result<(), String>;
     fn delete(&self) -> Result<(), String>;
@@ -60,7 +65,7 @@ impl RecordStore for PlatformStore {
         match generic_password(PasswordOptions::new_generic_password(SERVICE, ACCOUNT)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
-                .map_err(|_| "Данные App Lock в Keychain повреждены".to_string()),
+                .map_err(|_| "Данные App Lock повреждены".to_string()),
             Err(error) if error.code() == -25300 => Ok(None),
             Err(error) => Err(format!("Keychain недоступен: {error}")),
         }
@@ -90,23 +95,266 @@ impl RecordStore for PlatformStore {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-struct PlatformStore;
+#[cfg(target_os = "linux")]
+use crate::secrets_linux;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+struct PlatformStore {
+    data_dir: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+struct LinuxRecord {
+    version: u8,
+    binding: String,
+    record: Record,
+}
+
+#[cfg(target_os = "linux")]
+fn secret_failure(error: secrets_linux::SecretError) -> String {
+    use secrets_linux::SecretError as E;
+    match error {
+        E::Unavailable(d) => format!("Защищённое хранилище недоступно: {d}"),
+        E::Locked => "Защищённое хранилище заблокировано. Разблокируйте его и повторите.".into(),
+        E::Duplicate { .. } | E::Malformed(_) => {
+            format!("Запись защищённого хранилища повреждена или неоднозначна: {error}")
+        }
+        E::Timeout => "Защищённое хранилище не ответило вовремя. Повторите попытку.".into(),
+        E::NotFound => "Запись защищённого хранилища отсутствует".into(),
+        E::Guard(d) => format!("Защищённое хранилище недоступно: {d}"),
+        E::Indeterminate(d) => {
+            format!("Результат операции с защищённым хранилищем неизвестен: {d}")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PlatformStore {
+    fn new(data_dir: &std::path::Path) -> Self {
+        Self { data_dir: data_dir.to_owned() }
+    }
+    fn raw_lookup(allow_unlock: bool) -> Result<Option<Zeroizing<Vec<u8>>>, secrets_linux::SecretError> {
+        if allow_unlock {
+            secrets_linux::lookup_with_explicit_unlock(
+                secrets_linux::APPLOCK_SERVICE,
+                secrets_linux::APPLOCK_ACCOUNT,
+            )
+        } else {
+            secrets_linux::lookup(
+                secrets_linux::APPLOCK_SERVICE,
+                secrets_linux::APPLOCK_ACCOUNT,
+            )
+        }
+    }
+    fn parse_record(bytes: &[u8], binding: &str) -> Result<Record, String> {
+        let envelope: LinuxRecord = serde_json::from_slice(bytes)
+            .map_err(|e| secret_failure(secrets_linux::SecretError::Malformed(e.to_string())))?;
+        if envelope.version != 1 || envelope.binding != binding {
+            return Err(secret_failure(secrets_linux::SecretError::Malformed(
+                "record binding mismatch".into(),
+            )));
+        }
+        Ok(envelope.record)
+    }
+    fn encode_record(binding: &str, record: &Record) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&LinuxRecord {
+            version: 1,
+            binding: binding.to_string(),
+            record: record.clone(),
+        })
+        .map_err(|e| secret_failure(secrets_linux::SecretError::Malformed(e.to_string())))
+    }
+    fn load_with(&self, allow_unlock: bool) -> Result<Option<Record>, String> {
+        let marker = secrets_linux::read_marker(&self.data_dir)
+            .map_err(|e| secret_failure(secrets_linux::SecretError::Malformed(e)))?;
+        let raw = Self::raw_lookup(allow_unlock).map_err(secret_failure)?;
+        use secrets_linux::{Marker, MarkerState};
+        match (marker, raw) {
+            (None, None) => {
+                secrets_linux::write_marker(&self.data_dir, &Marker {
+                    version: 1, state: MarkerState::Disabled, id: None,
+                }).map_err(secret_failure)?;
+                Ok(None)
+            }
+            (None, Some(_)) => Err(secret_failure(secrets_linux::SecretError::Malformed(
+                "provider record exists without local marker".into(),
+            ))),
+            (Some(m), None) if m.state == MarkerState::Disabled => Ok(None),
+            (Some(m), Some(_)) if m.state == MarkerState::Disabled => {
+                Err(secret_failure(secrets_linux::SecretError::Malformed(
+                    "unexpected record in disabled state".into(),
+                )))
+            }
+            (Some(m), Some(bytes)) if m.state == MarkerState::Configured => {
+                let id = m.id.as_deref().ok_or_else(|| secret_failure(secrets_linux::SecretError::Malformed("missing binding id".into())))?;
+                Ok(Some(Self::parse_record(&bytes, id)?))
+            }
+            (Some(m), None) if m.state == MarkerState::Configured => {
+                Err(secret_failure(secrets_linux::SecretError::Malformed(
+                    format!("configured record {} is missing", m.id.as_deref().unwrap_or("")),
+                )))
+            }
+            (Some(m), Some(bytes)) if m.state == MarkerState::PendingCreate => {
+                let id = m.id.as_deref().unwrap();
+                let record = Self::parse_record(&bytes, id)?;
+                secrets_linux::write_marker(&self.data_dir, &Marker {
+                    version: 1, state: MarkerState::Configured, id: Some(id.to_string()),
+                }).map_err(secret_failure)?;
+                Ok(Some(record))
+            }
+            (Some(_), None) if marker_is(&self.data_dir, MarkerState::PendingCreate) => {
+                secrets_linux::write_marker(&self.data_dir, &Marker {
+                    version: 1, state: MarkerState::Disabled, id: None,
+                }).map_err(secret_failure)?;
+                Ok(None)
+            }
+            (Some(m), None) if m.state == MarkerState::PendingDelete => {
+                secrets_linux::write_marker(&self.data_dir, &Marker {
+                    version: 1, state: MarkerState::Disabled, id: None,
+                }).map_err(secret_failure)?;
+                Ok(None)
+            }
+            (Some(m), Some(bytes)) if m.state == MarkerState::PendingDelete => {
+                let id = m.id.as_deref().unwrap();
+                let record = Self::parse_record(&bytes, id)?;
+                secrets_linux::write_marker(&self.data_dir, &Marker {
+                    version: 1, state: MarkerState::Configured, id: Some(id.to_string()),
+                }).map_err(secret_failure)?;
+                Ok(Some(record))
+            }
+            _ => Err(secret_failure(secrets_linux::SecretError::Malformed(
+                "unhandled App Lock marker state".into(),
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn marker_is(data_dir: &std::path::Path, state: secrets_linux::MarkerState) -> bool {
+    secrets_linux::read_marker(data_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.state == state)
+}
+
+#[cfg(target_os = "linux")]
 impl RecordStore for PlatformStore {
     fn load(&self) -> Result<Option<Record>, String> {
-        Ok(None)
+        self.load_with(false)
+    }
+    fn retry(&self) -> Result<Option<Record>, String> {
+        self.load_with(true)
     }
     fn create(&self, record: &Record) -> Result<(), String> {
-        self.save(record)
+        use secrets_linux::{Marker, MarkerState};
+        let marker = secrets_linux::read_marker(&self.data_dir)
+            .map_err(|e| secret_failure(secrets_linux::SecretError::Malformed(e)))?;
+        if !matches!(marker, Some(Marker { state: MarkerState::Disabled, .. })) {
+            return Err(secret_failure(secrets_linux::SecretError::Malformed(
+                "setup is not allowed in current marker state".into(),
+            )));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        secrets_linux::write_marker(&self.data_dir, &Marker {
+            version: 1, state: MarkerState::PendingCreate, id: Some(id.clone()),
+        }).map_err(secret_failure)?;
+        let bytes = Self::encode_record(&id, record)?;
+        secrets_linux::create_exclusive(
+            secrets_linux::APPLOCK_SERVICE,
+            secrets_linux::APPLOCK_ACCOUNT,
+            &bytes,
+            "Fernruf App Lock PIN",
+        ).map_err(secret_failure)?;
+        secrets_linux::write_marker(&self.data_dir, &Marker {
+            version: 1, state: MarkerState::Configured, id: Some(id),
+        }).map_err(secret_failure)?;
+        Ok(())
     }
+    fn save(&self, record: &Record) -> Result<(), String> {
+        use secrets_linux::MarkerState;
+        let marker = secrets_linux::read_marker(&self.data_dir)
+            .map_err(|e| secret_failure(secrets_linux::SecretError::Malformed(e)))?;
+        let Some(m) = marker.filter(|m| m.state == MarkerState::Configured && m.id.is_some()) else {
+            return Err(secret_failure(secrets_linux::SecretError::Malformed(
+                "marker is not configured".into(),
+            )));
+        };
+        let id = m.id.unwrap();
+        let bytes = Self::encode_record(&id, record)?;
+        secrets_linux::update_existing(
+            secrets_linux::APPLOCK_SERVICE,
+            secrets_linux::APPLOCK_ACCOUNT,
+            &bytes,
+        ).map_err(secret_failure)
+    }
+    fn delete(&self) -> Result<(), String> {
+        use secrets_linux::{Marker, MarkerState};
+        let marker = secrets_linux::read_marker(&self.data_dir)
+            .map_err(|e| secret_failure(secrets_linux::SecretError::Malformed(e)))?;
+        let Some(m) = marker else {
+            return Err(secret_failure(secrets_linux::SecretError::Malformed("marker missing".into())));
+        };
+        if m.state == MarkerState::Disabled {
+            return Ok(());
+        }
+        let Some(id) = m.id.clone() else {
+            return Err(secret_failure(secrets_linux::SecretError::Malformed("marker id missing".into())));
+        };
+        if m.state != MarkerState::Configured {
+            return Err(secret_failure(secrets_linux::SecretError::Malformed(
+                "delete is not allowed in current marker state".into(),
+            )));
+        }
+        secrets_linux::write_marker(&self.data_dir, &Marker {
+            version: 1, state: MarkerState::PendingDelete, id: Some(id.clone()),
+        }).map_err(secret_failure)?;
+        let deleted = secrets_linux::delete_existing(
+            secrets_linux::APPLOCK_SERVICE,
+            secrets_linux::APPLOCK_ACCOUNT,
+        );
+        match deleted {
+            Ok(()) => {
+                secrets_linux::write_marker(&self.data_dir, &Marker {
+                    version: 1, state: MarkerState::Disabled, id: None,
+                }).map_err(secret_failure)?;
+                Ok(())
+            }
+            Err(e) => {
+                // Reconcile the uncertain mutation without blind retry.
+                match Self::raw_lookup(false) {
+                    Ok(None) => {
+                        secrets_linux::write_marker(&self.data_dir, &Marker {
+                            version: 1, state: MarkerState::Disabled, id: None,
+                        }).map_err(secret_failure)?;
+                        Ok(())
+                    }
+                    Ok(Some(bytes)) => {
+                        if Self::parse_record(&bytes, &id).is_ok() {
+                            secrets_linux::write_marker(&self.data_dir, &Marker {
+                                version: 1, state: MarkerState::Configured, id: Some(id),
+                            }).map_err(secret_failure)?;
+                        }
+                        Err(secret_failure(e))
+                    }
+                    Err(_) => Err(secret_failure(e)),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+struct PlatformStore;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl RecordStore for PlatformStore {
+    fn load(&self) -> Result<Option<Record>, String> { Ok(None) }
+    fn create(&self, record: &Record) -> Result<(), String> { self.save(record) }
     fn save(&self, _: &Record) -> Result<(), String> {
         Err("App Lock пока поддерживается только на macOS".into())
     }
-    fn delete(&self) -> Result<(), String> {
-        Ok(())
-    }
+    fn delete(&self) -> Result<(), String> { Ok(()) }
 }
 
 /// A biometric implementation is kept behind a small interface so another
@@ -190,8 +438,7 @@ impl Biometric for PlatformBiometric {
 // Ok(None) is a successful lookup with no item. Err means credentials are unknown.
 type Credentials = Result<Option<Record>, String>;
 
-fn load_credentials(store: &dyn RecordStore) -> Credentials {
-    let record = store.load()?;
+fn validate_credentials(record: Option<Record>) -> Credentials {
     if let Some(record) = &record {
         if record.version != RECORD_VERSION {
             return Err("Неподдерживаемая версия данных App Lock".into());
@@ -200,13 +447,23 @@ fn load_credentials(store: &dyn RecordStore) -> Credentials {
             || !unhex(&record.verifier).is_ok_and(|bytes| bytes.len() == KEY)
             || valid_timeout(record.timeout_secs).is_err()
         {
-            return Err("Данные App Lock в Keychain повреждены".into());
+            return Err("Данные App Lock повреждены".into());
         }
     }
     Ok(record)
 }
 
+fn validate_credentials_result(loaded: Result<Option<Record>, String>) -> Credentials {
+    validate_credentials(loaded?)
+}
+
+fn load_credentials(store: &dyn RecordStore) -> Credentials {
+    validate_credentials_result(store.load())
+}
+
 struct Inner {
+    #[cfg(target_os = "linux")]
+    monitor: linux::Monitor,
     credentials: Credentials,
     locked: bool,
     lock_epoch: u64,
@@ -216,9 +473,34 @@ struct Inner {
 }
 
 impl Inner {
+    fn require_screen(&self) -> Result<(), String> {
+        #[cfg(target_os="linux")]
+        if !self.monitor.ready() {
+            return Err("Приложение заблокировано".into());
+        }
+        Ok(())
+    }
+
+    fn observation(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        { self.monitor.generation }
+        #[cfg(not(target_os = "linux"))]
+        { 0 }
+    }
+
+    fn expired(&self) -> bool {
+        #[cfg(target_os="linux")]
+        if let Ok(Some(record)) = &self.credentials {
+            return !self.monitor.ready() || self.monitor.expired(Duration::from_secs(record.timeout_secs));
+        }
+        false
+    }
+
     fn status(&self, now: Instant, biometric_available: bool) -> LockStatus {
         let record = self.credentials.as_ref().ok().and_then(Option::as_ref);
         LockStatus {
+            #[cfg(target_os = "linux")]
+            screen_ready: self.monitor.ready(),
             configured: record.is_some(),
             locked: self.locked,
             lock_epoch: self.lock_epoch,
@@ -257,10 +539,14 @@ impl Inner {
         self.locked = false;
         self.retry_after = None;
         self.last_activity = now;
+        #[cfg(target_os = "linux")]
+        self.monitor.touch();
     }
 
     fn touch(&mut self, now: Instant) {
-        if !self.locked {
+        if !self.locked && !self.expired() {
+            #[cfg(target_os = "linux")]
+            self.monitor.touch();
             self.last_activity = now;
         }
     }
@@ -271,7 +557,7 @@ pub struct AppLock {
     // Only credential operations take this gate. Status, activity and lock
     // transitions remain responsive while Keychain or Argon2id is running.
     credentials_gate: Mutex<()>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     _instance: Option<nix::fcntl::Flock<std::fs::File>>,
     store: Box<dyn RecordStore>,
     biometric: Arc<dyn Biometric>,
@@ -282,6 +568,8 @@ enum LockSource {
     Manual,
     Idle,
     System,
+    #[cfg(target_os = "linux")]
+    Observation(Option<linux::Sample>),
 }
 
 impl AppLock {
@@ -296,15 +584,51 @@ impl AppLock {
             Flock::lock(file, FlockArg::LockExclusiveNonblock)
                 .map_err(|(_, error)| error.to_string())?
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let instance = crate::secrets_linux::acquire_runtime_guard("applock.guard", true)
+            .map_err(secret_failure)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = data_dir;
-        let lock = Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric));
         #[cfg(target_os = "macos")]
+        let lock = Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric));
+        #[cfg(target_os = "linux")]
+        let lock = {
+            let dir = data_dir.map_err(Clone::clone)?.to_owned();
+            Self::from_parts_deferred(
+                Box::new(PlatformStore::new(&dir)),
+                Arc::new(PlatformBiometric),
+            )
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let lock = Self::from_parts(Box::new(PlatformStore), Arc::new(PlatformBiometric));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let lock = Self {
             _instance: Some(instance),
             ..lock
         };
         Ok(lock)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn from_parts_deferred(store: Box<dyn RecordStore>, biometric: Arc<dyn Biometric>) -> Self {
+        let now = Instant::now();
+        Self {
+            inner: Mutex::new(Inner {
+                monitor: linux::Monitor::new(),
+                credentials: Err(secret_failure(secrets_linux::SecretError::Indeterminate(
+                    "storage check pending".into(),
+                ))),
+                locked: true,
+                lock_epoch: 0,
+                last_activity: now,
+                retry_after: None,
+                biometric_available: biometric.available(),
+            }),
+            credentials_gate: Mutex::new(()),
+            _instance: None,
+            store,
+            biometric,
+        }
     }
 
     fn from_parts(store: Box<dyn RecordStore>, biometric: Arc<dyn Biometric>) -> Self {
@@ -314,6 +638,10 @@ impl AppLock {
         let retry_after = restore_delay(&credentials, now);
         Self {
             inner: Mutex::new(Inner {
+                #[cfg(all(target_os="linux",test))]
+                monitor: linux::Monitor::simulated(),
+                #[cfg(all(target_os="linux",not(test)))]
+                monitor: linux::Monitor::new(),
                 credentials,
                 locked,
                 lock_epoch: 0,
@@ -322,7 +650,7 @@ impl AppLock {
                 biometric_available: biometric.available(),
             }),
             credentials_gate: Mutex::new(()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             _instance: None,
             store,
             biometric,
@@ -340,12 +668,17 @@ impl AppLock {
         inner.status(now, inner.biometric_available)
     }
 
-    fn retry_keychain(&self, now: Instant) -> LockStatus {
+    fn reload_credentials(&self, now: Instant, explicit: bool) -> LockStatus {
         let Ok(_operation) = self.credential_operation() else {
             return self.status(now);
         };
         if self.inner.lock().unwrap().credentials.is_err() {
-            let credentials = load_credentials(self.store.as_ref());
+            let loaded = if explicit {
+                self.store.retry()
+            } else {
+                self.store.load()
+            };
+            let credentials = validate_credentials_result(loaded);
             let mut inner = self.inner.lock().unwrap();
             inner.retry_after = restore_delay(&credentials, now);
             inner.credentials = credentials;
@@ -356,9 +689,31 @@ impl AppLock {
         self.status(now)
     }
 
-    fn verified_pin(&self, pin: &str, now: Instant) -> Result<(Record, u64), String> {
+    fn retry_keychain(&self, now: Instant) -> LockStatus {
+        self.reload_credentials(now, true)
+    }
+
+    pub(crate) fn startup_initialize(&self, now: Instant) -> LockStatus {
+        self.reload_credentials(now, false)
+    }
+
+    fn mutation_error(&self, message: String, _now: Instant) -> String {
+        let mut inner = self.inner.lock().unwrap();
+        inner.locked = true;
+        inner.lock_epoch = inner.lock_epoch.saturating_add(1);
+        inner.credentials = Err(message.clone());
+        inner.retry_after = None;
+        message
+    }
+
+    fn verified_pin(&self, pin: &str, now: Instant, _settings:bool) -> Result<(Record, u64), String> {
         let (mut record, epoch) = {
             let inner = self.inner.lock().unwrap();
+            inner.require_screen()?;
+            #[cfg(target_os="linux")]
+            if _settings && self._instance.is_some() && (inner.locked || inner.expired()) {
+                return Err("Приложение заблокировано".into());
+            }
             let record = inner.record()?;
             if let Some(until) = inner.retry_after.filter(|until| *until > now) {
                 let seconds = until
@@ -372,12 +727,26 @@ impl AppLock {
             (record.clone(), inner.lock_epoch)
         };
 
+        // Never overwrite a missing, replaced or corrupted provider entry
+        // with cached credentials. Only an explicit settings action may prompt.
+        #[cfg(target_os = "linux")]
+        if self._instance.is_some() {
+            let current = if _settings { self.store.retry() } else { self.store.load() };
+            match current {
+                Ok(Some(ref stored)) if *stored == record => self.check_epoch(epoch)?,
+                Ok(_) => return Err(self.mutation_error(secret_failure(
+                    secrets_linux::SecretError::Malformed("credential changed".into())),now)),
+                Err(e) => return Err(self.mutation_error(e,now)),
+            }
+        }
         // Persist the attempt before testing the PIN, including if Fernruf is
         // terminated during Argon2id. A failed Keychain write grants no guess.
         record.failures = record.failures.saturating_add(1);
         let delay = retry_delay(record.failures);
         record.retry_until_ms = wall_ms().saturating_add(delay.as_millis() as u64);
-        self.store.save(&record)?;
+        if let Err(e) = self.store.save(&record) {
+            return Err(self.mutation_error(e, now));
+        }
         {
             let mut inner = self.inner.lock().unwrap();
             inner.credentials = Ok(Some(record.clone()));
@@ -395,7 +764,9 @@ impl AppLock {
     }
 
     fn check_epoch(&self, epoch: u64) -> Result<(), String> {
-        if self.inner.lock().unwrap().lock_epoch != epoch {
+        let inner = self.inner.lock().unwrap();
+        inner.require_screen()?;
+        if inner.lock_epoch != epoch {
             return Err("Приложение заблокировано".into());
         }
         Ok(())
@@ -408,11 +779,13 @@ impl AppLock {
         now: Instant,
     ) -> Result<LockStatus, String> {
         self.check_epoch(epoch)?;
-        self.store.save(&record)?;
+        if let Err(e) = self.store.save(&record) {
+            return Err(self.mutation_error(e, now));
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.credentials = Ok(Some(record));
         inner.retry_after = None;
-        if inner.lock_epoch != epoch {
+        if inner.lock_epoch != epoch || inner.require_screen().is_err() {
             return Err("Приложение заблокировано".into());
         }
         inner.mark_unlocked(now);
@@ -435,7 +808,7 @@ impl AppLock {
         action: impl FnOnce(u64) -> Result<T, String>,
     ) -> Result<T, String> {
         let inner = self.inner.lock().unwrap();
-        if inner.locked {
+        if inner.locked || inner.expired() {
             return Err("Приложение заблокировано".into());
         }
         action(inner.lock_epoch)
@@ -453,26 +826,42 @@ impl AppLock {
             .then_some(())
             .ok_or("PIN должен состоять из 6 цифр")?;
         let _operation = self.credential_operation()?;
-        {
+        let (epoch, observation) = {
             let inner = self.inner.lock().unwrap();
             if inner.credentials.as_ref().map_err(Clone::clone)?.is_some() {
                 return Err("PIN уже настроен".into());
             }
             if biometric && !inner.biometric_available {
-                return Err("Touch ID недоступен на этом Mac".into());
+                return Err("Touch ID недоступен".into());
             }
+            inner.require_screen()?;
+            (inner.lock_epoch, inner.observation())
+        };
+        #[cfg(target_os="linux")]
+        if self._instance.is_some() {
+            if let Err(e) = self.store.retry().and_then(|item| if item.is_none(){Ok(())}else{Err("PIN уже настроен".into())}) {
+                return Err(self.mutation_error(e,now));
+            }
+            self.check_epoch(epoch)?;
         }
         let record = new_record(pin, timeout_secs, biometric)?;
-        self.store.create(&record)?;
+        if let Err(e) = self.store.create(&record) {
+            return Err(self.mutation_error(e, now));
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.credentials = Ok(Some(record));
-        inner.mark_unlocked(now);
+        if inner.observation() != observation || inner.lock_epoch != epoch || inner.require_screen().is_err() {
+            inner.locked = true;
+            inner.lock_epoch += 1;
+        } else {
+            inner.mark_unlocked(now);
+        }
         Ok(inner.status(now, inner.biometric_available))
     }
 
     pub fn unlock(&self, pin: &str, now: Instant) -> Result<LockStatus, String> {
         let _operation = self.credential_operation()?;
-        let (record, epoch) = self.verified_pin(pin, now)?;
+        let (record, epoch) = self.verified_pin(pin, now, false)?;
         self.finish_unlock(record, epoch, now)
     }
 
@@ -505,9 +894,9 @@ impl AppLock {
         }
         let _operation = self.credential_operation()?;
         if biometric && !self.inner.lock().unwrap().biometric_available {
-            return Err("Touch ID недоступен на этом Mac".into());
+            return Err("Touch ID недоступен".into());
         }
-        let (mut record, epoch) = self.verified_pin(current_pin, now)?;
+        let (mut record, epoch) = self.verified_pin(current_pin, now, true)?;
         if let Some(pin) = new_pin {
             record = new_record(pin, timeout_secs, biometric)?;
         } else {
@@ -515,7 +904,9 @@ impl AppLock {
             record.biometric = biometric;
         }
         self.check_epoch(epoch)?;
-        self.store.save(&record)?;
+        if let Err(e) = self.store.save(&record) {
+            return Err(self.mutation_error(e, now));
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.credentials = Ok(Some(record));
         inner.retry_after = None;
@@ -524,12 +915,14 @@ impl AppLock {
 
     pub fn disable(&self, current_pin: &str, now: Instant) -> Result<LockStatus, String> {
         let _operation = self.credential_operation()?;
-        let (_, epoch) = self.verified_pin(current_pin, now)?;
+        let (_, epoch) = self.verified_pin(current_pin, now, true)?;
         self.check_epoch(epoch)?;
         // A verified, epoch-checked request owns this mutation under credentials_gate.
         // Deletion is the single durable commit. Locks arriving during the call
         // revoke the old epoch but must never trigger a fallible compensating create.
-        self.store.delete()?;
+        if let Err(e) = self.store.delete() {
+            return Err(self.mutation_error(e, now));
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.credentials = Ok(None);
         inner.retry_after = None;
@@ -544,6 +937,14 @@ impl AppLock {
         invalidate_terminals: impl FnOnce(),
     ) -> Option<LockStatus> {
         let mut inner = self.inner.lock().unwrap();
+        #[cfg(target_os="linux")]
+        if let LockSource::Observation(sample) = source {
+            if !inner.monitor.observe(sample) { return None; }
+            if matches!(inner.credentials, Ok(None)) {
+                // The monitor generation alone invalidates pending setup.
+                return None;
+            }
+        }
         if inner.locked {
             // A new explicit or system lock invalidates authentication already in flight.
             if !matches!(source, LockSource::Idle) {
@@ -554,6 +955,7 @@ impl AppLock {
         }
         let record = inner.record().ok()?;
         if matches!(source, LockSource::Idle)
+            && !inner.expired()
             && now.saturating_duration_since(inner.last_activity)
                 < Duration::from_secs(record.timeout_secs)
         {
@@ -706,7 +1108,7 @@ fn screen_locked() -> bool {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os="linux")))]
 fn screen_locked() -> bool {
     false
 }
@@ -721,12 +1123,32 @@ fn clear_sensitive_caches(app: &AppHandle) {
     let _ = app;
 }
 
+fn revoke_terminals(app: &AppHandle) {
+    let terminals=app.state::<crate::terminal::TerminalState>();
+    #[cfg(target_os = "linux")]
+    terminals.revoke_document(false);
+    #[cfg(not(target_os = "linux"))]
+    terminals.invalidate();
+}
+
 fn lock_and_notify(app: &AppHandle, source: LockSource, now: Instant) {
-    let Some(status) = app.state::<AppLock>().enter_lock(source, now, || {
-        app.state::<crate::terminal::TerminalState>().invalidate();
-    }) else {
-        return;
-    };
+    let Some(status) = app.state::<AppLock>().enter_lock(source, now, || revoke_terminals(app))
+    else { return };
+    notify_revoked(app, status);
+}
+
+fn notify_revoked(app:&AppHandle,status:LockStatus) {
+    #[cfg(target_os = "linux")]
+    {
+        let handle=app.clone();
+        tauri::async_runtime::spawn_blocking(move||{
+            handle.state::<crate::terminal::TerminalState>().retire_documents();
+        });
+        crate::ssh_runner::stop_requests(false);
+        app.state::<crate::sync::Service>().invalidate(false);
+        app.state::<crate::sftp::Manager>().invalidate(false);
+        app.state::<crate::backup::Backup>().invalidate(false);
+    }
     clear_sensitive_caches(app);
     let _ = app.emit("applock-locked", status);
 }
@@ -735,6 +1157,17 @@ fn lock_event(slept: bool, screen_locked_now: bool, was_screen_locked: bool) -> 
     slept || (screen_locked_now && !was_screen_locked)
 }
 
+#[cfg(target_os="linux")]
+pub fn spawn_watcher(app:AppHandle){
+    linux::start(app.clone());
+    // Separate from the bus worker so a stuck peer cannot stall idle revocation.
+    let _=std::thread::Builder::new().name("linux-idle".into()).spawn(move||loop{
+        std::thread::sleep(Duration::from_millis(500));
+        lock_and_notify(&app,LockSource::Idle,Instant::now());
+    });
+}
+
+#[cfg(not(target_os="linux"))]
 pub fn spawn_watcher(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("applock-watcher".into())
@@ -767,7 +1200,19 @@ pub fn spawn_watcher(app: AppHandle) {
 pub async fn applock_status(
     app: AppHandle,
     retry_keychain: Option<bool>,
+    rendered_epoch: Option<u64>,
+    startup_locale: Option<String>,
 ) -> Result<LockStatus, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(locale) = startup_locale {
+        crate::show_startup_restore(&app, None, Some(&locale));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = startup_locale;
+    #[cfg(target_os="linux")]
+    if let Some(epoch) = rendered_epoch {linux::rendered(&app, epoch);}
+    #[cfg(not(target_os="linux"))]
+    let _ = rendered_epoch;
     if retry_keychain == Some(true) {
         return blocking(move || Ok(app.state::<AppLock>().retry_keychain(Instant::now()))).await;
     }
@@ -790,6 +1235,21 @@ where
     }
 }
 
+async fn credential_task(app:AppHandle, task:impl FnOnce(&AppHandle)->Result<LockStatus,String>+Send+'static)->Result<LockStatus,String>{
+    blocking(move || {
+        let result=task(&app);
+        #[cfg(target_os="linux")]
+        {
+            let state=app.state::<AppLock>().status(Instant::now());
+            if state.locked && (state.error.is_some() || result.is_ok()) {
+                revoke_terminals(&app);
+                notify_revoked(&app,state);
+            }
+        }
+        result
+    }).await
+}
+
 #[tauri::command]
 pub async fn applock_setup(
     app: AppHandle,
@@ -798,7 +1258,7 @@ pub async fn applock_setup(
     biometric: bool,
 ) -> Result<LockStatus, String> {
     // PIN hashing is intentionally slow, so keep it off the UI and async runtimes.
-    blocking(move || {
+    credential_task(app, move |app| {
         app.state::<AppLock>()
             .setup(&pin, timeout_secs, biometric, Instant::now())
     })
@@ -807,9 +1267,9 @@ pub async fn applock_setup(
 
 #[tauri::command]
 pub async fn applock_unlock(app: AppHandle, pin: String) -> Result<LockStatus, String> {
-    blocking(move || {
+    credential_task(app, move |app| {
         let status = app.state::<AppLock>().unlock(&pin, Instant::now())?;
-        crate::check_pending_restore(&app);
+        crate::check_pending_restore(app);
         Ok(status)
     })
     .await
@@ -817,10 +1277,10 @@ pub async fn applock_unlock(app: AppHandle, pin: String) -> Result<LockStatus, S
 
 #[tauri::command]
 pub async fn applock_biometric_unlock(app: AppHandle) -> Result<LockStatus, String> {
-    blocking(move || {
+    credential_task(app, move |app| {
         let lock = app.state::<AppLock>();
         let status = lock.unlock_biometric("разблокировать Fernruf")?;
-        crate::check_pending_restore(&app);
+        crate::check_pending_restore(app);
         Ok(status)
     })
     .await
@@ -834,7 +1294,9 @@ pub async fn applock_update(
     timeout_secs: u64,
     biometric: bool,
 ) -> Result<LockStatus, String> {
-    blocking(move || {
+    credential_task(app, move |app| {
+        #[cfg(target_os = "linux")]
+        app.state::<AppLock>().guard(Instant::now())?;
         app.state::<AppLock>().update(
             &current_pin,
             new_pin.as_deref(),
@@ -848,7 +1310,11 @@ pub async fn applock_update(
 
 #[tauri::command]
 pub async fn applock_disable(app: AppHandle, current_pin: String) -> Result<LockStatus, String> {
-    blocking(move || app.state::<AppLock>().disable(&current_pin, Instant::now())).await
+    credential_task(app, move |app| {
+        #[cfg(target_os = "linux")]
+        app.state::<AppLock>().guard(Instant::now())?;
+        app.state::<AppLock>().disable(&current_pin, Instant::now())
+    }).await
 }
 
 #[tauri::command]
@@ -1085,6 +1551,31 @@ pub(crate) mod tests {
             assert!(authentication.join().unwrap().is_err());
             assert!(app.status(now).locked);
         });
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn linux_screen_loss_blocks_ipc_stale_pin_and_automatic_resume() {
+        let app=app();
+        let now=Instant::now();
+        app.inner.lock().unwrap().monitor=linux::Monitor::new();
+        assert!(app.guard(now).is_ok());
+        assert!(app.setup("123456",300,false,now).is_err());
+        let snapshot=||LockSource::Observation(linux::Sample::read());
+        app.enter_lock(snapshot(),now,||{});
+        assert!(!app.setup("123456",300,false,now).unwrap().locked);
+        let epoch=app.with_unlocked_epoch(Ok).unwrap();
+        let record=app.inner.lock().unwrap().record().unwrap().clone();
+        let mut revoked=false;
+        let lost=app.enter_lock(LockSource::Observation(None),now,||revoked=true).unwrap();
+        assert!(revoked && lost.locked && lost.lock_epoch>epoch);
+        assert!(app.enter_lock(LockSource::Observation(None),now,||panic!()).is_none());
+        assert!(app.unlock("123456",now).is_err());
+        assert!(app.with_unlocked::<()>(||panic!()).is_err());
+        app.enter_lock(snapshot(),now,||{});
+        assert!(app.finish_unlock(record,epoch,now).is_err());
+        assert!(app.guard(now).is_err());
+        assert!(!app.unlock("123456",now).unwrap().locked);
     }
 
     #[test]
@@ -1354,5 +1845,149 @@ pub(crate) mod tests {
         assert!(lock_event(false, true, false));
         assert!(!lock_event(false, true, true));
         assert!(!lock_event(false, false, false));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_s2_tests {
+    use super::*;
+
+    #[test]
+    fn linux_applock_new_is_deferred_and_single_instance() {
+        if std::env::var("FERNRUF_REAL_KEYRING").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fernruf-applock-new-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let app = AppLock::new(Ok(dir.as_path())).unwrap();
+        let before = app.status(Instant::now());
+        assert!(before.locked && before.error.is_some(), "startup state must be closed before background load");
+        // Second instance must be refused by the runtime credential guard.
+        assert!(AppLock::new(Ok(dir.as_path())).is_err());
+        let after = app.startup_initialize(Instant::now());
+        assert!(!after.locked && !after.configured && after.error.is_none());
+        let marker = secrets_linux::read_marker(&dir).unwrap().unwrap();
+        assert_eq!(marker.state, secrets_linux::MarkerState::Disabled);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_applock_marker_fsm_with_real_provider() {
+        if std::env::var("FERNRUF_REAL_KEYRING").as_deref() != Ok("1") {
+            return;
+        }
+        use secrets_linux::{Marker, MarkerState};
+        let dir = std::env::temp_dir().join(format!("fernruf-applock-s2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let make = || AppLock::from_parts(
+            Box::new(PlatformStore::new(&dir)),
+            Arc::new(PlatformBiometric),
+        );
+        // clean install: marker missing + confirmed absence -> durable disabled, unlocked.
+        let app = make();
+        let st = app.status(Instant::now());
+        assert_eq!(st.error, None);
+        assert!(!st.locked && !st.configured);
+        let marker = secrets_linux::read_marker(&dir).unwrap().unwrap();
+        assert_eq!(marker.state, MarkerState::Disabled);
+
+        // setup: durable pending-create -> provider create -> configured binding.
+        let st = app.setup("123456", 300, false, Instant::now()).unwrap();
+        assert!(st.configured && !st.locked);
+        let marker = secrets_linux::read_marker(&dir).unwrap().unwrap();
+        assert_eq!(marker.state, MarkerState::Configured);
+        let id = marker.id.clone().unwrap();
+        assert!(secrets_linux::valid_binding_id(&id));
+
+        // restart: locked, failed PIN persists before verification and across restart.
+        let app2 = make();
+        let st = app2.status(Instant::now());
+        assert!(st.locked && st.configured && st.error.is_none());
+        assert!(app2.unlock("000000", Instant::now()).is_err());
+        let stored = PlatformStore::new(&dir).load().unwrap().unwrap();
+        assert_eq!(stored.failures, 1, "failed PIN attempt must be persisted before verification");
+        let app3 = make();
+        let st3 = app3.status(Instant::now());
+        assert!(st3.locked && st3.error.is_none());
+        let now = Instant::now() + Duration::from_secs(400);
+        let st = app3.unlock("123456", now).unwrap();
+        assert!(!st.locked);
+        app3.update("123456", Some("654321"), 600, false, now).unwrap();
+        let st = app3.disable("654321", now).unwrap();
+        assert!(!st.configured && !st.locked);
+        let marker = secrets_linux::read_marker(&dir).unwrap().unwrap();
+        assert_eq!(marker.state, MarkerState::Disabled);
+        assert!(matches!(
+            secrets_linux::lookup(secrets_linux::APPLOCK_SERVICE, secrets_linux::APPLOCK_ACCOUNT),
+            Ok(None)
+        ));
+        let app4 = make();
+        let st = app4.status(Instant::now());
+        assert!(!st.locked && !st.configured && st.error.is_none());
+
+        // pending-create with confirmed matching provider record -> configured, locked,
+        // PIN required (setup interrupted between provider mutation and durable result).
+        let record = new_record("111111", 300, false).unwrap();
+        let pid = uuid::Uuid::new_v4().to_string();
+        let envelope = serde_json::to_vec(&LinuxRecord {
+            version: 1, binding: pid.clone(), record: record.clone(),
+        }).unwrap();
+        secrets_linux::create_exclusive(
+            secrets_linux::APPLOCK_SERVICE,
+            secrets_linux::APPLOCK_ACCOUNT,
+            &envelope,
+            "Fernruf App Lock PIN",
+        ).unwrap();
+        secrets_linux::write_marker(&dir, &Marker {
+            version: 1, state: MarkerState::PendingCreate, id: Some(pid.clone()),
+        }).unwrap();
+        let app5 = make();
+        let st = app5.status(Instant::now());
+        assert!(st.locked && st.configured && st.error.is_none());
+        let st_now = app5.status(Instant::now());
+        // marker was reconciled to configured
+        let marker = secrets_linux::read_marker(&dir).unwrap().unwrap();
+        assert_eq!(marker.state, MarkerState::Configured);
+        assert!(st_now.error.is_none());
+
+        // pending-delete with matching record still present -> configured (PIN needed).
+        secrets_linux::write_marker(&dir, &Marker {
+            version: 1, state: MarkerState::PendingDelete, id: Some(pid.clone()),
+        }).unwrap();
+        let app6 = make();
+        let st6 = app6.status(Instant::now());
+        assert!(st6.locked && st6.configured && st6.error.is_none());
+        assert_eq!(secrets_linux::read_marker(&dir).unwrap().unwrap().state, MarkerState::Configured);
+
+        // wrong binding id -> fail closed.
+        secrets_linux::write_marker(&dir, &Marker {
+            version: 1, state: MarkerState::Configured, id: Some(uuid::Uuid::new_v4().to_string()),
+        }).unwrap();
+        let app7 = make();
+        let st7 = app7.status(Instant::now());
+        assert!(st7.locked && st7.error.is_some());
+
+        // configured but provider record missing -> fail closed.
+        secrets_linux::delete_existing(
+            secrets_linux::APPLOCK_SERVICE,
+            secrets_linux::APPLOCK_ACCOUNT,
+        ).unwrap();
+        secrets_linux::write_marker(&dir, &Marker {
+            version: 1, state: MarkerState::Configured, id: Some(pid.clone()),
+        }).unwrap();
+        let app8 = make();
+        let st8 = app8.status(Instant::now());
+        assert!(st8.locked && st8.error.is_some());
+
+        // pending-create with confirmed absence -> disabled/unlocked.
+        secrets_linux::write_marker(&dir, &Marker {
+            version: 1, state: MarkerState::PendingCreate, id: Some(uuid::Uuid::new_v4().to_string()),
+        }).unwrap();
+        let app9 = make();
+        let st9 = app9.status(Instant::now());
+        assert!(!st9.locked && !st9.configured && st9.error.is_none());
+        assert_eq!(secrets_linux::read_marker(&dir).unwrap().unwrap().state, MarkerState::Disabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

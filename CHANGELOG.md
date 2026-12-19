@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.9.0 Release · 2026-12-19 (UTC+3)
+
+- Linux desktop release for Debian 13 and Ubuntu 26.04, built from the
+  `linux-port` tree with security guarantees L01–L07 preserved.
+- The native SSH restore warning at startup uses the saved language (RU, EN,
+  DE or Simplified Chinese). SSH stays blocked while recovery is pending.
+  If the interface does not supply a language within 15 seconds, the warning
+  appears in English.
+- Unified shared control styles for native inputs, selects and buttons. Native
+  `<select>` controls now follow the active light or dark color scheme with
+  readable foreground, chevron, option, hover, focus and disabled states.
+- Restored full surface, border, hover, focus and disabled styling for `+ SSH`
+  and `+ Terminal` and all shared button variants; long labels wrap instead of
+  overflowing.
+- Replaced macOS-only wording with platform-neutral text in all four languages,
+  including the TOFU confirmation hint and App Lock error messages.
+- Full SHA256 fingerprints wrap only between balanced character groups, keeping
+  the exact value, alignment and copy/selection behavior at any window width.
+- Localized the SFTP recovery-pending warning and remaining sentence-style
+  restore diagnostics in RU, EN, DE and ZH-CN; regression checks now cover
+  English-only backend messages, not just Cyrillic ones.
+- Added a unified `.fr-btn-danger` modifier for destructive confirmations
+  (delete host/workspace/SFTP entries, overwrite replacement, closing terminal
+  confirmation, overwrite import) with fixed, accent-independent contrast in
+  both themes.
+- Reproducible Debian 13 AppImage packaging from pinned trixie/trixie-security
+  snapshots, verified APT settings and signatures, locked package/runtime/base
+  hashes, deterministic SquashFS options and fail-closed input validation.
+- Backup recovery status (`backup_reconcile`) now passes through `backend()` so
+  four-parameter `SSH remains blocked…` instructions are localized while
+  preserving both file paths.
+- Path-prefixed `Missing or invalid recovery identity…` errors now match a fixed
+  suffix in backend localization, preserving exact paths including spaces and
+  colons in RU, EN, DE and ZH-CN.
+- Version 0.9.0 across the application, Debian package and AppImage metadata.
+
 ## 0.8.6 RC · 2026-12-12
 
 - SFTP now checks the identity of the destination before replacing it during a rename on supported OpenSSH servers. Interrupted transfers retain recovery information.

@@ -110,8 +110,8 @@
   .tab.local .dot { color: var(--muted-foreground); }
   .tab.local.active .dot { color: var(--ring); }
   .rename {
-    font: inherit; color: var(--text); background: var(--panel);
-    border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; width: 150px;
+    color: var(--text); background: var(--panel);
+    border-color: var(--ring); border-radius: 8px; padding: 2px 6px; width: 150px;
   }
   .open { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; margin-bottom: 12px; }
 </style>

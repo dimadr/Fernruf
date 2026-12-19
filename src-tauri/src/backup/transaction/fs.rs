@@ -38,6 +38,39 @@ pub fn optional<T>(r: Result<T>) -> Result<Option<T>> {
         other => other.map(Some),
     }
 }
+#[cfg(target_os = "linux")]
+extern "C" fn lease_sigio_noop(_: libc::c_int) {}
+
+/// Install a single empty SA_RESTART SIGIO handler before the first lease.
+/// Never overwrite an existing foreign handler: fail closed instead.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_sigio_handler() -> Result<()> {
+    use std::sync::OnceLock;
+    static READY: OnceLock<std::result::Result<(), i32>> = OnceLock::new();
+    let result = *READY.get_or_init(|| unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGIO, std::ptr::null(), &mut old) != 0 {
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        let handler = lease_sigio_noop as *const () as usize;
+        if old.sa_sigaction == handler {
+            return Ok(());
+        }
+        if old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN {
+            return Err(libc::EBUSY);
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGIO, &action, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        Ok(())
+    });
+    result.map_err(|code| error(format!("SIGIO handler conflict: {}", io::Error::from_raw_os_error(code))))
+}
+
 pub struct Dir(pub(crate) File);
 impl Dir {
     pub fn home(path: &Path) -> Result<Self> {
@@ -84,8 +117,26 @@ impl Dir {
     }
     pub fn private(&self) -> Result<()> {
         let m = self.0.metadata()?;
-        if m.mode() & 0o7777 != 0o700 || m.uid() != unsafe { libc::geteuid() } {
+        if !m.is_dir() || m.mode() & 0o7777 != 0o700 || m.uid() != unsafe { libc::geteuid() } {
             return Err(error("Unsafe restore directory permissions or owner"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            let fd = self.0.as_raw_fd();
+            for attr in ["system.posix_acl_access", "system.posix_acl_default"] {
+                let attr = CString::new(attr).unwrap();
+                let size = unsafe { libc::fgetxattr(fd, attr.as_ptr(), std::ptr::null_mut(), 0) };
+                if size > 0 {
+                    return Err(error("Unsafe restore directory ACL"));
+                }
+                if size < 0 {
+                    let cause = io::Error::last_os_error();
+                    if cause.raw_os_error() != Some(libc::ENODATA) {
+                        return Err(error(format!("Cannot confirm restore directory ACL: {cause}")));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -170,11 +221,119 @@ impl Dir {
             .map_err(|e| error(format!("Restore cleanup deferred; close open files: {e}")))?;
         self.sync()
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(target_os = "linux")]
+    pub fn quiesce(&self, slot: &str, witness: &str) -> Result<()> {
+        // Support probe for a fresh private file: F_WRLCK must be available and
+        // immediately releasable. Data is not changed here.
+        ensure_sigio_handler()?;
+        let Some(file) = optional(self.file(slot))? else {
+            return if optional(self.file(witness))?.is_none() {
+                Ok(())
+            } else {
+                Err(error("Restore cleanup witness has no corresponding file"))
+            };
+        };
+        let fd = file.as_raw_fd();
+        status(unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) })?;
+        let state = unsafe { libc::fcntl(fd, libc::F_GETLEASE) };
+        let release = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+        if state != libc::F_WRLCK {
+            status(release)?;
+            return Err(error("Filesystem lacks busy-file protection"));
+        }
+        status(release)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     pub fn quiesce(&self, _: &str, _: &str) -> Result<()> {
-        if cfg!(test) {
-            Ok(())
-        } else {
+        Err(error("Busy-file protection unavailable"))
+    }
+    #[cfg(target_vendor = "apple")]
+    pub fn restore_cleared_mode(&self, _: &str, _: u32) -> Result<()> {
+        Ok(())
+    }
+    /// Linux: restore mode if a previous attempt crashed after fchmod(0)
+    /// but before unlinking the private displaced inode.
+    #[cfg(target_os = "linux")]
+    pub fn restore_cleared_mode(&self, slot: &str, mode: u32, expected: (u64, u64)) -> Result<()> {
+        let Some(file) = optional(self.open(slot, libc::O_PATH))? else { return Ok(()) };
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() }
+            || (m.dev(), m.ino()) != expected || mode & !0o777 != 0 {
+            return Err(error("Unexpected recovery file identity, owner, links or mode"));
+        }
+        if m.mode() & 0o7777 == 0 && mode != 0 {
+            // O_PATH cannot be passed to fchmod. procfs dereferences only
+            // this still-owned descriptor, even if the slot has been renamed.
+            let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+            std::fs::set_permissions(&pinned, std::fs::Permissions::from_mode(mode))?;
+            if file.metadata()?.mode() & 0o7777 != mode {return Err(error("Mode recovery failed"));}
+            self.sync()?;
+        }
+        Ok(())
+    }
+    /// Capture a displaced private inode under a write lease. On macOS this is
+    /// the existing busy-file probe plus an open of the retained slot; on Linux
+    /// the returned guard keeps the lease until the caller verifies content and
+    /// retires the slot. Linux returns an error (preserving the slot) on any
+    /// existing opener, mapping, hardlink, foreign owner or lease break.
+    pub fn quiesce_lock(&self, slot: &str, witness: &str) -> Result<Option<QuiesceGuard>> {
+        #[cfg(target_os = "linux")]
+        {
+            ensure_sigio_handler()?;
+            let Some(file) = optional(self.file(slot))? else {
+                return if optional(self.file(witness))?.is_none() {
+                    Ok(None)
+                } else {
+                    Err(error("Restore cleanup witness has no corresponding file"))
+                };
+            };
+            if optional(self.file(witness))?.is_some() {
+                return Err(error("Unexpected links on displaced restore file"));
+            }
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(error("Unexpected links on displaced restore file"));
+            }
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(error("Unexpected owner on displaced restore file"));
+            }
+            let fd = file.as_raw_fd();
+            if let Err(e) = status(unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) }) {
+                let code = e.raw_os_error().unwrap_or(0);
+                if matches!(code, libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) {
+                    return Err(error(format!("Filesystem lacks lease support: {e}")));
+                }
+                return Err(error(format!("Restore cleanup deferred; close open files: {e}")));
+            }
+            let state = unsafe { libc::fcntl(fd, libc::F_GETLEASE) };
+            if state != libc::F_WRLCK {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+                return Err(error("Restore cleanup deferred; close open files: lease broken"));
+            }
+            Ok(Some(QuiesceGuard {
+                dir: Self(self.0.try_clone()?),
+                slot: slot.to_string(),
+                file,
+                mode: meta.mode() & 0o7777,
+                lease: true,
+                zeroed: false,
+            }))
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            self.quiesce(slot, witness)?;
+            let Some(file) = optional(self.file(slot))? else {
+                return Ok(None);
+            };
+            Ok(Some(QuiesceGuard {
+                dir: Self(self.0.try_clone()?),
+                slot: slot.to_string(),
+                file,
+            }))
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        {
+            let _ = (slot, witness);
             Err(error("Busy-file protection unavailable"))
         }
     }
@@ -248,6 +407,183 @@ impl Dir {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) static RETAINED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub struct Retention {
+    pool: Dir,
+    slot: Dir,
+    id: String,
+    moved: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Retention {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = self.slot.discard("manifest.json", false)
+                .and_then(|_| self.pool.discard(&self.id, true));
+        }
+    }
+}
+
+pub struct QuiesceGuard {
+    dir: Dir,
+    slot: String,
+    file: File,
+    #[cfg(target_os = "linux")]
+    mode: u32,
+    #[cfg(target_os = "linux")]
+    lease: bool,
+    #[cfg(target_os = "linux")]
+    zeroed: bool,
+}
+
+#[cfg(test)]
+fn test_quiesce_cut(point: &str) {
+    if std::env::var("FERNRUF_TEST_QUIESCE_CUT").as_deref() == Ok(point) {
+        unsafe {
+            libc::raise(libc::SIGKILL);
+        }
+        panic!("SIGKILL failed");
+    }
+}
+
+impl QuiesceGuard {
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lease_state(&self) -> i32 {
+        unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETLEASE) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_mode(&mut self) {
+        if self.zeroed {
+            unsafe {
+                libc::fchmod(self.file.as_raw_fd(), self.mode as libc::mode_t);
+            }
+            self.zeroed = false;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release(&mut self) {
+        if self.lease {
+            unsafe {
+                libc::fcntl(self.file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK);
+            }
+            self.lease = false;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn same_inode(&self) -> Result<bool> {
+        let meta = self.file.metadata()?;
+        let name = name(&self.slot)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                self.dir.0.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Ok(false);
+        }
+        Ok(st.st_dev as u64 == meta.dev() && st.st_ino as u64 == meta.ino() && st.st_nlink == 1)
+    }
+
+    // A pending open can already have passed DAC before reaching break_lease.
+    // Never unlink the displaced inode, even after a successful lease check.
+    #[cfg(target_os = "linux")]
+    pub fn reserve(&self, root: &Dir, target: &str) -> Result<Retention> {
+        let pool = root.ensure(".fernruf-retained")?;
+        pool.private()?;
+        pool.lock(true)?;
+        // Bound the number of retained originals per destination directory.
+        // Never rotate by age or silently evict an unresolved original.
+        let mut count = 0;
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}",pool.0.as_raw_fd()))? {
+            entry?;
+            count += 1;
+            if count >= 256 {
+                return Err(error("Review .fernruf-retained before replacing more files"));
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        pool.mkdir(&id)?;
+        let slot = pool.dir(&id)?;
+        slot.private()?;
+        let meta = self.file.metadata()?;
+        let record = serde_json::json!({
+            "version":1,"target":target,"device":meta.dev(),"inode":meta.ino(),
+            "mode":format!("{:o}", self.mode),"size":meta.len(),
+            "mtime":[meta.mtime(),meta.mtime_nsec()]
+        });
+        slot.write("manifest.json", &serde_json::to_vec(&record)?, 0o600)?;
+        Ok(Retention { pool, slot, id, moved:false })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn retire(mut self, mut pending: Retention) -> Result<()> {
+        if self.lease_state() != libc::F_WRLCK || !self.same_inode()? {
+            return Err(error("Restore cleanup deferred; close open files"));
+        }
+        #[cfg(test)]
+        test_quiesce_cut("before-fchmod");
+        status(unsafe { libc::fchmod(self.file.as_raw_fd(), 0) })?;
+        self.zeroed = true;
+        self.file.sync_all()?;
+        #[cfg(test)]
+        test_quiesce_cut("after-fchmod");
+        if self.lease_state() != libc::F_WRLCK || !self.same_inode()? {
+            return Err(error("Restore cleanup deferred; close open files"));
+        }
+        #[cfg(test)]
+        test_quiesce_cut("before-unlink");
+        // Mark the move before either fsync. A failed fsync must leave both
+        // the manifest and the original available, with permissions closed.
+        status(unsafe { libc::syscall(libc::SYS_renameat2,
+            self.dir.0.as_raw_fd(),name(&self.slot)?.as_ptr(),
+            pending.slot.0.as_raw_fd(),name("original")?.as_ptr(),libc::RENAME_NOREPLACE) as i32 })?;
+        pending.moved = true;
+        self.zeroed = false;
+        #[cfg(test)]
+        test_quiesce_cut("after-unlink");
+        pending.slot.sync()?;
+        self.dir.sync()?;
+        #[cfg(test)]
+        test_quiesce_cut("after-sync");
+        self.release();
+        if let Some(notify) = RETAINED.get() { notify(); }
+        Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub fn retire(self) -> Result<()> {
+        self.dir.discard(&self.slot, false)
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    pub fn retire(self) -> Result<()> {
+        Err(error("Busy-file protection unavailable"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for QuiesceGuard {
+    fn drop(&mut self) {
+        self.restore_mode();
+        self.release();
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     pub version: FileVersion,
@@ -261,21 +597,183 @@ impl Stamp {
         self.version == version && self.digest == other.digest
     }
 }
-pub fn capture(dir: &Dir, n: &str) -> Result<(Stamp, Zeroizing<Vec<u8>>)> {
-    let file = dir.file(n)?;
+pub fn capture_file(file: &File) -> Result<(Stamp, Zeroizing<Vec<u8>>)> {
     let m = file.metadata()?;
     if m.nlink() != 1 || m.mode() & 0o7000 != 0 || m.len() > MAX_PLAIN as u64 {
         return Err(error("Unsupported restore target size, mode or link count"));
     }
     let version = FileVersion::from(&m);
     let mut data = Zeroizing::new(Vec::new());
-    (&file).take(MAX_PLAIN as u64 + 1).read_to_end(&mut data)?;
+    (&*file).take(MAX_PLAIN as u64 + 1).read_to_end(&mut data)?;
     if data.len() as u64 != version.size || version != FileVersion::from(&file.metadata()?) {
         return Err(error("Restore target changed while being read"));
     }
     let digest = Sha256::digest(&*data).into();
     Ok((Stamp { version, digest }, data))
 }
+pub fn capture(dir: &Dir, n: &str) -> Result<(Stamp, Zeroizing<Vec<u8>>)> {
+    let file = dir.file(n)?;
+    capture_file(&file)
+}
 pub fn stamp(dir: &Dir, n: &str) -> Result<Option<Stamp>> {
     optional(capture(dir, n)).map(|r| r.map(|(s, _)| s))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new() -> (Self, Dir) {
+            let path = std::env::temp_dir().join(format!("fernruf-fs-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            let dir = Dir::home(&path).unwrap();
+            (Self(path.clone()), dir)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn retire(guard:QuiesceGuard,dir:&Dir)->Result<()> {
+        let pending=guard.reserve(dir,"test")?;
+        guard.retire(pending)
+    }
+    #[test]
+    fn guard_retire_blocks_opath_reopen_and_removes_slot() {
+        let (tmp, dir) = Tmp::new();
+        dir.write("slot", b"old", 0o600).unwrap();
+        let name = CString::new("slot").unwrap();
+        let op = unsafe {
+            libc::openat(
+                dir.0.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC,
+                0,
+            )
+        };
+        assert!(op >= 0);
+        assert_eq!(std::fs::read(tmp.0.join("slot")).unwrap(), b"old");
+        let guard = dir.quiesce_lock("slot", "witness").unwrap().unwrap();
+        retire(guard, &dir).unwrap();
+        let proc_path = CString::new(format!("/proc/self/fd/{op}")).unwrap();
+        let fd = unsafe {
+            libc::open(
+                proc_path.as_ptr(),
+                libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC,
+            )
+        };
+        let err = if fd >= 0 {
+            unsafe { libc::close(fd) };
+            0
+        } else {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        };
+        let held = std::fs::metadata(format!("/proc/self/fd/{op}")).unwrap();
+        let retained=std::fs::read_dir(tmp.0.join(".fernruf-retained")).unwrap()
+            .next().unwrap().unwrap().path();
+        let saved=std::fs::metadata(retained.join("original")).unwrap();
+        assert_eq!((saved.dev(),saved.ino(),saved.nlink()),(held.dev(),held.ino(),1));
+        assert_eq!(saved.mode() & 0o7777,0);
+        assert!(retained.join("manifest.json").is_file());
+        unsafe { libc::close(op) };
+        assert_eq!(err, libc::EACCES, "O_PATH reopen after fchmod(0) must be denied");
+        assert!(!tmp.0.join("slot").exists());
+        assert!(!tmp.0.join("witness").exists());
+    }
+
+    fn blocked_writer(path: PathBuf, start: mpsc::Receiver<()>, done: mpsc::Sender<std::result::Result<(), std::io::Error>>) {
+        let _ = start.recv();
+        let result = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+            f.write_all(b"LATE")?;
+            f.sync_all()
+        })();
+        let _ = done.send(result);
+    }
+
+    #[test]
+    fn guard_retire_detects_pending_open_preserves_slot_and_mode() {
+        let (tmp, dir) = Tmp::new();
+        dir.write("slot", b"old", 0o640).unwrap();
+        let path = tmp.0.join("slot");
+        let guard = dir.quiesce_lock("slot", "witness").unwrap().unwrap();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || blocked_writer(path, start_rx, done_tx));
+        start_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(retire(guard, &dir).is_err(), "a blocked/pending opener must abort cleanup");
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        let meta = std::fs::metadata(tmp.0.join("slot")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(std::fs::read(tmp.0.join("slot")).unwrap(), b"LATE");
+    }
+
+    #[test]
+    fn restore_cleared_mode_recovers_after_crash_and_rejects_links() {
+        let (tmp, dir) = Tmp::new();
+        dir.write("slot", b"old", 0o640).unwrap();
+        let file = dir.file("slot").unwrap();
+        assert_eq!(unsafe { libc::fchmod(file.as_raw_fd(), 0) }, 0);
+        drop(file);
+        let m=std::fs::metadata(tmp.0.join("slot")).unwrap();
+        let id=(m.dev(),m.ino());
+        assert!(dir.restore_cleared_mode("slot",0o640,(id.0,id.1+1)).is_err());
+        assert!(dir.restore_cleared_mode("slot",0o4640,id).is_err());
+        assert_eq!(m.permissions().mode() & 0o7777,0);
+        dir.restore_cleared_mode("slot", 0o640,id).unwrap();
+        assert_eq!(std::fs::metadata(tmp.0.join("slot")).unwrap().permissions().mode() & 0o7777, 0o640);
+        let guard = dir.quiesce_lock("slot", "witness").unwrap().unwrap();
+        retire(guard, &dir).unwrap();
+        dir.write("linked", b"x", 0o600).unwrap();
+        let linked = tmp.0.join("linked");
+        std::fs::hard_link(&linked, tmp.0.join("link2")).unwrap();
+        let m=std::fs::metadata(&linked).unwrap();
+        assert!(dir.restore_cleared_mode("linked",0o640,(m.dev(),m.ino())).is_err());
+        assert!(dir.quiesce_lock("linked", "witness").is_err());
+        assert!(linked.exists());
+    }
+
+    #[test]
+    fn twenty_retirements_leave_only_private_originals() {
+        let (tmp, dir) = Tmp::new();
+        for i in 0..20 {
+            let name = format!("slot-{i}");
+            dir.write(&name, format!("v{i}").as_bytes(), 0o600).unwrap();
+            let guard = dir.quiesce_lock(&name, "witness").unwrap().unwrap();
+            let (_, data) = capture_file(guard.file()).unwrap();
+            assert_eq!(&*data, format!("v{i}").as_bytes());
+            retire(guard, &dir).unwrap();
+            assert!(!tmp.0.join(&name).exists());
+        }
+        assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(tmp.0.join(".fernruf-retained")).unwrap().count(),20);
+    }
+
+    #[test]
+    #[ignore = "waits kernel lease-break-time (~45s)"]
+    fn guard_detects_forced_break_preserves_slot_and_mode() {
+        let (tmp, dir) = Tmp::new();
+        dir.write("slot", b"old", 0o640).unwrap();
+        let path = tmp.0.join("slot");
+        let guard = dir.quiesce_lock("slot", "witness").unwrap().unwrap();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || blocked_writer(path, start_rx, done_tx));
+        start_tx.send(()).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert!(retire(guard, &dir).is_err());
+        let meta = std::fs::metadata(tmp.0.join("slot")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(std::fs::read(tmp.0.join("slot")).unwrap(), b"LATE");
+    }
 }

@@ -207,8 +207,9 @@ impl Directory {
             }
         }
     }
-    pub async fn entries(&self) -> Result<Vec<Entry>> {
+    async fn entries_with_skipped(&self, tolerant: bool) -> Result<(Vec<Entry>, usize)> {
         let mut out = Vec::new();
+        let mut skipped = 0usize;
         match self {
             Self::Local { fd, .. } => {
                 let mut dir =
@@ -217,7 +218,17 @@ impl Directory {
                 let mut names = Vec::new();
                 for entry in dir.iter() {
                     let entry = entry?;
-                    let name = entry.file_name().to_str()?;
+                    let os_name = entry.file_name();
+                    let name = match os_name.to_str() {
+                        Ok(name) => name,
+                        Err(_) => {
+                            if tolerant {
+                                skipped += 1;
+                                continue;
+                            }
+                            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+                        }
+                    };
                     if name == "." || name == ".." {
                         continue;
                     }
@@ -250,7 +261,14 @@ impl Directory {
                         return Err("Слишком много объектов в каталоге".into());
                     }
                     for entry in page.files {
-                        let name = utf8_path(entry.filename)?;
+                        let name = match utf8_path(entry.filename) {
+                            Ok(name) => name,
+                            Err(_) if tolerant => {
+                                skipped += 1;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         if name == "." || name == ".." {
                             continue;
                         }
@@ -267,7 +285,13 @@ impl Directory {
                 server.wire.close(handle).await?;
             }
         }
-        Ok(out)
+        Ok((out, skipped))
+    }
+    pub async fn entries(&self) -> Result<Vec<Entry>> {
+        Ok(self.entries_with_skipped(false).await?.0)
+    }
+    pub async fn entries_display(&self) -> Result<(Vec<Entry>, usize)> {
+        self.entries_with_skipped(true).await
     }
     pub async fn mkdir(&self, name: &str) -> Result<()> {
         check_name(name)?;

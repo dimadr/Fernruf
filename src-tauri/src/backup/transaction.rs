@@ -1,9 +1,11 @@
 //! Historical SSH-file imports. All public namespace changes are no-clobber moves
 //! or exchanges with a private name. Never unlink or overwrite a public inode by name.
 mod fs;
+#[cfg(target_os = "linux")]
+pub(crate) use fs::RETAINED;
 pub(crate) use fs::Dir;
 mod journal;
-use self::fs::{Result, Stamp, capture, error, optional, stamp};
+use self::fs::{Result, Stamp, capture, capture_file, error, optional, stamp};
 use self::journal::{Entry, HEAD, Journal, Key, State};
 use super::{FileVersion, MAX_PLAIN, TargetVersions};
 use sha2::{Digest, Sha256};
@@ -11,6 +13,11 @@ use std::path::Path;
 use uuid::Uuid;
 
 const ROOT: &str = ".fernruf-restore-v1";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn init_linux_signals() -> std::result::Result<(), String> {
+    fs::ensure_sigio_handler().map_err(|e| e.to_string())
+}
 
 pub(super) struct Input<'a> {
     pub(super) path: String,
@@ -113,7 +120,6 @@ impl Journal {
             stage.private()?;
             for i in 0..self.files.len() {
                 let name = stage_file(i);
-                stage.quiesce(&name, &format!("busy-{i}"))?;
                 // After a commit a displaced inode may still have an external open writer.
                 // Recheck immediately before cleanup, and preserve unexpected contents.
                 let expected = if self.state == State::Committed {
@@ -121,7 +127,13 @@ impl Journal {
                 } else {
                     &self.files[i].incoming
                 };
-                if let Some(actual) = stamp(&stage, &name)? {
+                #[cfg(target_os = "linux")]
+                if let Some(stamp) = expected {
+                    stage.restore_cleared_mode(&name, stamp.version.mode,
+                        (stamp.version.device, stamp.version.inode))?;
+                }
+                if let Some(guard) = stage.quiesce_lock(&name, &format!("busy-{i}"))? {
+                    let actual = capture_file(guard.file())?.0;
                     if !matches(expected, &Some(actual)) {
                         return Err(self.conflict(
                             root,
@@ -129,7 +141,9 @@ impl Journal {
                             format!("Unexpected private file for {}", self.files[i].path),
                         ));
                     }
-                    stage.discard(&name, false)?;
+                    #[cfg(target_os = "linux")]
+                    let pending = guard.reserve(root, &self.files[i].path)?;
+                    guard.retire(#[cfg(target_os = "linux")] pending)?;
                 }
             }
             // Keep every encrypted original until all displaced inodes have been checked.
@@ -592,6 +606,13 @@ mod crash_tests {
     fn scenario(name: &str, point: &str, conflict: bool) {
         if let Some(path) = std::env::var_os("FERNRUF_TEST_RESTORE_CHILD") {
             let path = Path::new(&path);
+            if let Some(qpoint) = std::env::var_os("FERNRUF_TEST_QUIESCE_CUT") {
+                let _ = qpoint;
+                let files =
+                    ["a", "b"].map(|n| Input::new(format!(".ssh/{n}"), b"new", 0o600, true));
+                restore(path, &files, None, |_| false).unwrap();
+                panic!("process reached end without crash");
+            }
             if std::env::var_os("FERNRUF_TEST_RESTORE_CUT").is_some() {
                 let files =
                     ["a", "b"].map(|n| Input::new(format!(".ssh/{n}"), b"new", 0o600, true));
@@ -650,6 +671,87 @@ mod crash_tests {
             );
         }
         fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn killed_in_cleanup_quiesce() {
+        if let Some(path) = std::env::var_os("FERNRUF_TEST_RESTORE_CHILD") {
+            if std::env::var_os("FERNRUF_TEST_QUIESCE_CUT").is_some() {
+                let path = Path::new(&path);
+                let files =
+                    ["a", "b"].map(|n| Input::new(format!(".ssh/{n}"), b"new", 0o600, true));
+                restore(path, &files, None, |_| false).unwrap();
+                panic!("process reached end without crash");
+            }
+            let home = Dir::home(Path::new(&path)).unwrap();
+            let root = store(&home).unwrap();
+            root.lock(true).unwrap();
+            recover_locked(&home, &root).unwrap();
+            assert!(optional(root.file(HEAD)).unwrap().is_none());
+            return;
+        }
+        for point in ["before-fchmod", "after-fchmod", "before-unlink", "after-unlink", "after-sync"] {
+            let path = std::env::temp_dir().join(format!("fernruf-qcrash-{}", Uuid::new_v4()));
+            fs::create_dir_all(path.join(".ssh")).unwrap();
+            for n in ["a", "b"] {
+                fs::write(path.join(".ssh").join(n), b"old").unwrap();
+                fs::set_permissions(path.join(".ssh").join(n), std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+            }
+            let child = || {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "backup::transaction::crash_tests::killed_in_cleanup_quiesce",
+                ]);
+                cmd
+            };
+            let killed = child()
+                .env("FERNRUF_TEST_RESTORE_CHILD", &path)
+                .env("FERNRUF_TEST_QUIESCE_CUT", point)
+                .output()
+                .unwrap();
+            assert_eq!(killed.status.signal(), Some(nix::libc::SIGKILL), "{point}: {killed:?}");
+            let restarted = child()
+                .env("FERNRUF_TEST_RESTORE_CHILD", &path)
+                .output()
+                .unwrap();
+            assert!(restarted.status.success(), "{point}: {restarted:?}");
+            for n in ["a", "b"] {
+                assert_eq!(fs::read(path.join(".ssh").join(n)).unwrap(), b"new", "{point}");
+            }
+            let root = path.join(".fernruf-restore-v1");
+            if root.exists() {
+                #[cfg(not(target_os = "linux"))]
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{point}: leftover recovery files");
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+                    assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{point}: unexpected files");
+                    let mut targets = Vec::new();
+                    for entry in fs::read_dir(root.join(".fernruf-retained")).unwrap() {
+                        let slot = entry.unwrap().path();
+                        let receipt: serde_json::Value = serde_json::from_slice(
+                            &fs::read(slot.join("manifest.json")).unwrap()).unwrap();
+                        let original = slot.join("original");
+                        if !original.exists() {
+                            // SIGKILL before the atomic move can leave only a reservation.
+                            assert!(matches!(point,"before-fchmod"|"after-fchmod"|"before-unlink"));
+                            assert_eq!(fs::read_dir(slot).unwrap().count(),1);
+                            continue;
+                        }
+                        let meta = fs::metadata(&original).unwrap();
+                        assert_eq!(meta.ino(),receipt["inode"].as_u64().unwrap());
+                        assert_eq!(meta.mode() & 0o7777,0);
+                        assert_eq!(meta.nlink(),1);
+                        fs::set_permissions(&original,fs::Permissions::from_mode(0o600)).unwrap();
+                        assert_eq!(fs::read(original).unwrap(),b"old");
+                        targets.push(receipt["target"].as_str().unwrap().to_owned());
+                    }
+                    targets.sort();
+                    assert_eq!(targets,[".ssh/a",".ssh/b"],"{point}");
+                }
+            }
+            fs::remove_dir_all(path).unwrap();
+        }
     }
     #[test]
     fn killed_after_exchange() {

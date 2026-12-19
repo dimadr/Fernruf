@@ -214,12 +214,12 @@ impl Job {
         };
         output.close(true).await?;
         if replace {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let (Directory::Local { fd, .. }, Some(old), Some(new)) = (dst, local_original, incoming) {
                 self.partial = None;
                 replace_local(fd, &temp, name, old, new)?;
             } else { return Err("Безопасная замена недоступна".into()); }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             return Err("Безопасная замена недоступна".into());
         } else {
             dst.rename(&temp, name).await?;
@@ -310,7 +310,7 @@ impl Stream {
                 if attrs.uid() != unsafe { nix::libc::geteuid() } {
                     return Err("Неожиданный владелец временного файла".into());
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 require_private_acl(file)?;
                 attrs.mode()
             }
@@ -336,6 +336,32 @@ impl Stream {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn require_private_acl(file: &std::fs::File) -> std::io::Result<()> {
+    use std::{ffi::CString, io, os::fd::AsRawFd};
+    let fd = file.as_raw_fd();
+    let is_dir = file.metadata()?.is_dir();
+    let access = CString::new("system.posix_acl_access").unwrap();
+    let default = CString::new("system.posix_acl_default").unwrap();
+    let names: Vec<&CString> = if is_dir { vec![&access, &default] } else { vec![&access] };
+    for name in names {
+        let size = unsafe { nix::libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+        if size >= 0 {
+            if size == 0 { continue; }
+            return Err(io::Error::other("Нельзя подтвердить приватность временного файла с ACL"));
+        }
+        let cause = io::Error::last_os_error();
+        match cause.raw_os_error() {
+            Some(nix::libc::ENODATA) => {}
+            Some(nix::libc::EOPNOTSUPP) => {
+                return Err(io::Error::other("Файловая система не подтверждает отсутствие ACL"));
+            }
+            _ => return Err(cause),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -368,7 +394,7 @@ fn require_private_acl(file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
     confirmed: std::fs::Metadata, incoming: std::fs::Metadata) -> Result<()> {
     use crate::backup::transaction::Dir;
@@ -385,28 +411,31 @@ fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
     root.publish(temp, &private, "incoming", false)?;
     #[cfg(test)]
     super::tests::cut("after-incoming");
+    let mut original_guard = None;
     let operation = (|| -> Result<()> {
         #[cfg(test)]
         super::tests::cut("before-original");
         root.publish(name, &private, "original", false)?;
         #[cfg(test)]
         super::tests::cut("after-original");
-        private.quiesce("original", "original-link")?;
-        private.quiesce("incoming", "incoming-link")?;
-        let original = private.file("original")?;
-        let replacement = private.file("incoming")?;
-        require_private_acl(&original)?;
-        require_private_acl(&replacement)?;
-        let old = original.metadata()?;
-        let new = replacement.metadata()?;
-        if (old.dev(), old.ino(), old.size(),old.mtime(),old.mtime_nsec()) !=
-           (confirmed.dev(), confirmed.ino(),confirmed.size(),confirmed.mtime(),confirmed.mtime_nsec())
-            || (new.dev(),new.ino()) != (incoming.dev(),incoming.ino())
-            || (old.uid(),old.gid()) != (new.uid(),new.gid()) {
-            return Err("Изменились файл, владелец или группа".into());
+        let original = private.quiesce_lock("original", "original-link")?
+            .ok_or("Исходный файл исчез")?;
+        require_private_acl(original.file())?;
+        {
+            let replacement = private.quiesce_lock("incoming", "incoming-link")?
+                .ok_or("Временный файл исчез")?;
+            require_private_acl(replacement.file())?;
+            let old = original.file().metadata()?;
+            let new = replacement.file().metadata()?;
+            if (old.dev(), old.ino(), old.size(), old.mtime(), old.mtime_nsec()) !=
+               (confirmed.dev(), confirmed.ino(), confirmed.size(), confirmed.mtime(), confirmed.mtime_nsec())
+                || (new.dev(), new.ino()) != (incoming.dev(), incoming.ino())
+                || (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                return Err("Изменились файл, владелец или группа".into());
+            }
+            replacement.file().set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
+            replacement.file().sync_all()?;
         }
-        replacement.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
-        replacement.sync_all()?;
         #[cfg(test)]
         super::tests::cut("before-publish");
         #[cfg(test)]
@@ -416,11 +445,18 @@ fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
         ) {
             return Err("injected abort before publication".into());
         }
+        #[cfg(target_os = "linux")]
+        let pending = original.reserve(&root, name)?;
         private.publish("incoming",&root,name,false)?;
         #[cfg(test)] super::tests::cut("after-publish");
+        #[cfg(target_os = "linux")]
+        { original_guard = Some((original,pending)); }
+        #[cfg(not(target_os = "linux"))]
+        { original_guard = Some(original); }
         Ok(())
     })();
     if let Err(e) = operation {
+        drop(original_guard);
         if private.file("original").is_ok() {
             #[cfg(test)] super::tests::cut("before-undo");
             if let Err(recovery) = private.publish("original",&root,name,false) {
@@ -436,31 +472,39 @@ fn replace_local(parent: &std::fs::File, temp: &str, name: &str,
         root.discard(&slot,true)?;
         return Err(e);
     }
-    private.discard("original",false)?;
+    if let Some(guard) = original_guard {
+        #[cfg(target_os = "linux")]
+        let (guard,pending) = guard;
+        if let Err(e) = guard.retire(#[cfg(target_os = "linux")] pending) {
+            return Err(format!("{e}. Исходный файл сохранён в {slot}/original").into());
+        }
+    }
     private.discard("recovery.json",false)?;
     root.discard(&slot,true)?;
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::backup::transaction::Dir as LocalDir;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Serialize, serde::Deserialize)]
 struct LocalPlan {
     parent: (u64, u64),
     name: String,
     original: (u64, u64),
     incoming: (u64, u64),
+    #[serde(default)]
+    original_mode: Option<u32>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn record_local(
     root: &LocalDir,
     stage: &LocalDir,
@@ -468,18 +512,20 @@ fn record_local(
     old: &std::fs::Metadata,
     new: &std::fs::Metadata,
 ) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     stage.lock(true)?;
     let plan = LocalPlan {
         parent: root.id()?,
         name: name.into(),
         original: identity(old),
         incoming: identity(new),
+        original_mode: Some(old.mode() & 0o7777),
     };
     stage.write("recovery.json", &serde_json::to_vec(&plan)?, 0o600)?;
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn recover_local(
     parent: &std::fs::File,
     entries: &[Entry],
@@ -506,6 +552,10 @@ pub(super) fn recover_local(
             check_name(&plan.name)?;
             if plan.parent != root.id()? {
                 return Err("Recovery parent changed".into());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mode) = plan.original_mode {
+                stage.restore_cleared_mode("original", mode & 0o777, plan.original)?;
             }
             let original = match stage.file("original") {
                 Ok(f) => f,
@@ -543,17 +593,61 @@ pub(super) fn recover_local(
     Ok((changed, (!warnings.is_empty()).then(|| warnings.join("\n"))))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) struct Pin {
+    file: std::fs::File,
+    version: LocalVersion,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(PartialEq)]
+struct LocalVersion {
+    id: (u64,u64),
+    size: u64,
+    modified: (i64,i64),
+    permissions: (u32,u32,u32),
+    digest: [u8;32],
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn version(file:&std::fs::File)->Result<LocalVersion> {
+    use sha2::{Digest,Sha256};
+    use std::os::unix::fs::{FileExt,MetadataExt};
+    let meta=file.metadata()?;
+    require_private_acl(file)?;
+    let mut hash=Sha256::new();
+    let mut buf=zeroize::Zeroizing::new([0u8; 32768]);
+    let mut offset=0;
+    while offset<meta.len() {
+        let n=file.read_at(&mut buf[..],offset)?;
+        if n==0 {return Err("Destination changed during read".into())}
+        hash.update(&buf[..n]);
+        offset+=n as u64;
+    }
+    let end=file.metadata()?;
+    if offset!=end.len() || (meta.ctime(),meta.ctime_nsec())!=(end.ctime(),end.ctime_nsec()) {
+        return Err("Destination changed during read".into())
+    }
+    Ok(LocalVersion{id:identity(&meta),size:offset,modified:(meta.mtime(),meta.mtime_nsec()),
+        permissions:(meta.uid(),meta.gid(),meta.mode()),digest:hash.finalize().into()})
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn pin_destination(file:std::fs::File)->Result<Pin>{
+    Ok(Pin{version:version(&file)?,file})
+}
+
 // Pin B before the prompt. After capture, compare the actual displaced inode
 // while the pin still prevents inode reuse. Both publication and undo are exclusive.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn rename_checked(
     parent: &std::fs::File,
     from: &str,
     to: &str,
-    pin: std::fs::File,
+    pin: Pin,
 ) -> Result<()> {
     let root = LocalDir(parent.try_clone()?);
-    let old = pin.metadata()?;
+    let old = pin.file.metadata()?;
     let new = root.file(from)?.metadata()?;
     let slot = format!(".fernruf-sftp-{}", uuid::Uuid::new_v4());
     root.mkdir(&slot)?;
@@ -566,9 +660,16 @@ pub(super) fn rename_checked(
         if identity(&stage.file("original")?.metadata()?) != identity(&old) {
             return Err("Цель изменилась после подтверждения".into());
         }
-        drop(pin);
-        stage.quiesce("original", "original-link")?;
+        drop(pin.file);
+        let guard = stage.quiesce_lock("original", "original-link")?
+            .ok_or("Цель исчезла после подтверждения")?;
+        if version(guard.file())? != pin.version {
+            return Err("Цель изменилась после подтверждения".into());
+        }
+        #[cfg(target_os = "linux")]
+        let pending = guard.reserve(&root, to)?;
         root.publish(from, &root, to, false)?;
+        guard.retire(#[cfg(target_os = "linux")] pending)?;
         Ok(())
     })();
     if let Err(ref e) = result {
@@ -576,8 +677,6 @@ pub(super) fn rename_checked(
             .publish("original", &root, to, false)
             .map_err(|undo| format!("{e}. {to} — {slot}/original: {undo}"))?;
         stage.discard("original-link", false)?;
-    } else {
-        stage.discard("original", false)?;
     }
     stage.discard("recovery.json", false)?;
     root.discard(&slot, true)?;

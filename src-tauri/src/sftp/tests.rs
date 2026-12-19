@@ -180,7 +180,9 @@ fn overwrite_and_cancel_preserve_originals_both_directions() {
                     assert!(result.is_err());
                     assert_eq!(fs::read(&dest)?, b"original");
                 }
-                assert_eq!(fs::read_dir(&b)?.count(), 1, "partial file");
+                let retained = cfg!(target_os="linux") && matches!(side, Side::Remote) && consent && !cancel;
+                assert_eq!(Path::new(&b).join(".fernruf-retained").is_dir(), retained);
+                assert_eq!(fs::read_dir(&b)?.count(), 1+usize::from(retained), "partial file");
             }
         }
         Ok(())
@@ -352,6 +354,7 @@ fn closing_panel_cancels_and_reaps_delayed_sftp_negotiation() {
         let state = Manager(Mutex::new(Panel {
             host: Some("fixture".into()),
             active: Some(Active {
+                epoch: 0,
                 op: 1,
                 stop,
                 answer,
@@ -552,6 +555,7 @@ fn child_case(test: &str, tmp: &Temp, stage: &str, killed: bool) {
         ])
         .env("ASTRA_CHILD", &tmp.0)
         .env("ASTRA_CUT", stage)
+        .env("FERNRUF_TEST_QUIESCE_CUT", stage)
         .env("ASTRA_KEY_DIR", tmp.0.join("keys"))
         .output()
         .unwrap();
@@ -604,7 +608,7 @@ fn prepare() -> Temp {
     tmp
 }
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn astra_download_crash() {
     if let Some(root) = std::env::var_os("ASTRA_CHILD") {
         return child_transfer(Path::new(&root), Side::Remote);
@@ -616,6 +620,11 @@ fn astra_download_crash() {
         "after-original",
         "before-publish",
         "after-publish",
+        "before-fchmod",
+        "after-fchmod",
+        "before-unlink",
+        "after-unlink",
+        "after-sync",
         "before-undo",
         "after-undo",
         "conflict",
@@ -641,7 +650,7 @@ fn astra_download_crash() {
         }
         assert_eq!(
             fs::read(target).unwrap(),
-            if point == "after-publish" {
+            if matches!(point, "after-publish" | "before-fchmod" | "after-fchmod" | "before-unlink" | "after-unlink" | "after-sync") {
                 b"new"
             } else {
                 b"old"
@@ -715,6 +724,19 @@ fn astra_rename_identity() {
             assert_eq!(fs::read(dir.join("b"))?, b"racing");
             assert_eq!(fs::read(dir.join("saved"))?, b"normal");
             assert_eq!(fs::read(dir.join("a"))?, b"source");
+            if matches!(side,Side::Local) {
+                let mut same=Harness::new(true,false);
+                let notify=same.job.notify;
+                let dst=dir.join("b");
+                same.job.notify=Box::new(move|u|{
+                    if matches!(u,Update::Overwrite{..}){fs::write(&dst,b"edited")?;}
+                    notify(u)
+                });
+                assert!(same.run(request_rename()).await.is_err());
+                assert_eq!(fs::read(dir.join("b"))?,b"edited");
+                assert_eq!(fs::read(dir.join("a"))?,b"source");
+                fs::write(dir.join("b"),b"racing")?;
+            }
             let mut denied = Harness::new(false, false);
             assert!(denied.run(request_rename()).await.is_err());
             assert_eq!(fs::read(dir.join("a"))?, b"source");
@@ -724,7 +746,9 @@ fn astra_rename_identity() {
             assert_eq!(accepted.prompts.load(Ordering::Relaxed),1);
             assert_eq!(fs::read(dir.join("b"))?, b"source");
             assert!(!dir.join("a").exists());
-            assert_eq!(fs::read_dir(dir)?.count(),2);
+            let retained=cfg!(target_os="linux") && matches!(side,Side::Local);
+            assert_eq!(dir.join(".fernruf-retained").is_dir(),retained);
+            assert_eq!(fs::read_dir(dir)?.count(),2+usize::from(retained));
         }
         Ok(())
     });
@@ -816,4 +840,55 @@ fn astra_remote_exclusive_publication() {
         assert_eq!(fs::read(slot.path().join("b"))?, b"previous");
         Ok(())
     });
+}
+
+#[test]
+fn non_utf8_display_is_tolerant_but_strict_entries_fail() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    check_local_non_utf8();
+}
+fn check_local_non_utf8() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let temp = Temp::new();
+            let root = temp.dir("nonutf8");
+            let path = Path::new(&root);
+            fs::write(path.join("normal.txt"), b"ok").unwrap();
+            let bad = OsString::from_vec(vec![b'b', b'a', b'd', 0xff]);
+            fs::write(path.join(&bad), b"hidden").unwrap();
+            let dir = Directory::root(Side::Local, Some(&root), None).await.unwrap();
+            assert!(dir.entries().await.is_err(), "strict recursive operations must fail");
+            let (entries, skipped) = dir.entries_display().await.unwrap();
+            assert_eq!(skipped, 1);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "normal.txt");
+        });
+}
+
+#[test]
+fn answer_requires_live_epoch_but_cancel_does_not() {
+    let app=crate::applock::tests::app();
+    let now=Instant::now();
+    app.setup("123456",300,false,now).unwrap();
+    let state=Manager::default();
+    let (stop,rx)=watch::channel(false);
+    let (answer,mut replies)=mpsc::channel(1);
+    state.0.lock().unwrap().active=Some(Active{epoch:app.status(now).lock_epoch,op:1,stop,answer});
+    let approve=||control_panel(&state,&app,0,Control::Answer{op:1,ticket:1,replace:true});
+    approve();
+    assert_eq!(replies.try_recv().unwrap(),(1,true));
+    crate::applock::tests::lock(&app,0);
+    approve();
+    assert!(replies.try_recv().is_err());
+    app.unlock("123456",now).unwrap();
+    approve();
+    assert!(replies.try_recv().is_err());
+    control_panel(&state,&app,0,Control::Cancel{op:1});
+    assert!(*rx.borrow());
 }

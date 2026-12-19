@@ -12,12 +12,12 @@
 
 | 平台 | 安装包 | 系统要求 | 校验值与说明 |
 | --- | --- | --- | --- |
-| **macOS** | [下载 DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) |
-| **Windows** | [安装程序 (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | Windows 10/11 · x64 | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) |
-| **Linux** | `.deb` · `AppImage` *(测试中)* | Linux 桌面系统 | 正在测试 |
+| **macOS** | [下载 DMG](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
+| **Windows** | [安装程序 (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
+| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
 
 > [!NOTE]
-> **v0.8.6 RC** 支持 Apple Silicon 上的 macOS 13+ 和 Windows 10/11 (x64)。**Linux (`.deb` 和 `AppImage`)** 安装包正在测试中。变更内容与原生验收结果请参阅 [CHANGELOG.md](CHANGELOG.md)。
+> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
 
 ## 界面截图
 
@@ -71,6 +71,10 @@
 > 监控功能取决于远程主机可用命令。SFTP 存在已记录的实现限制；符号链接不会作为普通文件复制。
 
 ## 近期版本亮点
+
+### v0.9.0
+
+提供适用于 Debian 13 和 Ubuntu 26.04 的 Linux 安装包，三个平台的德语界面翻译均已更新。 在设置中选择 **Deutsch**，Fernruf 会在此设备上记住您的选择。
 
 ### v0.8.6 RC
 
@@ -153,9 +157,9 @@ SSH / SFTP          user-owned SFTP storage
 
 ### 平台说明
 
-- **macOS：** 需 Apple Silicon 与 macOS 13+。v0.8.6 RC DMG 采用 ad-hoc 签名，未公证，首次启动可能被 Gatekeeper 阻止。
+- **macOS：** 需 Apple Silicon 与 macOS 13+。v0.9.0 DMG 采用 ad-hoc 签名，未公证，首次启动可能被 Gatekeeper 阻止。
 - **Windows：** 需 Windows 10/11 x64。可使用 NSIS 安装程序或便携版 ZIP（`Fernruf.exe`）。两者均未数字签名，源码见 [`windows-foundation` 分支](https://github.com/dimadr/Fernruf/tree/windows-foundation)。
-- **Linux：** `.deb` 与 `AppImage` 安装包正在测试中。
+- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
 
 > [!WARNING]
 > **SFTP 文件覆盖限制：** 现有远程文件不得超过 `32 MiB`，发布替换期间该文件名暂时不可用。中断的传输可通过恢复日志与钥匙串密钥在原始 Mac 上恢复。详见 [SECURITY.md](SECURITY.md)。
@@ -205,7 +209,7 @@ node --test tests/*.test.mjs
 | `0.8.4` | 最新 SSH 配置解析、修复 FR-013、更安全的 SFTP 覆盖 | 已完成 |
 | `0.8.5 RC` | SSH 文件事务式恢复、SFTP 恢复、FSAL-1.0、首个 macOS ARM64 公开版本 | 已发布 |
 | **`0.8.6 RC`** | SFTP 重命名安全性、备份/同步可靠性、App Lock 及 SSH 进程修复 (macOS ARM64, Windows x64) | **已发布** |
-| **`0.9`** | **Linux 支持 (`.deb` 与 `AppImage`)**、跨平台统一维护及 GitHub Actions | **测试中** |
+| **`0.9.0`** | macOS · Windows · Linux · Deutsch | **已发布** |
 | `1.0` | 独立安全审计、稳定性完善及首个跨平台稳定版本 | 已规划 |
 
 ## 支持与反馈

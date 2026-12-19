@@ -49,6 +49,39 @@ test('all translations of a message use the same placeholders', () => {
   }
 });
 
+test('translations keep braces balanced and contain no replacement characters', () => {
+  for (const [key, values] of Object.entries(messages)) {
+    for (const value of values) {
+      assert.ok(!value.includes('\uFFFD') && !/Ã[\u0080-\u00BF]|Ð[\u0080-\u00BF]/.test(value), `${key}: ${value}`);
+      assert.ok(!/[{}]/.test(value.replace(/\{\w+\}/g, '')), `${key}: ${value}`);
+    }
+  }
+});
+
+test('platform-neutral messages contain no macOS-only wording', () => {
+  const neutral = [
+    'tofu.hint', 'tofu.changedHint', 'applock.linuxHint', 'applock.linuxNote',
+    'lock.retrySecretService', 'backend.lockDataDamaged'
+  ];
+  for (const key of neutral) {
+    for (const value of messages[key]) {
+      assert.ok(!/\bMac\b|macOS|Keychain|Touch ID|Cmd\+|⌘/.test(value), `${key}: ${value}`);
+    }
+  }
+});
+
+test('all four locale dictionaries carry the full key set including plurals', () => {
+  for (const key of ['applock.minute', 'applock.minutesFew', 'applock.minutesMany', 'applock.seconds']) {
+    for (const value of messages[key]) assert.ok(value.includes('{n}'), `${key}: ${value}`);
+  }
+  const keys = Object.keys(messages);
+  assert.ok(keys.length > 250);
+  for (let locale = 0; locale < 4; locale++) {
+    const nonEmpty = keys.filter(key => messages[key][locale].trim().length > 0);
+    assert.equal(nonEmpty.length, keys.length, `locale ${locale}`);
+  }
+});
+
 test('translations never embed a workstation path or an account', () => {
   for (const [key, values] of Object.entries(messages)) {
     for (const value of values) {
@@ -60,14 +93,27 @@ test('translations never embed a workstation path or an account', () => {
 test('the catalogue only maps backend messages that Rust really produces', () => {
   for (const key of new Set(Object.values(backendSources))) {
     assert.ok(key.startsWith('backend.'));
-    const russian = messages[key][0];
+    const values = messages[key];
     // Templates with {detail} are covered by backendTemplates below.
-    if (russian.includes('{detail}')) continue;
-    assert.ok(literals.some(([, literal]) => matches(literal, russian)), `${key}: ${russian}`);
+    if (values[0].includes('{detail}')) continue;
+    assert.ok(literals.some(([, literal]) => values.some(value => matches(literal, value))), `${key}: ${values.join(' | ')}`);
   }
   for (const [template, key] of backendTemplates) {
     assert.ok(literals.some(([, literal]) => literal === template), `${key}: ${template}`);
   }
+});
+
+test('every sentence-like backend literal from Rust has a translation', () => {
+  // OpenSSH's own diagnostic line is parsed by host_error.rs, never shown directly.
+  const allowed = new Set(['host_error.rs: Host key verification failed.']);
+  const known = literal => Object.keys(backendSources).some(text => matches(literal, text))
+    || backendTemplates.some(([template]) => template === literal);
+  const missing = [...new Set(literals
+    .filter(([, literal]) => /^[A-Z][^\n]*[.!?]$/.test(literal)
+      && literal.split(/\s+/).length >= 3 && !known(literal))
+    .map(([name, literal]) => `${name}: ${literal}`))]
+    .filter(entry => !allowed.has(entry));
+  assert.deepEqual(missing, []);
 });
 
 test('every Cyrillic message of the backend has a translation', () => {
@@ -93,12 +139,32 @@ test('backend messages with parameters are recognised and keep their values', ()
   const recovery = matchBackend('Требуется проверка /tmp/sftp; ключ отката service/id: lost connection');
   assert.equal(recovery.key, 'backend.sftpUndoRequired');
   assert.deepEqual(recovery.params, { detail: '/tmp/sftp', detail2: 'service', detail3: 'id', detail4: 'lost connection' });
+  assert.deepEqual(matchBackend('Данные App Lock повреждены'), { key: 'backend.lockDataDamaged', params: {} });
+  assert.deepEqual(matchBackend('App Lock data is damaged'), { key: 'backend.lockDataDamaged', params: {} });
+  assert.deepEqual(matchBackend('SFTP recovery pending. Check the destination and secure storage.'),
+    { key: 'backend.sftpRecoveryPending', params: {} });
+  assert.deepEqual(matchBackend('Restore conflict (job-1): changed. Open Settings → Backup → Recover SSH files.'),
+    { key: 'backend.restoreConflictSettings', params: { detail: 'job-1', detail2: 'changed' } });
   assert.deepEqual(matchBackend('Touch ID недоступен'), { key: 'backend.touchMissing', params: {} });
   assert.deepEqual(matchBackend('Touch ID недоступен: LAError -128'),
     { key: 'backend.touchUnavailable', params: { detail: 'LAError -128', detail2: undefined } });
   // OpenSSH and system errors pass through untouched.
   assert.equal(matchBackend('ssh: connect to host example.com port 22: Operation timed out'), null);
   assert.equal(matchBackend('Не удалось записать'), null);
+});
+
+test('the SFTP recovery-pending warning from Rust is translated in all four languages', () => {
+  const literal = 'SFTP recovery pending. Check the destination and secure storage.';
+  assert.ok(literals.some(([name, value]) => name === 'sftp/upload.rs' && value === literal));
+  assert.deepEqual(matchBackend(literal), { key: 'backend.sftpRecoveryPending', params: {} });
+  const translations = messages['backend.sftpRecoveryPending'];
+  assert.deepEqual(translations, [
+    'Восстановление SFTP не завершено. Проверьте назначение и защищённое хранилище.',
+    literal,
+    'Die SFTP-Wiederherstellung ist ausstehend. Prüfen Sie das Ziel und den geschützten Speicher.',
+    'SFTP 恢复尚未完成。请检查目标位置和安全存储。'
+  ]);
+  assert.equal(new Set(translations).size, 4);
 });
 
 test('lock timeouts pick a plural form of the interface language', () => {

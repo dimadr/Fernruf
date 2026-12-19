@@ -5,6 +5,7 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import Dialog from './design/Dialog.svelte';
+  import Fingerprint from './Fingerprint.svelte';
   import { Button } from '$lib/components/ui/button';
   import { failure, t } from './i18n/index.svelte';
   import { messages } from './i18n/messages';
@@ -194,7 +195,7 @@
         <label class="wide check"><input type="checkbox" bind:checked={draft.addToAgent} /> {t('newhost.addToAgent')}</label>
       </div>
       <p>{t('newhost.passphraseHint')}</p>
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={!draft.newKeyName} onclick={() => void run(async () => {
         const generation = ++keyGeneration;
         const scope = keyScope;
         validatedKey = undefined;
@@ -215,7 +216,7 @@
         <textarea bind:this={publicKeyField} readonly rows="2" value={publicKey}></textarea>
       </label>
       <div class="row">
-        <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog" disabled={busy} onclick={() => void copy()}>{t('newhost.copyPublic')}</Button>
       </div>
       <p>{t('newhost.publicHint')}</p>
     </div>
@@ -227,7 +228,7 @@
 
   {#if savedAlias}
     <div class="test">
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog" disabled={busy} onclick={() => void test()}>{t('newhost.test')}</Button>
       <span class:ok={report?.status === 'ok'} class:bad={!!report && report.status !== 'ok'} role="status">
         {report ? reportText + (report.detail ? ` (${report.detail})` : '') : t('newhost.testHint')}
       </span>
@@ -237,8 +238,8 @@
   {#if error}<p class="bad" role="alert">{error}</p>{/if}
 
   {#snippet footer()}
-    <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={onClose}>{t('app.close')}</Button>
-    <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
+    <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={onClose}>{t('app.close')}</Button>
+    <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy || !ready || !!savedAlias} onclick={() => { touched = true; if (ready) confirming = 'save'; }}>
       {t('newhost.save')}
     </Button>
   {/snippet}
@@ -249,8 +250,8 @@
     <p class="strong">{t('newhost.saveConfirm', { alias: draft.alias })}</p>
     <pre class="preview">{preview}</pre>
     {#snippet footer()}
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void save()}>{t('newhost.save')}</Button>
     {/snippet}
   </Dialog>
 {:else if confirming === 'accept'}
@@ -259,11 +260,11 @@
     {#if report?.confirmation}
       {@const prompt = report.confirmation}
       <p>{endpointLabel(prompt)}</p>
-      <p class="fingerprints"><strong>{prompt.key.kind}</strong> <code>{prompt.key.fingerprint}</code></p>
+      <Fingerprint kind={prompt.key.kind} value={prompt.key.fingerprint} />
     {/if}
     {#snippet footer()}
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog" onclick={() => { confirming = null; }}>{t('app.cancel')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-dialog fr-btn-primary" disabled={busy} onclick={() => void accept()}>{t('newhost.accept')}</Button>
     {/snippet}
   </Dialog>
 {/if}
@@ -273,12 +274,7 @@
   label { display: flex; flex-direction: column; gap: 5px; color: var(--muted-foreground); font-size: 11px; }
   label.wide { grid-column: 1 / -1; }
   label.invalid input, label.invalid select { border-color: var(--error); }
-  input:not([type="checkbox"]):not([type="radio"]), select, textarea {
-    font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
-    border-radius: 10px; padding: 7px 10px; min-width: 0; box-sizing: border-box;
-  }
-  textarea { resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
-  input:focus-visible, select:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+  textarea { font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
   .keys { margin: 16px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 14px; display: grid; gap: 8px; }
   .keys legend { padding: 0 6px; color: var(--muted-foreground); font-size: 11px; }
   .choice { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 12px; flex-wrap: wrap; }
@@ -298,6 +294,4 @@
   .test { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
   .ok { color: var(--ring); font-size: 12px; }
   .bad { color: var(--error); font-size: 12px; }
-  .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--text); font-size: 12px; display: grid; gap: 6px; }
-  .fingerprints code { overflow-wrap: anywhere; }
 </style>

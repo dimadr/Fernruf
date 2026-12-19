@@ -51,9 +51,42 @@ pub fn key(_: bool) -> Result<Key> {
     }
     Ok(Zeroizing::new(*KEY.get().unwrap()))
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(target_os = "linux", not(test)))]
+pub fn key(create: bool) -> Result<Key> {
+    use crate::secrets_linux::{self, SecretError};
+    const SERVICE: &str = "com.dimadr.fernruf.ssh-restore";
+    const ACCOUNT: &str = "journal-v1";
+    fn parse(data: &[u8]) -> Result<Key> {
+        if data.len() != crypto::KEY {
+            return Err(error("Invalid restore key in Secret Service"));
+        }
+        let mut k = Zeroizing::new([0; crypto::KEY]);
+        k.copy_from_slice(data);
+        Ok(k)
+    }
+    match secrets_linux::lookup(SERVICE, ACCOUNT) {
+        Ok(Some(data)) => parse(&data),
+        Ok(None) if !create => Err(error("Restore key is missing in Secret Service")),
+        Ok(None) => {
+            let k = Zeroizing::new(crypto::random().map_err(error)?);
+            match secrets_linux::create_exclusive(
+                SERVICE, ACCOUNT, &k[..], "Fernruf SSH restore journal key",
+            ) {
+                Ok(()) => Ok(k),
+                Err(SecretError::Duplicate { .. }) => match secrets_linux::lookup(SERVICE, ACCOUNT) {
+                    Ok(Some(data)) => parse(&data),
+                    Ok(None) => Err(error("Restore key disappeared from Secret Service")),
+                    Err(e) => Err(error(format!("Restore Secret Service: {e}"))),
+                },
+                Err(e) => Err(error(format!("Restore Secret Service: {e}"))),
+            }
+        }
+        Err(e) => Err(error(format!("Restore Secret Service: {e}"))),
+    }
+}
+#[cfg(all(not(any(target_os = "macos", target_os = "linux")), not(test)))]
 pub fn key(_: bool) -> Result<Key> {
-    Err(error("Restore requires macOS Keychain"))
+    Err(error("Restore requires a supported secret store"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -407,7 +407,7 @@
       await invoke('backup_reconcile');
       recoveryStatus = t('settings.recoveryDone');
     } catch (error) {
-      recoveryStatus = String(error);
+      recoveryStatus = backend(String(error));
     } finally {
       backupBusy = false;
     }
@@ -708,7 +708,7 @@
       <span class="badge">Fernruf {version}</span>
     </div>
 
-    <Button type="button" disabled={busy || backupBusy} onclick={recoverSshFiles}>{t('settings.recoverSsh')}</Button>
+    <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action" disabled={busy || backupBusy} onclick={recoverSshFiles}>{t('settings.recoverSsh')}</Button>
     {#if recoveryStatus}<p role="status">{recoveryStatus}</p>{/if}
     <h3>{t('settings.export')}</h3>
     <div class="grid">
@@ -864,7 +864,7 @@
         {/if}
 
         <div class="actions">
-          <Button type="button" variant="unstyled" class="fr-btn-settings fr-btn-controls fr-btn-settings-action fr-btn-primary" disabled={backupBusy || busy || (!pendingImport && ((previewSelection.workspaces && !!dashboard.pendingWorkspaces) || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)))} onclick={runImport}>
+          <Button type="button" variant="unstyled" class={['fr-btn-settings fr-btn-controls fr-btn-settings-action', overwriteConfig || overwriteKeys ? 'fr-btn-danger' : 'fr-btn-primary']} disabled={backupBusy || busy || (!pendingImport && ((previewSelection.workspaces && !!dashboard.pendingWorkspaces) || selectionCount === 0 || (configConflicts.length > 0 && !overwriteConfig) || (keyConflicts.length > 0 && !overwriteKeys)))} onclick={runImport}>
             {backupBusy ? t('app.working') : t('settings.importSelected')}
           </Button>
         </div>
@@ -887,11 +887,6 @@
   label.wide { grid-column:1/-1; }
   .path-row { display:flex; gap:8px; }
   .path-row input { flex:1; }
-  input:not([type="checkbox"]) {
-    font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line);
-    border-radius:12px; padding:7px 10px; min-width:0;
-  }
-  input:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
   .check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:12px; }
   .check input { accent-color:var(--ring); }
   .note { margin:14px 0 0; line-height:1.5; }

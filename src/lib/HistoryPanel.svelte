@@ -101,7 +101,7 @@
   .controls,.periods,.caption,.axis,.controls label { display:flex; align-items:center; gap:6px; }
   .controls { justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:16px; }
   .periods { flex-wrap:wrap; }
-  select { font:inherit; font-size:12px; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:5px 9px; cursor:pointer; }
+  select { font-size:12px; border-radius:12px; padding:5px 28px 5px 9px; }
   small,label,.axis,.scale,.empty { color:var(--muted-foreground); font-size:11px; }
   .plots { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:14px; }
   article { padding:16px; background:var(--panel); border:1px solid var(--line); border-radius:18px; min-width:0; }

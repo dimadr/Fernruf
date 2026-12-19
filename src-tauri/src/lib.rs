@@ -10,12 +10,16 @@ mod lifecycle;
 mod local;
 mod metrics;
 mod process_group;
+#[cfg(target_os = "linux")]
+mod secrets_linux;
+#[cfg(target_os = "linux")]
+mod terminal_linux;
 #[cfg(unix)]
 mod sftp;
 mod ssh_config;
 #[cfg(unix)]
 mod sync;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 mod ssh_runner;
 mod terminal;
 mod window_geometry;
@@ -58,9 +62,23 @@ async fn probe(
     Ok(data.trim().to_string())
 }
 
+#[cfg(target_os = "linux")]
+mod startup_restore;
+
+#[cfg(target_os = "linux")]
+fn show_startup_restore(app: &tauri::AppHandle, error: Option<&str>, locale: Option<&str>) {
+    use tauri_plugin_dialog::DialogExt;
+    if let Some(notice) = app.try_state::<startup_restore::Notice>() {
+        if let Some(text) = notice.update(error, locale) {
+            app.dialog().message(text).title("Fernruf").show(|_| {});
+        }
+    }
+}
+
 fn check_pending_restore(app: &tauri::AppHandle) {
     #[cfg(unix)]
     {
+        #[cfg(not(target_os = "linux"))]
         use tauri_plugin_dialog::DialogExt;
         // A locked startup only discovers the journal. Both unlock paths retry
         // recovery before returning. SSH operations also check the on-disk head.
@@ -74,7 +92,18 @@ fn check_pending_restore(app: &tauri::AppHandle) {
             Ok(())
         });
         if let Err(message) = result {
-            app.dialog().message(message).title("Fernruf — Restore").show(|_| {});
+            #[cfg(target_os = "linux")]
+            {
+                show_startup_restore(app, Some(&message), None);
+                // Keep a native warning even if the WebView fails to initialize.
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    show_startup_restore(&handle, None, Some("en"));
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            app.dialog().message(message).title("Fernruf").show(|_| {});
         }
     }
 }
@@ -86,6 +115,10 @@ pub fn run() {
     let builder = builder.manage(sftp::Manager::default());
     commands(builder)
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            backup::transaction::init_linux_signals().map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            host_setup::recover_config_modes();
             let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
             app.manage(applock::AppLock::new(data_dir.as_deref())?);
             app.manage(history::History::new(data_dir.clone()));
@@ -95,8 +128,30 @@ pub fn run() {
             app.manage(backup::Backup::default());
             #[cfg(unix)]
             app.manage(host_setup::Confirmations::default());
+            #[cfg(target_os = "linux")]
+            app.manage(startup_restore::Notice::default());
             check_pending_restore(app.handle());
+            #[cfg(target_os="linux")]
+            {
+                let handle=app.handle().clone();
+                let _=backup::transaction::RETAINED.set(Box::new(move||{
+                    let _=handle.emit("linux-original-retained", ());
+                }));
+            }
             applock::spawn_watcher(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("applock-init".into())
+                    .spawn(move || {
+                        let status = handle.state::<applock::AppLock>().startup_initialize(std::time::Instant::now());
+                        if !status.locked || status.error.is_none() {
+                            crate::check_pending_restore(&handle);
+                        }
+                        let _ = handle.emit("applock-locked", status);
+                    });
+            }
             if let (Some(window), Ok(dir)) = (app.get_webview_window("main"), app.path().app_data_dir()) {
                 window_geometry::restore(&window, &dir);
             }

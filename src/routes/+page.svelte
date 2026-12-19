@@ -12,12 +12,13 @@
   import TerminalArea from '../lib/TerminalArea.svelte';
   import WorkspaceBar from '../lib/WorkspaceBar.svelte';
   import NewHostDialog from '../lib/NewHostDialog.svelte';
+  import Fingerprint from '../lib/Fingerprint.svelte';
   import Sidebar from '../lib/Sidebar.svelte';
   import Dialog from '../lib/design/Dialog.svelte';
   import { Button } from '$lib/components/ui/button';
   import MoonIcon from '@lucide/svelte/icons/moon';
   import SunIcon from '@lucide/svelte/icons/sun';
-  import { backend, failure as commandFailure, t } from '../lib/i18n/index.svelte';
+  import { backend, failure as commandFailure, getLocale, t } from '../lib/i18n/index.svelte';
   import { confirmationRequest, endpointLabel, type HostConfirmation, type HostReport } from '../lib/ssh-tofu';
 import { sshError, type SshErrorKind } from '../lib/ssh-error';
 import { messages } from '../lib/i18n/messages';
@@ -280,6 +281,7 @@ import { messages } from '../lib/i18n/messages';
     } catch (e) { storageError = e instanceof Error && e.message === 'sync_record_limit'
       ? t('settings.syncRecordLimit') : t('page.storageUnavailable'); }
     monitor = new DashboardMonitor(collect, failed);
+    let unlistenRetained: (() => void) | undefined;
     let unlistenLock: (() => void) | undefined;
     let disposed = false;
     let checking = false;
@@ -297,8 +299,13 @@ import { messages } from '../lib/i18n/messages';
             });
             if (disposed) { unlisten(); return; }
             unlistenLock = unlisten;
+            const retained = await listen('linux-original-retained', () => {
+              storageError = t('app.originalRetained');
+            });
+            if (disposed) { retained(); return; }
+            unlistenRetained = retained;
           }
-          const status = await invoke<LockStatus>('applock_status');
+          const status = await invoke<LockStatus>('applock_status', { startupLocale: getLocale() });
           if (disposed) return;
           applyLock(status);
           if (lockState && !lockState.locked && !discovered) void importServers();
@@ -313,8 +320,15 @@ import { messages } from '../lib/i18n/messages';
     function activity() {
       markActivity();
     }
+    const isLinuxPlatform = typeof navigator !== 'undefined' && /linux/i.test(navigator.platform || navigator.userAgent || '');
     function onKeydown(event: KeyboardEvent) {
-      if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'l') {
+      const key = event.key.toLowerCase();
+      const target = event.target instanceof Element ? event.target : null;
+      const typing = target?.closest('input, textarea, select, [contenteditable="true"], .xterm') != null;
+      const lockCombo = isLinuxPlatform
+        ? event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey && !typing
+        : event.metaKey && !event.ctrlKey && !event.altKey;
+      if (lockCombo && key === 'l') {
         event.preventDefault();
         void lockNow();
       }
@@ -328,7 +342,7 @@ import { messages } from '../lib/i18n/messages';
       if (monitor && canUseTerminals && document.visibilityState === 'visible') void importServers(true);
     }, 10_000);
     const lockTimer = setInterval(() => {
-      if (lockState?.locked) void refreshLock();
+      if (lockState?.locked || (isLinuxPlatform && lockState?.configured)) void refreshLock();
     }, 5000);
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('pointerdown', activity);
@@ -340,6 +354,7 @@ import { messages } from '../lib/i18n/messages';
     return () => {
       disposed = true;
       unlistenLock?.();
+      unlistenRetained?.();
       window.removeEventListener('pagehide', pageHide);
       window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('pointerdown', activity);
@@ -595,6 +610,14 @@ import { messages } from '../lib/i18n/messages';
       serverMenu = null;
     }
     lockState = next;
+    if (next.locked && next.screen_ready !== undefined) {
+      // Only acknowledge the epoch whose locked DOM has been committed.
+      void tick().then(() => {
+        if (lockState?.locked && lockState.lock_epoch === next.lock_epoch) {
+          return invoke('applock_status', { renderedEpoch: next.lock_epoch });
+        }
+      }).catch(() => {});
+    }
     lockSyncAt = Date.now();
   }
 
@@ -1229,9 +1252,9 @@ import { messages } from '../lib/i18n/messages';
     {#if storageError}<small role="alert">{backend(storageError)}</small>{/if}
     <div class="bottom">
       {#if lockState?.configured}
-        <button disabled={!!lockState?.locked} onclick={lockNow}>
+        <Button type="button" variant="unstyled" class="fr-btn-workspace wide" disabled={!!lockState?.locked} onclick={lockNow}>
           {collapsed ? '🔒' : t('nav.lock')}
-        </button>
+        </Button>
       {/if}
       <Button type="button" variant="unstyled" class={['fr-btn-workspace wide', { active: settingsVisible }]} onclick={openSettings}>
         {collapsed ? '⚙' : t('nav.settings')}
@@ -1444,8 +1467,8 @@ import { messages } from '../lib/i18n/messages';
       <p class="strong">{t('card.deletePrompt', { host: deletingHost })}</p>
       {#if storageError}<p class="danger">{backend(storageError)}</p>{/if}
       {#snippet footer()}
-        <Button type="button" class="fr-btn fr-btn-page" onclick={() => { deletingHost = ''; }}>{t('app.cancel')}</Button>
-        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => void confirmDeleteServer()}>{t('card.delete')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page" onclick={() => { deletingHost = ''; }}>{t('app.cancel')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page fr-btn-danger" onclick={() => void confirmDeleteServer()}>{t('card.delete')}</Button>
       {/snippet}
     </Dialog>
   {/if}
@@ -1458,8 +1481,8 @@ import { messages } from '../lib/i18n/messages';
         ? t('confirm.local', { shell: pending.host })
         : t('confirm.ssh', { host: pending.host })}</p>
       {#snippet footer()}
-        <Button type="button" class="fr-btn fr-btn-page" onclick={cancelClose}>{t('app.cancel')}</Button>
-        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => confirmClose(pending.id)}>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page" onclick={cancelClose}>{t('app.cancel')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page fr-btn-danger" onclick={() => confirmClose(pending.id)}>
           {t(closingPane ? 'panes.close' : 'confirm.close')}
         </Button>
       {/snippet}
@@ -1472,11 +1495,10 @@ import { messages } from '../lib/i18n/messages';
       <p class="strong">{t('tofu.heading', { host: hostKeyPrompt.alias })}</p>
       <p>{t('tofu.hint')}</p>
       <p>{endpointLabel(hostKeyPrompt.confirmation)}</p>
-      <p class="fingerprints"><strong>{hostKeyPrompt.confirmation.key.kind}</strong>
-        <code>{hostKeyPrompt.confirmation.key.fingerprint}</code></p>
+      <Fingerprint kind={hostKeyPrompt.confirmation.key.kind} value={hostKeyPrompt.confirmation.key.fingerprint} />
       {#snippet footer()}
-        <Button type="button" class="fr-btn fr-btn-page" onclick={() => { hostKeyPrompt = null; }}>{t('app.cancel')}</Button>
-        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" disabled={hostKeyBusy}
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page" onclick={() => { hostKeyPrompt = null; }}>{t('app.cancel')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page fr-btn-primary" disabled={hostKeyBusy}
           onclick={() => void acceptHostKey()}>{t('tofu.accept')}</Button>
       {/snippet}
     </Dialog>
@@ -1486,7 +1508,7 @@ import { messages } from '../lib/i18n/messages';
       <p class="strong">{t('tofu.changedHeading', { host: hostKeyChanged })}</p>
       <p>{t('tofu.changedHint')}</p>
       {#snippet footer()}
-        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { hostKeyChanged = null; }}>{t('app.close')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { hostKeyChanged = null; }}>{t('app.close')}</Button>
       {/snippet}
     </Dialog>
   {:else if connectionError}
@@ -1498,7 +1520,7 @@ import { messages } from '../lib/i18n/messages';
         <pre class="connection-detail">{connectionError.detail}</pre>
       {/if}
       {#snippet footer()}
-        <Button type="button" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { connectionError = null; }}>{t('app.close')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page fr-btn-primary" onclick={() => { connectionError = null; }}>{t('app.close')}</Button>
       {/snippet}
     </Dialog>
   {/if}
@@ -1515,7 +1537,7 @@ import { messages } from '../lib/i18n/messages';
     <div class="lock-card">
       {#if lockStatusError}
         <p class="lock-error">{t('lock.statusUnavailable')}</p>
-        <Button type="button" onclick={retryLockStatus}>{t('lock.retryStatus')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page" onclick={retryLockStatus}>{t('lock.retryStatus')}</Button>
       {:else}
         <p>{t('lock.checking')}</p>
       {/if}
@@ -1528,24 +1550,27 @@ import { messages } from '../lib/i18n/messages';
       <h2>{t('lock.title')}</h2>
       {#if lockState.error}
         <p class="lock-error" role="alert">{backend(lockState.error)}</p>
-        <button class="biometric" disabled={keychainBusy} onclick={retryKeychain}>
-          {t(keychainBusy ? 'lock.checking' : 'lock.retryKeychain')}
-        </button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page biometric" disabled={keychainBusy} onclick={retryKeychain}>
+          {t(keychainBusy ? 'lock.checking' : lockState.screen_ready !== undefined ? 'lock.retrySecretService' : 'lock.retryKeychain')}
+        </Button>
+      {:else if lockState.screen_ready === false}
+        <p role="status">{t('applock.screenWait')}</p>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-page biometric" onclick={refreshLock}>{t('applock.screenCheck')}</Button>
       {:else}
         <p>{t('lock.hint', { touch: lockState.biometric && lockState.biometric_available ? t('lock.touch') : '' })}</p>
         <form onsubmit={(event) => { event.preventDefault(); void unlockWithPin(); }}>
           <input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
             aria-label={t('lock.pin')} placeholder={t('lock.pinPlaceholder')} bind:value={unlockPin}
             disabled={unlocking || retry > 0} />
-          <button type="submit" disabled={unlocking || retry > 0 || !validPin(unlockPin)}>
+          <Button type="submit" variant="unstyled" class="fr-btn fr-btn-page" disabled={unlocking || retry > 0 || !validPin(unlockPin)}>
             {unlocking ? t('lock.checking') : t('lock.unlock')}
-          </button>
+          </Button>
         </form>
         {#if retry > 0}<small role="status">{t('lock.retry', { seconds: retry })}</small>{/if}
         {#if lockState.biometric && lockState.biometric_available}
-          <button class="biometric" disabled={biometricBusy || retry > 0} onclick={unlockWithBiometric}>
+          <Button type="button" variant="unstyled" class="fr-btn fr-btn-page biometric" disabled={biometricBusy || retry > 0} onclick={unlockWithBiometric}>
             {biometricBusy ? t('lock.waitingTouch') : t('lock.touchUnlock')}
-          </button>
+          </Button>
         {/if}
       {/if}
       {#if unlockError}<p class="lock-error" role="alert">{backend(unlockError)}</p>{/if}
@@ -1592,24 +1617,9 @@ import { messages } from '../lib/i18n/messages';
 
   .brand { margin: 4px 0 18px; }
 
-  button, input, select {
-    font: inherit;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--text);
-    border-radius: 9px;
-    padding: 8px 12px;
-    box-sizing: border-box;
-    min-width: 0;
-  }
-
-  button { cursor: pointer; }
-  button:hover { filter: brightness(1.13); }
-  button:disabled { opacity: .5; cursor: default; }
-    small { color: var(--muted-foreground); overflow-wrap: anywhere; }
+  small { color: var(--muted-foreground); overflow-wrap: anywhere; }
 
   .bottom { margin-top: auto; }
-  .bottom button { width: 100%; }
 
   main {
     flex: 1;
@@ -1718,8 +1728,6 @@ import { messages } from '../lib/i18n/messages';
     color: var(--foreground); font-size: 12px; flex-shrink: 0;
   }
   .pane-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; flex-shrink: 0; }
-  .fingerprints { margin: 0; padding: 0 0 0 18px; color: var(--foreground); font-size: 12px; display: grid; gap: 6px; }
-  .fingerprints code { overflow-wrap: anywhere; }
   .connection-title { margin: 14px 0 6px; font-size: 11px; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: .04em; }
   .connection-detail {
     margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--secondary);
@@ -1744,7 +1752,7 @@ import { messages } from '../lib/i18n/messages';
   .details p { margin: 0; }
   .interval, .auto, .monitor-controls { display: flex; align-items: center; gap: 6px; }
   .interval, .auto { color: var(--muted-foreground); font-size: 11px; }
-  .interval select { font-size: 11px; padding: 4px 8px; border-radius: 12px; }
+  .interval select { font-size: 11px; padding: 4px 26px 4px 8px; border-radius: 12px; }
   .monitor-controls { justify-content: space-between; }
   .auto { cursor: pointer; }
   .auto input {
@@ -1782,20 +1790,9 @@ import { messages } from '../lib/i18n/messages';
   .lock-card h2 { margin: 0 0 8px; font-size: 20px; }
   .lock-card p { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
   .lock-card form { display: flex; gap: 8px; margin: 18px 0 10px; }
-  .lock-card input, .lock-card button {
-    font: inherit;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--text);
-    border-radius: 11px;
-    padding: 9px 12px;
-    min-width: 0;
-  }
-  .lock-card input { flex: 1; letter-spacing: 4px; text-align: center; }
-  .lock-card button { cursor: pointer; }
-  .lock-card button:hover { filter: brightness(1.13); }
-  .lock-card button:disabled { opacity: .5; cursor: default; }
-  .lock-card .biometric { width: 100%; margin-top: 6px; }
+  .lock-card input { flex: 1; letter-spacing: 4px; text-align: center; border-radius: 11px; padding: 9px 12px; }
+  :global(.lock-card .fr-btn-page) { border-radius: 11px; padding: 9px 12px; }
+  :global(.lock-card .biometric) { width: 100%; margin-top: 6px; }
   .lock-card small { color: var(--muted-foreground); }
   .lock-error { color: var(--error) !important; margin: 10px 0 0; }
 

@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": [
+          "openssh-client",
+          "ssh-askpass-gnome | ssh-askpass"
+        ]
+      }
+    }
+  }
+}

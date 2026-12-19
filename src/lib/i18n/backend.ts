@@ -10,7 +10,19 @@ const templateRules = backendTemplates.map(([template, key]) => ({
   pattern: new RegExp('^' + template.split(/\{\w*\}/).map(escapeRegExp).join('(.+?)') + '$')
 }));
 
+// A failed private-recovery identity carries the file path as a prefix:
+// `<path>: Missing or invalid recovery identity. Preserve the private file.`
+// Match only this fixed suffix from the end so colons and spaces inside the
+// path are kept byte-for-byte instead of splitting at the first colon.
+const recoveryIdentitySuffix = ': Missing or invalid recovery identity. Preserve the private file.';
+
 export function matchBackend(text: string): BackendMatch | null {
+  if (text.endsWith(recoveryIdentitySuffix)) {
+    const path = text.slice(0, -recoveryIdentitySuffix.length);
+    if (path.length > 0 && path.trim().length > 0) {
+      return { key: 'backend.restoreIdentityPath', params: { detail: path } };
+    }
+  }
   const trimmed = text.trim();
   const exact = backendSources[trimmed];
   if (exact) return { key: exact, params: {} };

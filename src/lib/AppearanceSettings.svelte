@@ -54,7 +54,7 @@
         <input class="hex" autocomplete="off" spellcheck="false" placeholder="#2f4858" bind:this={hexField}
           aria-label={t('appearance.colorValue')} aria-invalid={invalid} bind:value={text}
           oninput={event => commit(event.currentTarget.value)} />
-        <Button type="button" class="fr-btn fr-btn-controls fr-btn-settings" disabled={!color && !text} onclick={() => commit('')}>{t('appearance.reset')}</Button>
+        <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-settings" disabled={!color && !text} onclick={() => commit('')}>{t('appearance.reset')}</Button>
       </div>
       <small class:bad={invalid}>{invalid ? t('appearance.colorInvalid') : t('appearance.colorHelp')}</small>
     </label>
@@ -76,11 +76,6 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
   label { display: flex; flex-direction: column; gap: 5px; color: var(--muted-foreground); font-size: 11px; }
   label.wide { grid-column: 1 / -1; }
-  select, input.hex {
-    font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
-    border-radius: 12px; padding: 7px 10px; min-width: 0;
-  }
-  select:focus-visible, input:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
   input.hex { width: 130px; font-family: ui-monospace, Menlo, monospace; }
   input.hex[aria-invalid="true"] { border-color: var(--error); }
   input[type="color"] {

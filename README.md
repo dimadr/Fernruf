@@ -4,7 +4,7 @@
 
 A lightweight, local-first SSH client and server management application for system administrators, developers, and self-hosting enthusiasts.
 
-[Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Sync Spec](SYNC.md) · [Changelog](CHANGELOG.md) · [Website](https://dimadr.github.io/fernruf-site/)
+[Русский](README.ru.md) · [Deutsch](README.de.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Sync Spec](SYNC.md) · [Changelog](CHANGELOG.md) · [Website](https://dimadr.github.io/fernruf-site/)
 
 SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file manager in a single desktop application. Built around system **OpenSSH**, not a proprietary connection service.
 
@@ -12,12 +12,12 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 
 | Platform | Package | Requirements | Checksums & Notes |
 | --- | --- | --- | --- |
-| **macOS** | [Download DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) |
-| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | Windows 10/11 · x64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) |
-| **Linux** | `.deb` · `AppImage` *(in testing)* | Desktop Linux | Currently undergoing testing |
+| **macOS** | [Download DMG](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
+| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
+| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
 
 > [!NOTE]
-> **v0.8.6 RC** is available for macOS 13+ (Apple Silicon) and Windows 10/11 (x64). **Linux (`.deb` & `AppImage`)** packages are currently undergoing testing. See [CHANGELOG.md](CHANGELOG.md) for changes and native acceptance results.
+> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
 
 ## Screenshot
 
@@ -71,6 +71,10 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 > Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files.
 
 ## Recent Release Highlights
+
+### v0.9.0
+
+Linux desktop packages for Debian 13 and Ubuntu 26.04, with German interface updates across all three platforms. Select **Deutsch** in Settings. Fernruf remembers the choice on this device.
 
 ### v0.8.6 RC
 
@@ -153,9 +157,9 @@ Public positioning summary based on linked official documentation as of `2026-12
 
 ### Platform Notes
 
-- **macOS:** Requires macOS 13+ on Apple Silicon. The v0.8.6 RC DMG is ad-hoc signed, not notarized; Gatekeeper may block first launch.
+- **macOS:** Requires macOS 13+ on Apple Silicon. The v0.9.0 DMG is ad-hoc signed, not notarized; Gatekeeper may block first launch.
 - **Windows:** Requires Windows 10/11 x64. Use the NSIS installer or extract the portable ZIP and run `Fernruf.exe`. Both artifacts are unsigned. Windows sources live in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux:** `.deb` and `AppImage` packages are currently undergoing testing.
+- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
 
 > [!WARNING]
 > **SFTP replacement limit:** The existing remote file must be no larger than `32 MiB`, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for details.
@@ -205,7 +209,7 @@ node --test tests/*.test.mjs
 | `0.8.4` | Current SSH profile resolution, FR-013 fix, safer SFTP file replacement | Completed |
 | `0.8.5 RC` | Transactional SSH file restore, SFTP recovery, FSAL-1.0, first public macOS ARM64 release | Published |
 | **`0.8.6 RC`** | SFTP rename safety, backup/sync reliability, App Lock & SSH lifecycle fixes (macOS ARM64, Windows x64) | **Published** |
-| **`0.9`** | **Linux support (`.deb` & `AppImage`)**, shared cross-platform maintenance, and GitHub Actions | **In testing** |
+| **`0.9.0`** | macOS · Windows · Linux · Deutsch | **Released** |
 | `1.0` | Independent security audit, stabilization, and first stable cross-platform release | Planned |
 
 ## Support and Feedback

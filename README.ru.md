@@ -12,12 +12,12 @@ SSH-терминал, оперативный мониторинг серверо
 
 | Платформа | Пакет | Требования | Контрольные суммы и примечания |
 | --- | --- | --- | --- |
-| **macOS** | [Скачать DMG](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) |
-| **Windows** | [Установщик (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | Windows 10/11 · x64 | [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) |
-| **Linux** | `.deb` · `AppImage` *(в тестировании)* | Настольный Linux | Проходит тестирование |
+| **macOS** | [Скачать DMG](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
+| **Windows** | [Установщик (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
+| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
 
 > [!NOTE]
-> **v0.8.6 RC** доступна для macOS 13+ (Apple Silicon) и Windows 10/11 (x64). Пакеты **Linux (`.deb` и `AppImage`)** проходят тестирование. Изменения и результаты нативной приёмки — в [CHANGELOG.md](CHANGELOG.md).
+> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
 
 ## Интерфейс
 
@@ -71,6 +71,10 @@ SSH-терминал, оперативный мониторинг серверо
 > Мониторинг зависит от доступных на удалённом хосте команд. SFTP имеет ограничения реализации; символические ссылки не копируются как обычные файлы.
 
 ## Изменения в последних релизах
+
+### v0.9.0
+
+Пакеты Linux для Debian 13 и Ubuntu 26.04 и обновлённый немецкий интерфейс на всех трёх платформах. Выберите **Deutsch** в настройках. Fernruf запомнит выбор на этом устройстве.
 
 ### v0.8.6 RC
 
@@ -153,9 +157,9 @@ SSH / SFTP          user-owned SFTP storage
 
 ### Примечания по платформам
 
-- **macOS:** требуется macOS 13+ на Apple Silicon. DMG версии 0.8.6 RC имеет ad-hoc подпись и не нотариализован; Gatekeeper может блокировать первый запуск.
+- **macOS:** требуется macOS 13+ на Apple Silicon. DMG версии 0.9.0 имеет ad-hoc подпись и не нотариализован; Gatekeeper может блокировать первый запуск.
 - **Windows:** требуется Windows 10/11 x64. Используйте установщик NSIS или portable ZIP (`Fernruf.exe`). Оба артефакта не подписаны. Исходный код Windows — в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux:** пакеты `.deb` и `AppImage` проходят тестирование.
+- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
 
 > [!WARNING]
 > **Ограничение перезаписи SFTP:** размер существующего удалённого файла — не более `32 MiB`; имя назначения временно недоступно при публикации. Прерванную передачу можно восстановить на исходном Mac с помощью журнала восстановления и ключа Keychain. Подробности — в [SECURITY.md](SECURITY.md).
@@ -205,7 +209,7 @@ node --test tests/*.test.mjs
 | `0.8.4` | Актуализация SSH-профилей, исправление FR-013, безопасная перезапись файлов SFTP | Выполнено |
 | `0.8.5 RC` | Транзакционное восстановление SSH-файлов, восстановление SFTP, FSAL-1.0, первый публичный релиз macOS ARM64 | Опубликовано |
 | **`0.8.6 RC`** | Безопасное переименование SFTP, надёжность бэкапов и синка, App Lock и жизненный цикл SSH (macOS ARM64, Windows x64) | **Опубликовано** |
-| **`0.9`** | **Поддержка Linux (`.deb` и `AppImage`)**, общее сопровождение платформ и GitHub Actions | **В тестировании** |
+| **`0.9.0`** | macOS · Windows · Linux · Deutsch | **Выпущено** |
 | `1.0` | Независимый аудит безопасности, стабилизация и первый стабильный кроссплатформенный релиз | План |
 
 ## Поддержка и обратная связь

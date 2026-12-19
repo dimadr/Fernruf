@@ -18,6 +18,7 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+	color-scheme: light;
 	/* A custom tint keeps the lightness of each surface anchored to its theme. */
 	--background: color-mix(in srgb, var(--appearance-color, #f4f4f4) 18%, #f4f4f4);
 	--foreground: #242424;
@@ -34,6 +35,9 @@
 	--accent: var(--secondary);
 	--accent-foreground: var(--foreground);
 	--destructive: #832d2d;
+	--danger: #9b2c2c;
+	--danger-foreground: #ffffff;
+	--danger-border: #641b1b;
 	--warning: #66480e;
 	--border: color-mix(in srgb, var(--appearance-color, #d8d8d8) 20%, #d8d8d8);
 	--input: var(--border);
@@ -53,9 +57,11 @@
 	--sidebar-border: oklch(0.922 0 0);
 	--sidebar-ring: oklch(0.708 0 0);
 	--track: color-mix(in srgb, var(--appearance-color, #dddddd) 18%, #dddddd);
+	--select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234e4e4e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 .dark {
+	color-scheme: dark;
 	--background: color-mix(in srgb, var(--appearance-color, #191919) 18%, #191919);
 	--foreground: #e6e6e6;
 	--card: color-mix(in srgb, var(--appearance-color, #232323) 18%, #232323);
@@ -71,6 +77,9 @@
 	--accent: var(--secondary);
 	--accent-foreground: var(--foreground);
 	--destructive: #ffc7c7;
+	--danger: #a63b3b;
+	--danger-foreground: #ffffff;
+	--danger-border: #e08a8a;
 	--warning: #ebd18a;
 	--border: color-mix(in srgb, var(--appearance-color, #414141) 20%, #414141);
 	--input: var(--border);
@@ -89,6 +98,7 @@
 	--sidebar-border: oklch(1 0 0 / 10%);
 	--sidebar-ring: oklch(0.556 0 0);
 	--track: color-mix(in srgb, var(--appearance-color, #161616) 18%, #161616);
+	--select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23d0d0d0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 @theme inline {
@@ -150,41 +160,131 @@
 
 ::placeholder { color: var(--muted-foreground); opacity: 1; }
 
-/* Кожи кнопок дизайн-системы. Переносят размеры и цвета бывших элементов <button> из
-   локальных стилей компонентов. Правила вне слоёв, поэтому они сильнее утилит Tailwind. */
-.fr-btn {
+/* Общие поля форм. Селекторы в :where() имеют нулевую специфичность, поэтому
+   компактные компоненты переопределяют только размеры, сохраняя тему и состояния. */
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]), select, textarea) {
+	font: inherit;
+	color: var(--text);
+	background-color: var(--surface);
+	border: 1px solid var(--line);
+	border-radius: 10px;
+	padding: 7px 10px;
+	box-sizing: border-box;
+	min-width: 0;
+	max-width: 100%;
+}
+:where(textarea) { resize: vertical; }
+:where(select) {
+	appearance: none;
+	-webkit-appearance: none;
+	padding-right: 30px;
+	cursor: pointer;
+	background-image: var(--select-chevron);
+	background-repeat: no-repeat;
+	background-position: right 10px center;
+	background-size: 10px 6px;
+	text-overflow: ellipsis;
+}
+:where(select option) { color: var(--text); background-color: var(--surface); }
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled)) {
+	border-color: var(--muted-foreground);
+}
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):focus-visible, select:focus-visible, textarea:focus-visible) {
+	outline: 1px solid var(--ring);
+	outline-offset: 1px;
+}
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):disabled, select:disabled, textarea:disabled) {
+	opacity: .55;
+	cursor: default;
+}
+
+/* Отпечаток ключа: полный SHA256 без обрезки, переносится только по <wbr>-границам
+   между группами, поэтому одиночный символ не остаётся на строке, а копирование
+   текста сохраняет исходное значение без пробелов и переводов строк. */
+.fr-fingerprint {
+	margin: 0;
+	padding: 0;
+	display: grid;
+	gap: 4px;
+	min-width: 0;
+	color: var(--foreground);
+	font-size: 12px;
+}
+.fr-fingerprint strong { font-weight: 700; }
+.fr-fingerprint code {
+	display: block;
+	min-width: 0;
+	max-width: 100%;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: normal;
+	word-break: normal;
+	overflow-wrap: normal;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+/* Кожи кнопок дизайн-системы. Общие размеры, цвета и состояния заданы один раз;
+   варианты меняют только геометрию либо акцент. Правила вне слоёв, поэтому они
+   сильнее утилит Tailwind. */
+.fr-btn, .fr-btn-page, .fr-btn-workspace, .fr-btn-dialog, .fr-btn-settings,
+.fr-btn-applock, .fr-btn-history, .fr-btn-sftp, .fr-btn-tab-title,
+.fr-btn-tab-close, .fr-btn-tab-new, .fr-btn-sidebar-form, .fr-btn-sidebar-server,
+.fr-btn-sidebar-twist, .fr-btn-sidebar-name, .fr-btn-sidebar-tool {
 	font: inherit;
 	transition: none;
 	transform: none;
 	box-shadow: none;
 	-webkit-user-select: auto;
 	user-select: auto;
-	outline: revert;
 }
-.fr-btn:disabled { pointer-events: auto; }
+.fr-btn { cursor: pointer; }
+.fr-btn:disabled { pointer-events: auto; cursor: default; }
+/* Общие поверхности кнопок: страница, рабочие пространства, диалоги, карточки настроек,
+   App Lock, история, SFTP, вкладки и боковая панель. */
+.fr-btn-page, .fr-btn-workspace, .fr-btn-dialog, .fr-btn-settings,
+.fr-btn-applock, .fr-btn-history, .fr-btn-sftp, .fr-btn-tab-new,
+.fr-btn-sidebar-form {
+	border: 1px solid var(--border);
+	background: var(--secondary);
+	color: var(--foreground);
+	box-sizing: border-box;
+	min-width: 0;
+	max-width: 100%;
+	cursor: pointer;
+}
+.fr-btn-page, .fr-btn-workspace { border-radius: 9px; padding: 8px 12px; }
+.fr-btn-dialog { border-radius: 10px; padding: 7px 12px; font-size: 12px; }
+.fr-btn-settings { border-radius: 12px; padding: 7px 10px; font-size: 12px; }
+.fr-btn-settings-action { font-size: 12px; padding: 6px 11px; }
+.fr-btn-settings-path { flex-shrink: 0; }
+.fr-btn-applock { border-radius: 12px; padding: 6px 11px; font-size: 12px; }
+.fr-btn-history { font-size: 12px; border-radius: 12px; padding: 5px 9px; }
+.fr-btn-history[aria-pressed="true"] { color: var(--active-text); background: var(--active); }
 .fr-btn-primary, .fr-btn-settings-action.fr-btn-primary {
 	background: var(--primary);
 	color: var(--primary-foreground);
 	border-color: var(--primary);
 }
-/* Бывшие кнопки панелей настроек: подсветка, блокировка и контур фокуса у них общие. */
-.fr-btn-controls:hover { filter: brightness(1.13); }
+/* Единые состояния для всех общих поверхностей и кнопок панелей настроек. */
+.fr-btn-page:hover:not(:disabled), .fr-btn-workspace:hover:not(:disabled),
+.fr-btn-dialog:hover:not(:disabled), .fr-btn-settings:hover:not(:disabled),
+.fr-btn-applock:hover:not(:disabled), .fr-btn-history:hover:not(:disabled),
+.fr-btn-sftp:hover:not(:disabled), .fr-btn-tab-new:hover:not(:disabled),
+.fr-btn-sidebar-form:hover:not(:disabled),
+.fr-btn-controls:hover:not(:disabled) { filter: brightness(1.13); }
+.fr-btn-page:disabled, .fr-btn-workspace:disabled, .fr-btn-dialog:disabled,
+.fr-btn-settings:disabled, .fr-btn-applock:disabled, .fr-btn-history:disabled,
+.fr-btn-sftp:disabled, .fr-btn-tab-new:disabled, .fr-btn-sidebar-form:disabled,
 .fr-btn-controls:disabled { opacity: .5; cursor: default; }
+.fr-btn:focus-visible, .fr-btn-page:focus-visible, .fr-btn-workspace:focus-visible,
+.fr-btn-dialog:focus-visible, .fr-btn-settings:focus-visible, .fr-btn-applock:focus-visible,
+.fr-btn-history:focus-visible, .fr-btn-sftp:focus-visible, .fr-btn-tab-title:focus-visible,
+.fr-btn-tab-close:focus-visible, .fr-btn-tab-new:focus-visible, .fr-btn-sidebar-form:focus-visible,
+.fr-btn-sidebar-server:focus-visible, .fr-btn-sidebar-twist:focus-visible,
+.fr-btn-sidebar-name:focus-visible, .fr-btn-sidebar-tool:focus-visible,
 .fr-btn-controls:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
-/* Страница (было: button в +page.svelte). */
-.fr-btn-page, .fr-btn-workspace {
-	border: 1px solid var(--border);
-	border-radius: 9px;
-	padding: 8px 12px;
-	box-sizing: border-box;
-	min-width: 0;
-	background: var(--secondary);
-	color: var(--foreground);
-}
-.fr-btn-page:hover, .fr-btn-workspace:hover { filter: brightness(1.13); }
-.fr-btn-page:disabled, .fr-btn-workspace:disabled { opacity: .5; }
-.fr-btn-workspace { font: inherit; cursor: pointer; }
-.fr-btn-workspace:disabled { cursor: default; }
 .fr-btn-workspace.nav { text-align: left; }
 .fr-btn-workspace.active { background: var(--active); color: var(--active-text); }
 .fr-btn-workspace.wide { width: 100%; }
@@ -201,7 +301,14 @@
 	text-align: left;
 }
 .fr-btn-workspace.action { border-radius: 20px; font-size: 11px; }
-.fr-btn-workspace.toolbar { font-size: 11px; padding: 4px 10px; border-radius: 12px; white-space: nowrap; }
+.fr-btn-workspace.toolbar {
+	font-size: 11px;
+	padding: 4px 10px;
+	border-radius: 12px;
+	white-space: normal;
+	overflow-wrap: break-word;
+	line-height: 1.25;
+}
 .fr-btn-workspace.unlock {
 	font-size: 11px;
 	padding: 4px 8px;
@@ -210,51 +317,8 @@
 	border-color: #9c8248;
 }
 .fr-btn-workspace.concealed { visibility: hidden; }
-/* Диалог «Новый SSH Host» (было: button в NewHostDialog.svelte). */
-.fr-btn-dialog {
-	border: 1px solid var(--border);
-	border-radius: 10px;
-	padding: 7px 12px;
-	background: var(--secondary);
-	color: var(--foreground);
-	font-size: 12px;
-}
-/* Карточка «Оформление» (было: button и .color-row button в AppearanceSettings.svelte). */
-.fr-btn-settings {
-	border: 1px solid var(--border);
-	border-radius: 12px;
-	padding: 7px 10px;
-	min-width: 0;
-	background: var(--secondary);
-	color: var(--foreground);
-	font-size: 12px;
-}
-.fr-btn-settings-action { font: inherit; font-size: 12px; padding: 6px 11px; cursor: pointer; }
-.fr-btn-settings-path { flex-shrink: 0; }
-/* Панель App Lock (было: button в AppLockPanel.svelte). */
-.fr-btn-applock {
-	border: 1px solid var(--border);
-	border-radius: 12px;
-	padding: 6px 11px;
-	min-width: 0;
-	background: var(--secondary);
-	color: var(--foreground);
-	font-size: 12px;
-}
 
-.fr-btn-history {
-	font: inherit;
-	font-size: 12px;
-	color: var(--text);
-	background: var(--surface);
-	border: 1px solid var(--line);
-	border-radius: 12px;
-	padding: 5px 9px;
-	cursor: pointer;
-}
-.fr-btn-history[aria-pressed="true"] { color: var(--active-text); background: var(--active); }
-
-.fr-btn-sidebar-form { font-size: 11px; padding: 5px 10px; }
+.fr-btn-sidebar-form { font-size: 11px; padding: 5px 10px; border-radius: 9px; }
 .fr-btn-sidebar-add { text-align: left; }
 .fr-btn-sidebar-server {
 	display: flex;
@@ -283,6 +347,7 @@
 	font-size: 11px;
 	transition: transform .12s;
 }
+.fr-btn-sidebar-twist:hover { color: var(--text); }
 .fr-btn-sidebar-twist.open { transform: rotate(90deg); }
 .fr-btn-sidebar-name {
 	flex: 1;
@@ -311,19 +376,7 @@
 }
 .fr-btn-sidebar-tool:hover { color: var(--text); background: var(--surface); filter: none; }
 
-.fr-btn-sftp {
-	font: inherit;
-	font-size: 11px;
-	color: var(--text);
-	background: var(--surface);
-	border: 1px solid var(--line);
-	border-radius: 9px;
-	padding: 4px 7px;
-	min-width: 0;
-	cursor: pointer;
-}
-.fr-btn-sftp:hover { filter: brightness(1.12); }
-.fr-btn-sftp:disabled { opacity: .5; cursor: default; }
+.fr-btn-sftp { border-radius: 9px; padding: 4px 7px; font-size: 11px; overflow-wrap: anywhere; }
 .fr-btn-sftp.sort, .fr-btn-sftp.name { background: transparent; border: 0; padding: 2px 0; }
 .fr-btn-sftp.sort { color: var(--muted-foreground); }
 .fr-btn-sftp.name {
@@ -332,9 +385,9 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	text-align: left;
+	overflow-wrap: normal;
 }
 .fr-btn-sftp.transfer { border-radius: 15px; }
-.fr-btn-sftp.danger { color: var(--error); }
 
 .fr-btn-tab-title {
 	border: 0;
@@ -342,11 +395,13 @@
 	background: transparent;
 	color: inherit;
 	font: inherit;
+	cursor: pointer;
 	max-width: 180px;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
+.fr-btn-tab-title:hover { color: var(--foreground); }
 .fr-btn-tab-close {
 	border: 0;
 	padding: 0 5px;
@@ -355,6 +410,23 @@
 	font-size: 15px;
 	line-height: 1;
 	border-radius: 8px;
+	cursor: pointer;
 }
 .fr-btn-tab-close:hover { color: var(--error); filter: none; }
-.fr-btn-tab-new { font-size: 11px; padding: 5px 11px; border-radius: 12px; }
+.fr-btn-tab-new { border-radius: 12px; padding: 5px 11px; font-size: 11px; white-space: nowrap; }
+
+/* Единый модификатор опасного действия. Цвета фиксированные и не зависят от
+   пользовательского акцентного цвета; hover/focus-visible/disabled наследуются
+   от общей поверхности кнопки. */
+.fr-btn-danger,
+.fr-btn-primary.fr-btn-danger,
+.fr-btn-settings-action.fr-btn-danger,
+.fr-btn-page.fr-btn-danger,
+.fr-btn-workspace.fr-btn-danger,
+.fr-btn-dialog.fr-btn-danger,
+.fr-btn-applock.fr-btn-danger,
+.fr-btn-sftp.fr-btn-danger {
+	background: var(--danger);
+	color: var(--danger-foreground);
+	border-color: var(--danger-border);
+}

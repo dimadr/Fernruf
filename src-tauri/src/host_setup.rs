@@ -757,14 +757,45 @@ fn exchange_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> 
     root.mkdir(&slot).map_err(io_error)?;
     let private = root.dir(&slot).map_err(io_error)?;
     private.private().map_err(io_error)?;
+    #[cfg(target_os = "linux")]
+    {
+        let (dev,ino)=original.identity.ok_or_else(|| Failure::new("config_changed",config.display().to_string()))?;
+        private.write("mode", format!("{:o} {dev} {ino}\n", original.mode).as_bytes(), 0o600).map_err(io_error)?;
+    }
     let name = staging.file_name().and_then(|n| n.to_str()).ok_or_else(|| Failure::new("config_write", "Invalid staging name"))?;
     root.publish(name, &private, "config", false).map_err(io_error)?;
     private.publish("config", &root, "config", true).map_err(io_error)?;
-    let idle = private.quiesce("config", "writer");
-    if idle.is_ok() && read_config(&retained)? == *original {
+    let mut verified = false;
+    match private.quiesce_lock("config", "writer") {
+        Ok(Some(guard)) => {
+            let meta = guard.file().metadata().map_err(io_error)?;
+
+            let matches = original.identity == Some((meta.dev(), meta.ino()))
+                && meta.mode() & 0o777 == original.mode
+                && config_matches(guard.file(), &original.bytes).map_err(io_error)?;
+            if matches {
+                #[cfg(target_os = "linux")]
+                let retired = guard.reserve(&root, "config").and_then(|pending| guard.retire(pending));
+                #[cfg(not(target_os = "linux"))]
+                let retired = guard.retire();
+                match retired {
+                    Ok(()) => verified = true,
+                    Err(e) => {
+                        if matches!(private.file("config"), Err(ref err) if err.kind()==io::ErrorKind::NotFound) {
+                            eprintln!("Fernruf config committed, deferred cleanup of {slot}: {e}");
+                            let _ = private.discard("mode", false).and_then(|_| root.discard(&slot, true));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(_) => {}
+    }
+    if verified {
         // The exchanged inode is verified. From here on only housekeeping can fail.
-        if let Err(e) = private
-            .discard("config", false)
+        if let Err(e) = private.discard("mode", false)
             .and_then(|_| root.discard(&slot, true))
         {
             eprintln!("Fernruf config committed, deferred cleanup of {slot}: {e}");
@@ -778,6 +809,107 @@ fn exchange_config(config: &Path, staging: &Path, original: &ConfigSnapshot) -> 
     }
     Err(Failure::new("config_changed", format!("{} ({})", config.display(), retained.display())))
 
+}
+
+fn config_matches(file: &std::fs::File, expected: &[u8]) -> io::Result<bool> {
+    if file.metadata()?.len() != expected.len() as u64 { return Ok(false); }
+    let mut actual = Vec::new();
+    file.take(expected.len() as u64 + 1).read_to_end(&mut actual)?;
+    Ok(actual == expected && file.metadata()?.len() == expected.len() as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn read_mode_sidecar(slot: &crate::backup::transaction::Dir) -> io::Result<(u32,(u64,u64))> {
+    let file = slot.file("mode")?;
+    let meta = file.metadata()?;
+    let bad = || io::Error::other("Missing or invalid recovery identity. Preserve the private file.");
+    if meta.uid() != unsafe { nix::libc::geteuid() } || meta.nlink()!=1
+        || meta.mode() & 0o7777 != 0o600 || meta.len()>64 {return Err(bad());}
+    let mut text=String::new();
+    file.take(65).read_to_string(&mut text)?;
+    let mut fields=text.split_whitespace();
+    let mode=u32::from_str_radix(fields.next().ok_or_else(bad)?,8).map_err(|_|bad())?;
+    let dev=fields.next().ok_or_else(bad)?.parse().map_err(|_|bad())?;
+    let ino=fields.next().ok_or_else(bad)?.parse().map_err(|_|bad())?;
+    if fields.next().is_some(){return Err(bad());}
+    Ok((mode,(dev,ino)))
+}
+
+/// Automatic Linux recovery for a crash between fchmod(0) and unlink in
+/// exchange_config: restore the saved config mode from the private `mode`
+/// sidecar. Orphan private slot dirs with only `mode` left after a crash
+/// following unlink are removed. Never deletes displaced config data.
+#[cfg(target_os = "linux")]
+pub(crate) fn recover_config_modes_in(dir: &Path) -> Result<usize, Failure> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(Failure::new("config_read", e.to_string())),
+    };
+    let owner = unsafe { nix::libc::geteuid() };
+    let mut recovered = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name.strip_prefix(".fernruf-config-recovery-") else { continue };
+        let Ok(uuid) = uuid::Uuid::parse_str(id) else { continue };
+        if uuid.get_version() != Some(uuid::Version::Random) || uuid.to_string() != id {
+            continue;
+        }
+        let slot = dir.join(name);
+        let Ok(meta) = fs::symlink_metadata(&slot) else { continue };
+        if !meta.is_dir() || meta.uid() != owner {
+            continue;
+        }
+        let config = slot.join("config");
+        let mode_file = slot.join("mode");
+        let config_meta = fs::symlink_metadata(&config).ok();
+        let mode_meta = fs::symlink_metadata(&mode_file).ok();
+        if config_meta.is_none() {
+            // After a successful unlink, only the private mode sidecar remains.
+            if let Some(mm) = &mode_meta {
+                if mm.is_file() && mm.uid() == owner && mm.nlink() == 1 && mm.len() <= 64 {
+                    let names: Vec<_> = match fs::read_dir(&slot) {
+                        Ok(entries) => entries.flatten().map(|e| e.file_name()).collect(),
+                        Err(_) => continue,
+                    };
+                    if names.len() == 1 && names[0] == "mode" {
+                        if fs::remove_file(&mode_file).is_ok() && fs::remove_dir(&slot).is_ok() {
+                            recovered += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let cm = config_meta.unwrap();
+        if !cm.is_file() || cm.uid() != owner || cm.nlink() != 1 {
+            continue;
+        }
+        if cm.permissions().mode() & 0o7777 != 0 {
+            continue;
+        }
+        let restore = || -> io::Result<()> {
+            let private=crate::backup::transaction::Dir::home(&slot)?;
+            private.private()?;
+            let (mode,id)=read_mode_sidecar(&private)?;
+            private.restore_cleared_mode("config",mode,id)
+        };
+        restore().map_err(|e|Failure::new("config_write",format!("{}: {e}",slot.display())))?;
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn recover_config_modes() {
+    let Ok(home) = home() else { return };
+    let dir = home.join(".ssh");
+    match recover_config_modes_in(&dir) {
+        Ok(0) => {}
+        Ok(count) => eprintln!("Fernruf: recovered {count} SSH config recovery record(s)"),
+        Err(e) => eprintln!("Fernruf SSH config recovery: {}", e.detail),
+    }
 }
 
 const CONFIG_BACKUP_PREFIX: &str = "config.fernruf-backup-";
@@ -834,6 +966,8 @@ fn replace_config_checked(
         .map_err(|error| Failure::new("config_write", error.to_string()))?;
     let _guard = Flock::lock(guard, FlockArg::LockExclusiveNonblock)
         .map_err(|(_, error)| Failure::new("config_write", error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    recover_config_modes_in(dir)?;
     let staging = write_config_file(
         dir,
         ".fernruf-config-",
@@ -1350,11 +1484,19 @@ mod tests {
 
     #[test]
     fn astra_config_post_commit() {
-        for point in ["unlink_sync", "rmdir"] {
+        // Linux retains the displaced inode under .fernruf-retained (RR-7/R-1),
+        // so the legacy unlink fault point only exists on macOS. Directory
+        // cleanup failures remain non-fatal on both platforms.
+        #[cfg(target_os = "linux")]
+        let points = ["rmdir"];
+        #[cfg(not(target_os = "linux"))]
+        let points = ["unlink_sync", "rmdir"];
+        for point in points {
             let f = Fixture::new();
             let dir = f.0.join(".ssh");
             let path = dir.join("config");
             fs::write(&path, b"before").unwrap();
+            let original_inode = fs::metadata(&path).unwrap().ino();
             let snapshot = read_config(&path).unwrap();
             crate::astra_fault::arm(point);
             let backup = replace_config(&dir, &path, &snapshot, b"published")
@@ -1364,8 +1506,103 @@ mod tests {
             assert!(replace_config(&dir, &path, &snapshot, b"stale").is_err());
             assert_eq!(fs::read(backup).unwrap(), b"before");
             assert_eq!(fs::read(path).unwrap(), b"published");
+            #[cfg(target_os = "linux")]
+            {
+                let retained = dir.join(".fernruf-retained");
+                let saved = std::fs::read_dir(&retained)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert!(saved.join("manifest.json").is_file());
+                let saved_meta = fs::metadata(saved.join("original")).unwrap();
+                assert_eq!(saved_meta.ino(), original_inode);
+                assert_eq!(saved_meta.mode() & 0o7777, 0);
+            }
             crate::astra_fault::check(point).unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_quiesce_crash_recovery() {
+        if let Some(root) = std::env::var_os("FERNRUF_HOST_CHILD") {
+            let root = PathBuf::from(root);
+            let dir = root.join(".ssh");
+            let config = dir.join("config");
+            let original = read_config(&config).unwrap();
+            let staging = write_config_file(
+                &dir,
+                ".fernruf-config-",
+                b"fernruf",
+                original.mode | 0o600,
+                "config_write",
+            )
+            .unwrap();
+            let _ = exchange_config(&config, &staging, &original);
+            panic!("child was not killed");
+        }
+        for point in ["before-fchmod", "after-fchmod", "before-unlink", "after-unlink", "after-sync"] {
+            let f = Fixture::new();
+            let dir = f.0.join(".ssh");
+            let config = dir.join("config");
+            fs::write(&config, b"before").unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host_setup::tests::config_quiesce_crash_recovery",
+                    "--test-threads=1",
+                ])
+                .env("FERNRUF_HOST_CHILD", &f.0)
+                .env("FERNRUF_TEST_QUIESCE_CUT", point)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.signal(), Some(nix::libc::SIGKILL), "{point}: {output:?}");
+            assert_eq!(fs::read(&config).unwrap(), b"fernruf", "{point}");
+            assert_eq!(mode(&config), 0o640, "{point}");
+            let slots: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".fernruf-config-recovery-"))
+                .collect();
+            assert_eq!(slots.len(), 1, "{point}: {slots:?}");
+            let recovered = recover_config_modes_in(&dir).unwrap();
+            let slot = dir.join(&slots[0]);
+            match point {
+                "before-fchmod" => {
+                    assert_eq!(recovered, 0);
+                    assert_eq!(mode(&slot.join("config")), 0o640);
+                    assert_eq!(fs::read(slot.join("config")).unwrap(), b"before");
+                }
+                "after-fchmod" | "before-unlink" => {
+                    assert_eq!(recovered, 1);
+                    assert_eq!(mode(&slot.join("config")), 0o640, "{point}");
+                    assert_eq!(fs::read(slot.join("config")).unwrap(), b"before");
+                }
+                "after-unlink" | "after-sync" => {
+                    assert_eq!(recovered, 1);
+                    assert!(!slot.exists(), "{point}");
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(recover_config_modes_in(&dir).unwrap(), 0, "{point}: idempotent");
+        }
+    }
+
+    #[test]
+    fn config_comparison_requires_exact_eof() {
+        let dir=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path=dir.join("config");
+        let bytes=vec![b'a';1024*1024+1];
+        fs::write(&path,&bytes).unwrap();
+        assert!(config_matches(&fs::File::open(&path).unwrap(),&bytes).unwrap());
+        assert!(!config_matches(&fs::File::open(&path).unwrap(),&bytes[..1024*1024]).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

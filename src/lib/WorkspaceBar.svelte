@@ -78,7 +78,7 @@
     <p>{t('workspaces.deleteSessions')}</p>
     {#snippet footer()}
       <Button variant="unstyled" class="fr-btn-workspace" onclick={() => { editor = null; }}>{t('app.cancel')}</Button>
-      <Button variant="unstyled" class="fr-btn-workspace active" onclick={deleteSelected}>{t('workspaces.delete')}</Button>
+      <Button variant="unstyled" class="fr-btn-workspace fr-btn-danger" onclick={deleteSelected}>{t('workspaces.delete')}</Button>
     {/snippet}
   </Dialog>
 {:else if available && editor}
@@ -122,16 +122,12 @@
   }
   .workspace-bar { margin-bottom: 12px; }
   label { color: var(--muted-foreground); font-size: 12px; }
-  select, input {
-    font: inherit;
-    min-width: 0;
-    color: var(--text);
-    background: var(--surface);
-    border: 1px solid var(--line);
+  .workspace-bar select {
+    max-width: min(230px, 100%);
+    font-size: 12px;
     border-radius: 9px;
-    padding: 5px 8px;
+    padding: 5px 28px 5px 8px;
   }
-  .workspace-bar select { max-width: min(230px, 100%); }
   .dialog-field { display: flex; flex-direction: column; gap: 6px; }
   .storage-error { color: var(--error); margin: 0 0 12px; }
 </style>

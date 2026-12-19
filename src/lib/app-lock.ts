@@ -1,6 +1,7 @@
 export const lockTimeouts = [60, 300, 600, 900, 1800] as const;
 
 export type LockStatus = {
+  screen_ready?: boolean;
   configured: boolean;
   locked: boolean;
   lock_epoch: number;

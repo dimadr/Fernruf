@@ -300,7 +300,7 @@
   .node { margin-bottom: 2px; }
   .tools { display: none; gap: 2px; }
   .group:hover .tools { display: flex; }
-  .group .rename { flex: 1; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--ring); border-radius: 8px; padding: 2px 6px; min-width: 0; }
+  .group .rename { flex: 1; color: var(--text); background: var(--panel); border-color: var(--ring); border-radius: 8px; padding: 2px 6px; min-width: 0; }
   .children { display: flex; flex-direction: column; gap: 2px; }
 
   .group-form { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }

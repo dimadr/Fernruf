@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "version": "0.9.0",
+  "source_commit": "c5fb210044c01f2a34208ec1417c8ff528d649cd",
+  "base_appimage_size": 88644088,
+  "base_appimage_sha256": "f4070dabb6fce1ad4a566f59f6736f176a333b31946c4a1bfd7f405d4f78a207",
+  "runtime_size": 944632,
+  "runtime_sha256": "cd5f253098c4e0ca6ac29e047a20d3f42281721b75cc4269daea4d398b1304b3",
+  "app_binary_sha256": "3d9308add07bb05ad8b0e118e3fd3b28cf80018bc9268f7a88417acee66f1a14"
+}

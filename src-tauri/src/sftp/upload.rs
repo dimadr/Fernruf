@@ -72,11 +72,6 @@ fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
         security_framework::passwords::get_generic_password(SERVICE, id)?,
     ))
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
-fn load_key(_: &str) -> Result<Zeroizing<Vec<u8>>> {
-    Err("Recovery requires Keychain".into())
-}
-
 #[cfg(test)]
 fn forget_key(id: &str) -> Result<()> {
     crate::astra_fault::check("forget")?;
@@ -90,11 +85,34 @@ fn forget_key(id: &str) -> Result<()> {
     keys().lock().unwrap().remove(id);
     Ok(())
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(target_os = "linux", not(test)))]
+fn keep_key(id: &str, key: &[u8]) -> Result<()> {
+    crate::secrets_linux::create_exclusive(
+        SERVICE, id, key, "Fernruf SFTP recovery key",
+    ).map_err(|e| format!("Secret Service recovery key: {e}").into())
+}
+#[cfg(all(target_os = "linux", not(test)))]
+fn load_key(id: &str) -> Result<Zeroizing<Vec<u8>>> {
+    match crate::secrets_linux::lookup(SERVICE, id) {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => Err("Unknown recovery key".into()),
+        Err(e) => Err(format!("Secret Service recovery key: {e}").into()),
+    }
+}
+#[cfg(all(target_os = "linux", not(test)))]
+fn forget_key(id: &str) -> Result<()> {
+    crate::secrets_linux::delete_existing(SERVICE, id)
+        .map_err(|e| format!("Secret Service recovery key delete: {e}").into())
+}
+#[cfg(all(not(any(target_os = "macos", target_os = "linux")), not(test)))]
 fn keep_key(_: &str, _: &[u8]) -> Result<()> {
     Err("Недоступно защищённое хранилище ключа отката".into())
 }
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(not(any(target_os = "macos", target_os = "linux")), not(test)))]
+fn load_key(_: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Err("Recovery requires a supported secret store".into())
+}
+#[cfg(all(not(any(target_os = "macos", target_os = "linux")), not(test)))]
 fn forget_key(_: &str) -> Result<()> {
     Ok(())
 }
@@ -690,7 +708,7 @@ pub(super) async fn finalize(server: &Remote, parent: &str, job: &Job) -> Result
         }
     }
     if pending {
-        return Err("SFTP recovery pending. Check the destination and Keychain.".into());
+        return Err("SFTP recovery pending. Check the destination and secure storage.".into());
     }
     Ok(())
 }

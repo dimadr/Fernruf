@@ -12,12 +12,12 @@ SSH-Terminals, Live-Servermetriken, historische Diagramme und ein Zwei-Fenster-S
 
 | Plattform | Paket | Voraussetzungen | Prüfsummen & Hinweise |
 | --- | --- | --- | --- |
-| **macOS** | [DMG herunterladen](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Release Notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc) |
-| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc-windows/Fernruf_0.8.6_x64-portable.zip) | Windows 10/11 · x64 | [Release Notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc-windows) |
-| **Linux** | `.deb` · `AppImage` *(im Test)* | Desktop-Linux | Derzeit in der Testphase |
+| **macOS** | [DMG herunterladen](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Release Notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
+| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [Release Notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
+| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [Release Notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
 
 > [!NOTE]
-> **v0.8.6 RC** ist für macOS 13+ (Apple Silicon) und Windows 10/11 (x64) verfügbar. **Linux (`.deb` & `AppImage`)**-Pakete befinden sich derzeit im Test. Änderungen und Ergebnisse der nativen Abnahmetests finden sich in [CHANGELOG.md](CHANGELOG.md).
+> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
 
 ## Screenshot
 
@@ -71,6 +71,10 @@ SSH-Terminals, Live-Servermetriken, historische Diagramme und ein Zwei-Fenster-S
 > Das Monitoring hängt von den auf dem Remote-Host verfügbaren Befehlen ab. SFTP hat dokumentierte Implementierungsgrenzen; symbolische Links werden nicht als reguläre Dateien kopiert.
 
 ## Aktuelle Release-Highlights
+
+### v0.9.0
+
+Linux-Pakete für Debian 13 und Ubuntu 26.04 sowie aktualisierte deutsche Übersetzungen für alle drei Plattformen. Wähle **Deutsch** in den Einstellungen. Fernruf speichert die Auswahl auf diesem Gerät.
 
 ### v0.8.6 RC
 
@@ -153,9 +157,9 @@ SSH / SFTP          user-owned SFTP storage
 
 ### Plattform-Hinweise
 
-- **macOS:** Erfordert macOS 13+ auf Apple Silicon. Die v0.8.6-RC-DMG ist ad-hoc signiert, nicht notarisiert; Gatekeeper kann den ersten Start blockieren.
+- **macOS:** Erfordert macOS 13+ auf Apple Silicon. Die v0.9.0-DMG ist ad-hoc signiert, nicht notarisiert; Gatekeeper kann den ersten Start blockieren.
 - **Windows:** Erfordert Windows 10/11 x64. Nutze den NSIS-Installer oder entpacke die portable ZIP-Datei und starte `Fernruf.exe`. Beide Artefakte sind unsigniert. Die Windows-Quellen liegen im Branch [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux:** `.deb`- und `AppImage`-Pakete befinden sich derzeit im Test.
+- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
 
 > [!WARNING]
 > **SFTP-Ersetzungslimit:** Die vorhandene Remote-Datei darf nicht größer als `32 MiB` sein, und ihr Name ist während der Veröffentlichung kurzzeitig nicht verfügbar. Abgebrochene Übertragungen lassen sich auf dem ursprünglichen Mac mithilfe des gespeicherten Wiederherstellungsjournals und des Keychain-Schlüssels wiederherstellen. Details stehen in [SECURITY.md](SECURITY.md).
@@ -205,7 +209,7 @@ node --test tests/*.test.mjs
 | `0.8.4` | Aktuelle SSH-Profilauflösung, FR-013-Fix, sichereres SFTP-Überschreiben | Abgeschlossen |
 | `0.8.5 RC` | Transaktionale SSH-Dateiwiederherstellung, SFTP-Recovery, FSAL-1.0, erstes öffentliches macOS-ARM64-Release | Veröffentlicht |
 | **`0.8.6 RC`** | SFTP-Umbenennungssicherheit, Backup-/Sync-Zuverlässigkeit, App-Lock- & SSH-Lebenszyklus-Fixes (macOS ARM64, Windows x64) | **Veröffentlicht** |
-| **`0.9`** | **Linux-Unterstützung (`.deb` & `AppImage`)**, gemeinsame plattformübergreifende Wartung und GitHub Actions | **Im Test** |
+| **`0.9.0`** | macOS · Windows · Linux · Deutsch | **Veröffentlicht** |
 | `1.0` | Unabhängiges Sicherheitsaudit, Stabilisierung und erstes stabiles Cross-Platform-Release | Geplant |
 
 ## Support und Feedback

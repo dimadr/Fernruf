@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, appendFileSy
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
-test('astra_package_preflight', async () => {
+test('astra_package_preflight', { skip: process.platform !== 'darwin' && 'macOS packaging preflight' }, async () => {
   const tmp = mkdtempSync(join(tmpdir(),'astra-app-'));
   const app = join(tmp,'release/bundle/macos/Fernruf.app');
   const exe = join(app,'Contents/MacOS/fixture');

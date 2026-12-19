@@ -74,23 +74,44 @@ impl Request {
         let source = Directory::root(self.side, self.path.as_deref(), remote).await?;
         match self.action {
             Action::List => {
+                #[cfg(target_os = "linux")]
+                let (mut entries, listed_skipped) = match &source {
+                    Directory::Local { .. } => source.entries_display().await?,
+                    Directory::Remote { .. } => (source.entries().await?, 0),
+                };
+                #[cfg(not(target_os = "linux"))]
                 let mut entries = source.entries().await?;
-                let warning = match &source {
+                let mut warning = match &source {
                     Directory::Remote { path, server } => upload::finalize(server, path, job)
                         .await
                         .err()
                         .map(|e| e.to_string()),
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     Directory::Local { fd, .. } => {
                         let (changed, warning) = transfer::recover_local(fd, &entries)?;
                         if changed {
-                            entries = source.entries().await?;
+                            #[cfg(target_os = "linux")]
+                            {
+                                entries = source.entries().await?;
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                entries = source.entries().await?;
+                            }
                         }
                         warning
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     Directory::Local { .. } => None,
                 };
+                #[cfg(target_os = "linux")]
+                if listed_skipped > 0 {
+                    let skipped = format!("Пропущено имён не в UTF-8: {listed_skipped}");
+                    warning = Some(match warning {
+                        Some(old) => format!("{old}\n{skipped}"),
+                        None => skipped,
+                    });
+                }
                 return Ok(Some(Listing {
                     path: source.path().into(),
                     entries,
@@ -121,11 +142,11 @@ impl Request {
                         }
                         return Ok(None);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let pinned = if matches!(source, Directory::Local { .. })
                         && source.stat(&to).await?.is_some()
                     {
-                        Some(source.local_file(&to, false)?)
+                        Some(transfer::pin_destination(source.local_file(&to, false)?)?)
                     } else {
                         None
                     };
@@ -135,7 +156,7 @@ impl Request {
                     }
                     job.check()?;
                     if replace {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         if let (Directory::Local { fd, .. }, Some(pin)) = (&source, pinned) {
                             transfer::rename_checked(fd, &name, &to, pin)?;
                             return Ok(None);
@@ -296,6 +317,7 @@ async fn perform(command: Option<Command>, req: Request, job: &mut Job) -> Resul
 }
 
 struct Active {
+    epoch: u64,
     op: u32,
     stop: watch::Sender<bool>,
     answer: mpsc::Sender<(u32, bool)>,
@@ -359,27 +381,31 @@ pub enum Control {
     Answer { op: u32, ticket: u32, replace: bool },
 }
 #[tauri::command]
-pub fn sftp_control(id: u32, control: Control, state: State<'_, Manager>) {
-    let mut p = state.0.lock().unwrap();
-    if p.id != id {
+pub fn sftp_control(id: u32, control: Control, state: State<'_, Manager>,
+    lock: State<'_, crate::applock::AppLock>) {
+    control_panel(&state,&lock,id,control)
+}
+
+fn control_panel(state:&Manager,lock:&crate::applock::AppLock,id:u32,control:Control) {
+    // Match the lock order of admission. Only a live epoch may authorize a write.
+    if let Control::Answer {op,ticket,replace:true}=control {
+        let _=lock.with_unlocked_epoch(|epoch|{
+            let p=state.0.lock().unwrap();
+            if p.id==id {
+                if let Some(a)=p.active.as_ref().filter(|a|a.op==op && a.epoch==epoch){
+                    let _=a.answer.try_send((ticket,true));
+                }
+            }
+            Ok(())
+        });
         return;
     }
+    let mut p=state.0.lock().unwrap();
+    if p.id!=id {return}
     match control {
-        Control::Close => p.reset(),
-        Control::Cancel { op } => {
-            if let Some(a) = p.active.as_ref().filter(|a| a.op == op) {
-                a.stop.send_replace(true);
-            }
-        }
-        Control::Answer {
-            op,
-            ticket,
-            replace,
-        } => {
-            if let Some(a) = p.active.as_ref().filter(|a| a.op == op) {
-                let _ = a.answer.try_send((ticket, replace));
-            }
-        }
+        Control::Close=>p.reset(),
+        Control::Cancel{op}=>if let Some(a)=p.active.as_ref().filter(|a|a.op==op){a.stop.send_replace(true);},
+        Control::Answer{op,ticket,..}=>if let Some(a)=p.active.as_ref().filter(|a|a.op==op){let _=a.answer.try_send((ticket,false));}
     }
 }
 #[tauri::command]
@@ -392,8 +418,7 @@ pub async fn sftp_run(
     state: State<'_, Manager>,
     lock: State<'_, crate::applock::AppLock>,
 ) -> std::result::Result<Option<Listing>, String> {
-    lock.guard(std::time::Instant::now())?;
-    let (permit, host, stop, answers) = {
+    let (permit, host, stop, answers) = lock.with_unlocked_epoch(|epoch| {
         let mut p = state.0.lock().unwrap();
         let host = p
             .host
@@ -409,12 +434,13 @@ pub async fn sftp_run(
         let (tx, rx) = watch::channel(false);
         let (answer, answers) = mpsc::channel(1);
         p.active = Some(Active {
+            epoch,
             op,
             stop: tx,
             answer,
         });
-        (permit, host, rx, answers)
-    };
+        Ok((permit, host, rx, answers))
+    })?;
     use tauri::Manager as _;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string());
     let runtime = tokio::runtime::Handle::current();

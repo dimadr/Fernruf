@@ -17,6 +17,7 @@
   });
 
   let status = $state<LockStatus>();
+  const linux = $derived(status?.screen_ready !== undefined);
   let timeout = $state(300);
   let biometric = $state(false);
   let pin = $state('');
@@ -112,7 +113,7 @@
   <div class="head">
     <div>
       <h2>App Lock</h2>
-      <small>{t('applock.hint')}</small>
+      <small>{status ? t(linux ? 'applock.linuxHint' : 'applock.hint') : ''}</small>
     </div>
     <span class="badge" class:on={status?.configured}>
       {status?.configured ? t('app.on') : t('app.off')}
@@ -121,6 +122,9 @@
 
   {#if !status}
     <p class="empty">{t('app.loading')}</p>
+  {:else if status.screen_ready === false}
+    <p class="note">{t('applock.screenWait')}</p>
+    <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-applock" onclick={refresh}>{t('applock.screenCheck')}</Button>
   {:else if !status.configured}
     <div class="grid">
       <label>{t('applock.pin')}
@@ -136,18 +140,22 @@
           {#each lockTimeouts as seconds}{@const form = timeoutForm(seconds)}<option value={seconds}>{t(form.key, { n: form.n })}</option>{/each}
         </select>
       </label>
+      {#if !linux}
       <label class="check">
         <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
         {t('applock.touchUnlock')}
       </label>
+      {/if}
     </div>
-    {#if !status.biometric_available}
+    {#if linux}
+      <p class="note">{t('applock.linuxNote')}</p>
+    {:else if !status.biometric_available}
       <p class="note">{t('applock.touchUnavailable')}</p>
     {:else}
       <p class="note">{t('applock.note1')}</p>
     {/if}
     <div class="actions">
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !validPin(pin) || pin !== confirmation} onclick={setup}>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !validPin(pin) || pin !== confirmation} onclick={setup}>
         {busy ? t('app.saving') : t('applock.enable')}
       </Button>
     </div>
@@ -162,10 +170,12 @@
           {#each lockTimeouts as seconds}{@const form = timeoutForm(seconds)}<option value={seconds}>{t(form.key, { n: form.n })}</option>{/each}
         </select>
       </label>
+      {#if !linux}
       <label class="check">
         <input disabled={busy || !status.biometric_available} type="checkbox" bind:checked={biometric} />
         {t('applock.touchUnlock')}
       </label>
+      {/if}
       <label>{t('applock.newPin')}
         <input disabled={busy} type="password" inputmode="numeric" maxlength="6"
           autocomplete="new-password" bind:value={newPin} />
@@ -175,12 +185,12 @@
           autocomplete="new-password" bind:value={newConfirmation} />
       </label>
     </div>
-    <p class="note">{t('applock.note2')}</p>
+    <p class="note">{t(linux ? 'applock.linuxNote' : 'applock.note2')}</p>
     <div class="actions">
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !current || (!!newPin && (!validPin(newPin) || newPin !== newConfirmation))} onclick={update}>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-applock fr-btn-primary" disabled={busy || !current || (!!newPin && (!validPin(newPin) || newPin !== newConfirmation))} onclick={update}>
         {busy ? t('app.saving') : t('applock.saveChanges')}
       </Button>
-      <Button type="button" class="fr-btn fr-btn-controls fr-btn-applock" disabled={busy || !current} onclick={disable}>{t('applock.disable')}</Button>
+      <Button type="button" variant="unstyled" class="fr-btn fr-btn-controls fr-btn-applock" disabled={busy || !current} onclick={disable}>{t('applock.disable')}</Button>
     </div>
   {/if}
 
@@ -199,11 +209,6 @@
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
   label { display:flex; flex-direction:column; gap:5px; color:var(--muted-foreground); font-size:11px; }
   label.wide { grid-column:1/-1; }
-  input:not([type="checkbox"]), select {
-    font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line);
-    border-radius:12px; padding:7px 10px; min-width:0;
-  }
-  input:focus-visible { outline:1px solid var(--ring); outline-offset:1px; }
   .check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:12px; align-self:end; }
   .check input { accent-color:var(--ring); }
   .note { margin:14px 0 0; line-height:1.5; }
