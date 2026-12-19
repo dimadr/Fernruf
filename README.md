@@ -1,6 +1,6 @@
 # Fernruf
 
-**[Download Fernruf 0.8.6 RC (DMG)](https://github.com/dimadr/Fernruf/releases/download/v0.8.6-rc/Fernruf_0.8.6_aarch64.dmg)** · [Release notes and SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.8.6-rc)
+**[Fernruf 0.9.0 Release](CHANGELOG.md)** · Local macOS build · `Fernruf_0.9.0_aarch64.dmg`
 
 macOS 13+ · Apple Silicon (ARM64) · Free · FSAL-1.0
 
@@ -12,12 +12,12 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.8.6%20RC-477a68)
-![Status](https://img.shields.io/badge/status-pre--release-777777)
+![Version](https://img.shields.io/badge/version-0.9.0-477a68)
+![Status](https://img.shields.io/badge/status-Release-777777)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-> **v0.8.6 RC** — Apple Silicon (ARM64), macOS 13 or later. [Changes and native acceptance results](CHANGELOG.md).
+**macOS 13+ · Apple Silicon** — Select **Deutsch** in Settings. Fernruf remembers the choice on this Mac.
 
 ## Screenshot
 
@@ -144,7 +144,7 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-The macOS package requires macOS 13 or later on Apple Silicon. The v0.8.6 RC DMG is available for download. The APP is ad-hoc signed, not notarized, and Gatekeeper may block its first launch. Intel Mac, Windows and Linux packages are not provided in this release.
+Requires Apple Silicon and macOS 13 or later. The app is ad-hoc signed and has no Apple notarization. Gatekeeper may block the first launch.
 
 **SFTP replacement:** the existing remote file must be no larger than 32 MiB, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for prerequisites and recovery instructions.
 
@@ -193,7 +193,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.8.4 | Current SSH profile resolution, FR-013 fix, safer SFTP file replacement | Completed |
 | 0.8.5 RC | Transactional SSH file restoration, interrupted SFTP transfer recovery, security hardening, FSAL-1.0, first public macOS ARM64 release | Published |
 | **0.8.6 RC** | SFTP rename safety, backup and sync reliability, App Lock hardening, SSH process lifecycle fixes, macOS packaging verification | **Published** |
-| 0.9 | Cross-platform support for macOS, Windows and Linux, GitHub Actions | In progress |
+| **0.9.0 Release** | German interface · macOS, Windows and Linux | Built locally |
 | 1.0 | Independent security audit, stabilization and first stable cross-platform release | Planned |
 
 Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.

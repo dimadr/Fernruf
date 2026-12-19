@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0 Release · 2026-12-19 (UTC+3)
+
+- Completed German interface labels using the shared Fernruf 0.9.0 translations. Mac-specific prompts retain references to this Mac, Touch ID and Keychain.
+- Aligned the macOS version with Windows and Linux.
+
 ## 0.8.6 RC · 2026-12-12
 
 - SFTP now checks the identity of the destination before replacing it during a rename on supported OpenSSH servers. Interrupted transfers retain recovery information.
