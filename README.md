@@ -8,12 +8,20 @@ SSH terminals, live server metrics, historical charts and a dual-pane SFTP file 
 
 [Русский](README.ru.md) · [Security](SECURITY.md) · [Encrypted synchronization](SYNC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/dimadr/Fernruf/releases)
 
-![Version](https://img.shields.io/badge/version-0.9.0-477a68)
+![Version](https://img.shields.io/badge/version-0.9.1-477a68)
 ![Status](https://img.shields.io/badge/status-Release-777777)
 ![Platform](https://img.shields.io/badge/Windows-x64-555555)
 ![SSH](https://img.shields.io/badge/SSH-OpenSSH-477a68)
 
-**Fernruf 0.9.0 Release · Windows x64** — Select **Deutsch** in Settings. Fernruf remembers the choice on this computer.
+**[Fernruf 0.9.1](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · Windows 10/11 x64**
+
+Fernruf 0.9.1 keeps server cards 205 px tall on macOS, Windows and Linux. Buttons and CPU, RAM and disk bars stay aligned as metrics arrive.
+
+Auto sits beside the server address and Unlock beside the lock status. Hover over Password required for details. Long names and messages scroll within the card.
+
+![Fernruf server dashboard showing nine compact cards](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
+*English interface · AI-generated illustration with sample servers*
 
 ## Why Fernruf?
 
@@ -131,9 +139,11 @@ Competitor descriptions are based on their linked official documentation as of 2
 
 ## Installation and development
 
-Choose `Fernruf_0.9.0_x64-setup.exe` for installation or extract `Fernruf_0.9.0_x64-portable.zip` and run `Fernruf.exe`. Check the package against `SHA256SUMS`.
+[NSIS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [Fernruf.exe](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS)
 
-Both formats use Windows OpenSSH. See the [Windows instructions](docs/windows/openssh.md).
+The Windows binaries are unsigned. Verify the SHA-256 digest before running the installer or the portable app.
+
+All packages use Windows OpenSSH. See the [Windows instructions](docs/windows/openssh.md).
 
 Building requires Rust, Node.js/npm and the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/).
 
@@ -175,6 +185,7 @@ The bundle identifier `com.dimadr.sshmanager` and the Cargo crate name are retai
 | 0.8.2 | Security hardening across App Lock, SSH host-key confirmation, synchronization and backups | In progress |
 | 0.8.3 | Password authentication through system OpenSSH, classification and dialog for SSH errors, brand icon | Pending acceptance |
 | **0.9.0 Release** | macOS, Windows, Linux | German interface |
+| **0.9.1 Release** | macOS, Windows, Linux | Compact server cards |
 | 1.0 | Final independent security audit and release readiness | Planned |
 
 Offline backup/import is a separate, explicit operation; it does not change the automatic synchronization exclusion of SSH keys and credentials.

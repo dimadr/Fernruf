@@ -8,7 +8,15 @@ SSH-терминал, оперативный мониторинг серверо
 
 [English](README.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Релизы](https://github.com/dimadr/Fernruf/releases)
 
-**Fernruf 0.9.0 Release · Windows x64** — Выберите **Deutsch** в настройках. Fernruf запомнит язык на этом компьютере.
+**[Fernruf 0.9.1](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · Windows 10/11 x64**
+
+В Fernruf 0.9.1 высота карточек на macOS, Windows и Linux составляет 205 пикселей. Кнопки и шкалы CPU, RAM и диска остаются на своих местах при поступлении метрик.
+
+Переключатель «Авто» теперь рядом с адресом сервера, а кнопка разблокировки — рядом со статусом. Наведите указатель на «Требуется пароль», чтобы увидеть пояснение. Длинные имена и сообщения можно прокручивать внутри карточки.
+
+![Панель Fernruf с девятью компактными карточками серверов](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
+*Интерфейс на английском · Иллюстрация с демонстрационными серверами создана с помощью ИИ*
 
 ## Зачем Fernruf?
 
@@ -107,9 +115,11 @@ Rust + Tauri 2 — настольное приложение и backend; SvelteK
 
 ## Установка и сборка
 
-Для установки используйте `Fernruf_0.9.0_x64-setup.exe`. Для переносного запуска распакуйте `Fernruf_0.9.0_x64-portable.zip` и откройте `Fernruf.exe`. Сверьте контрольную сумму пакета с `SHA256SUMS`.
+[NSIS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [Fernruf.exe](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS)
 
-Оба варианта используют системный OpenSSH. См. [инструкции для Windows](docs/windows/openssh.md).
+Файлы Windows без цифровой подписи. Перед запуском установщика или переносимой версии сверьте SHA-256 с опубликованной суммой.
+
+Все варианты используют системный OpenSSH. См. [инструкции для Windows](docs/windows/openssh.md).
 
 Для сборки нужны Rust, Node.js/npm и [компоненты Tauri для Windows](https://v2.tauri.app/start/prerequisites/).
 
@@ -151,6 +161,7 @@ node --test tests/*.test.mjs
 | 0.8.2 | Усиление безопасности App Lock, подтверждения ключей SSH, синхронизации и резервных копий | В работе |
 | 0.8.3 | Парольная аутентификация через системный OpenSSH, классификация и диалог ошибок SSH, фирменная иконка | Ожидает приёмки |
 | **0.9.0 Release** | macOS, Windows, Linux | Немецкий интерфейс |
+| **0.9.1 Release** | macOS, Windows, Linux | Компактные карточки серверов |
 | 1.0 | Итоговый независимый аудит безопасности и подготовка релиза | План |
 
 Резервное копирование ключей остаётся отдельной явной операцией и не меняет запрет на передачу ключей при автоматической синхронизации.
@@ -163,6 +174,6 @@ Fernruf — бесплатное программное обеспечение �
 
 Перечень лицензий сторонних зависимостей: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
 
-Сайт проекта: [Fernruf](https://dimadr.github.io/fernruf-site/).
+Сайт проекта: [Fernruf](https://dimadr.github.io/fernruf-site/ru.html).
 
 Автор проекта: [dimadr](https://github.com/dimadr).
