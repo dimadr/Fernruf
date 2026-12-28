@@ -22,11 +22,11 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 
 ### Verify your download
 
-Download [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS) and compare the entry for your file with the local SHA-256 digest (run from the download directory and substitute your filename if needed):
+Download [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) and compare the entry for your file with the local SHA-256 digest (run from the download directory and substitute your filename if needed):
 
-- **macOS:** `shasum -a 256 Fernruf_0.9.0_aarch64.dmg`
-- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.0_x64-setup.exe`
-- **Linux:** `sha256sum Fernruf_0.9.0_amd64.AppImage`
+- **macOS:** `shasum -a 256 Fernruf_0.9.1_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.1_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.1_amd64.AppImage`
 
 ## Screenshot
 
