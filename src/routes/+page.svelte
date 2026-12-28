@@ -1309,21 +1309,32 @@ import { messages } from '../lib/i18n/messages';
 
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <article class:chosen={selected === host} data-host={host} oncontextmenu={e => openServerMenu(e, host)}>
-                <div class="card-title">
-                  <i class:ok={h.state === 'ok'} class:locked={h.state === 'locked'}
-                     class:failed={h.state === 'offline' || h.state === 'hostkey'}></i>
-                  <Button type="button" variant="unstyled" class="fr-btn-workspace host-title" title={t('card.historyOf', { host })}
-                    onclick={() => choose(host, paneView.history)}>{host}</Button>
-                  <span class="status">
-                    {h.state === 'ok' ? t('card.online') :
-                      h.state === 'locked' ? t('card.locked') :
-                      h.state === 'offline' ? t('card.offline') :
-                      h.state === 'hostkey' ? t('card.hostkey') :
-                      h.state === 'password' ? t('card.password') : t('card.unknown')}
-                  </span>
-                </div>
+                <div class="card-header">
+                  <div class="card-title">
+                    <i class:ok={h.state === 'ok'} class:locked={h.state === 'locked'}
+                       class:failed={h.state === 'offline' || h.state === 'hostkey'}></i>
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace host-title" title={t('card.historyOf', { host })}
+                      onclick={() => choose(host, paneView.history)}>{host}</Button>
+                    <span class="status" title={h.state === 'password' ? t('card.passwordHint') : undefined}>
+                      {h.state === 'ok' ? t('card.online') :
+                        h.state === 'locked' ? t('card.locked') :
+                        h.state === 'offline' ? t('card.offline') :
+                        h.state === 'hostkey' ? t('card.hostkey') :
+                        h.state === 'password' ? t('card.password') : t('card.unknown')}
+                    </span>
+                    <Button type="button" variant="unstyled" class={['fr-btn-workspace unlock', { concealed: !locked.has(host) }]}
+                      disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>{t('card.unlock')}</Button>
+                  </div>
 
-                <small class="hostname" title={hostDetails[host]?.hostname}>{hostDetails[host]?.hostname || t('card.opensshHost')}</small>
+                  <div class="host-info">
+                    <small class="hostname" title={hostDetails[host]?.hostname}>{hostDetails[host]?.hostname || t('card.opensshHost')}</small>
+                    <label class="auto">
+                      <input type="checkbox" role="switch" checked={enabled.has(host)}
+                        aria-label={t('card.autoLabel', { host })} onchange={() => toggleMonitoring(host)} />
+                      {t('card.auto')}
+                    </label>
+                  </div>
+                </div>
 
                 <div class="actions">
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.terminal)}>{t('card.terminal')}</Button>
@@ -1333,28 +1344,6 @@ import { messages } from '../lib/i18n/messages';
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => choose(host, paneView.sftp)}>{t('card.sftp')}</Button>
                   <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={!canUseTerminals} onclick={() => requestDeleteServer(host)}>{t('card.delete')}</Button>
                 </div>
-                <div class="monitor-controls">
-                  <label class="auto">
-                    <input type="checkbox" role="switch" checked={enabled.has(host)}
-                      aria-label={t('card.autoLabel', { host })} onchange={() => toggleMonitoring(host)} />
-                    {t('card.auto')}
-                  </label>
-                  <Button type="button" variant="unstyled" class={['fr-btn-workspace unlock', { concealed: !locked.has(host) }]}
-                    disabled={!locked.has(host) || h.busy} onclick={() => chooseKey(host)}>{t('card.unlock')}</Button>
-                  {#if paused.has(host) && enabled.has(host)}
-                    <Button type="button" variant="unstyled" class="fr-btn-workspace action"
-                      onclick={() => resumeMonitoring(host)}>{t('card.resumeMonitoring')}</Button>
-                  {/if}
-                </div>
-                {#if keyHost === host && locked.has(host)}
-                  <div class="actions">
-                    <select bind:value={key} aria-label={t('card.key')}>
-                      {#each keys as path}<option value={path}>{path}</option>{/each}
-                    </select>
-                    <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={h.busy} onclick={() => unlockKey(host)}>{t('card.addKey')}</Button>
-                    <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => keyHost = ''}>{t('app.cancel')}</Button>
-                  </div>
-                {/if}
 
                 {#each [t('card.cpu'), t('card.ram'), t('card.disk')] as label, index (label)}
                   {@const value = index === 0 ? h.metrics?.cpu : index === 1 ? h.metrics?.ram : h.metrics?.disk}
@@ -1368,15 +1357,34 @@ import { messages } from '../lib/i18n/messages';
                   </div>
                 {/each}
 
+                <div class="monitor-controls">
+                  {#if paused.has(host) && enabled.has(host)}
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace action"
+                      onclick={() => resumeMonitoring(host)}>{t('card.resumeMonitoring')}</Button>
+                  {/if}
+                </div>
+                {#if keyHost === host && locked.has(host)}
+                  <div class="key-actions">
+                    <select bind:value={key} aria-label={t('card.key')}>
+                      {#each keys as path}<option value={path}>{path}</option>{/each}
+                    </select>
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace action" disabled={h.busy} onclick={() => unlockKey(host)}>{t('card.addKey')}</Button>
+                    <Button type="button" variant="unstyled" class="fr-btn-workspace action" onclick={() => keyHost = ''}>{t('app.cancel')}</Button>
+                  </div>
+                {/if}
+
                 <div class="details">
-                  <p title={h.metrics?.os}>{h.metrics ? `${t('card.uptime', uptime(h.metrics.uptime))} · ${h.metrics.os}` : t('card.noMetrics')}</p>
-                  <p>{h.metrics ? t('card.load', { load: h.metrics.load }) : ''}</p>
-                  <p>{h.updated ? t('card.updated', { when: new Date(h.updated).toLocaleString() }) : ''}</p>
-                  <p title={h.message} class:error={h.state === 'offline' || h.state === 'hostkey'} class:auth={h.state === 'locked'}>
-                    {#if h.state === 'password'}{t('card.passwordHint')}
-                    {:else if h.reason}{t(('sshError.' + h.reason) as keyof typeof messages)}
-                    {:else}{h.message ? backend(h.message) : ''}{/if}
-                  </p>
+                  <div class="sample">
+                    <p title={h.metrics?.os}>{h.metrics ? `${t('card.uptime', uptime(h.metrics.uptime))} · ${h.metrics.os}` : t('card.noMetrics')}</p>
+                    <p>{h.metrics ? t('card.load', { load: h.metrics.load }) : ''}</p>
+                    <p>{h.updated ? t('card.updated', { when: new Date(h.updated).toLocaleString() }) : ''}</p>
+                  </div>
+                  {#if h.state !== 'password' && (h.reason || h.message)}
+                    <p title={h.message} class:error={h.state === 'offline' || h.state === 'hostkey'} class:auth={h.state === 'locked'}>
+                      {#if h.reason}{t(('sshError.' + h.reason) as keyof typeof messages)}
+                      {:else if h.message}{backend(h.message)}{/if}
+                    </p>
+                  {/if}
                 </div>
               </article>
             {/each}
@@ -1632,24 +1640,47 @@ import { messages } from '../lib/i18n/messages';
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
     align-content: start;
+    align-items: start;
     gap: 16px;
   }
 
   article {
-    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    height: 205px;
+    overflow: auto;
+    padding: 8px 14px;
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: 18px;
     min-width: 0;
   }
 
+  article > * { flex-shrink: 0; }
+  .card-header { height: 40px; overflow: auto; }
+
   article.chosen {
     border-color: var(--ring);
     box-shadow: 0 0 0 1px var(--ring);
   }
   article.chosen .status { color: var(--ring); font-weight: 600; }
-  .card-title { justify-content: flex-start; margin-bottom: 7px; }
-  .status { margin-left: auto; color: var(--muted-foreground); font-size: 10px; }
+  .card-title { justify-content: flex-start; gap: 6px; margin-bottom: 6px; }
+  .card-title :global(.unlock) {
+    flex-shrink: 0; max-width: 46%; padding: 2px 8px; line-height: 12px; overflow-wrap: anywhere;
+  }
+  .card-title :global(.concealed) { display: none; }
+  .card-title :global(.host-title) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 18px;
+  }
+  .status {
+    margin-left: auto; flex-shrink: 0; max-width: 48%; text-align: right;
+    color: var(--muted-foreground); font-size: 10px; overflow-wrap: anywhere;
+  }
+  .status[title] { cursor: help; text-decoration: underline dotted; text-underline-offset: 2px; }
+  .host-info { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
   i {
     width: 8px;
@@ -1662,17 +1693,31 @@ import { messages } from '../lib/i18n/messages';
   i.ok { background: var(--ring); }
   i.failed { background: var(--error); }
 
-  .actions { display: flex; gap: 7px; margin: 16px 0; }
+  .actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin: 6px 0;
+  }
+  article :global(.action) { padding: 3px 4px; line-height: 14px; overflow-wrap: anywhere; }
+  .actions :global(.action) { padding-inline: 1px; }
+  .monitor-controls, .key-actions {
+    display: flex; flex-wrap: wrap; column-gap: 6px;
+  }
+  .key-actions { margin-top: 6px; }
+  .monitor-controls :global(button), .key-actions > :global(button) { margin-top: 6px; }
+  .key-actions select { width: 100%; }
 
   .metric {
     display: grid;
     grid-template-columns: 35px 1fr 44px;
     align-items: center;
     gap: 12px;
-    margin: 13px 0;
+    line-height: 12px;
     font-size: 11px;
   }
 
+  .metric + .metric { margin-top: 2px; }
   .metric span { text-align: right; }
 
   progress {
@@ -1694,7 +1739,9 @@ import { messages } from '../lib/i18n/messages';
   .details {
     color: var(--muted-foreground);
     font-size: 11px;
-    margin-top: 20px;
+    margin-top: auto;
+    padding-top: 6px;
+    line-height: 13px;
     overflow-wrap: anywhere;
   }
 
@@ -1736,17 +1783,11 @@ import { messages } from '../lib/i18n/messages';
   i.locked { background: var(--warning); }
 
   .auth { color: var(--warning); }
-  .actions { flex-wrap: wrap; }
-  .hostname, .details p {
-    display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .details { display: grid; grid-template-rows: repeat(4, 1.5em); }
   .details p { margin: 0; }
-  .interval, .auto, .monitor-controls { display: flex; align-items: center; gap: 6px; }
+  .interval, .auto { display: flex; align-items: center; gap: 6px; }
   .interval, .auto { color: var(--muted-foreground); font-size: 11px; }
   .interval select { font-size: 11px; padding: 4px 8px; border-radius: 12px; }
-  .monitor-controls { justify-content: space-between; }
-  .auto { cursor: pointer; }
+  .auto { cursor: pointer; flex-shrink: 0; }
   .auto input {
     appearance: none; width: 26px; height: 16px; padding: 2px; margin: 0;
     border-radius: 12px; background: var(--track); cursor: pointer;
