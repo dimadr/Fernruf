@@ -4,24 +4,35 @@
 
 面向系统管理员、开发者和自托管爱好者的轻量级、本地优先 SSH 客户端与服务器管理应用。
 
-[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md) · [安全性](SECURITY.md) · [加密同步](SYNC.md) · [更新日志](CHANGELOG.md) · [网站](https://dimadr.github.io/fernruf-site/)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md) · [安全性](SECURITY.md) · [加密同步](SYNC.md) · [更新日志](CHANGELOG.md) · [网站](https://dimadr.github.io/fernruf-site/zh.html)
 
 在一个桌面应用中集成 SSH 终端、实时服务器指标、历史图表和双面板 SFTP 文件管理器。基于系统 **OpenSSH**，而非专有连接服务。
 
 ## 下载
 
-| 平台 | 安装包 | 系统要求 | 校验值与说明 |
+| 平台 | 安装包 | 系统要求 | 使用方式与校验 |
 | --- | --- | --- | --- |
-| **macOS** | [下载 DMG](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
-| **Windows** | [安装程序 (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
-| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [发行说明与 SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
+| **macOS** | [Fernruf_0.9.1_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | 打开映像并将 Fernruf 拖入“应用程序” · [发行说明](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Windows** | [安装程序 (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [便携版 ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [独立版 (`Fernruf.exe`)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) | Windows 10/11 · x64 | 运行 NSIS 安装程序、解压便携版 ZIP 或运行 `Fernruf.exe` · [发行说明](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.deb) | Debian 13 / Ubuntu 26.04 Desktop · x86-64 | `chmod +x` 后运行 AppImage 或执行 `sudo apt install ./Fernruf_0.9.1_amd64.deb` · [发行说明](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
 
 > [!NOTE]
-> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
+> **Fernruf 0.9.1 正式发布** · macOS · Windows · Linux · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS)。
+> Fernruf 使用系统 OpenSSH。macOS 应用采用 ad-hoc 签名且未经 Apple 公证；Windows 二进制文件未签名。**Linux 测试说明：** 休眠与唤醒过程中的 App Lock 行为仍需在物理 x86-64 硬件上验证。
+
+### 验证下载文件
+
+下载 [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS)，并在下载目录计算本地 SHA-256 校验值进行比对（如有需要请替换为对应文件名）：
+
+- **macOS:** `shasum -a 256 Fernruf_0.9.1_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.1_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.1_amd64.AppImage`
 
 ## 界面截图
 
-![macOS 上的 Fernruf 仪表板](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+![Fernruf 仪表板上的九张紧凑型服务器卡片](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
+*英文界面 · AI 生成的示意图，使用示例服务器*
 
 ## 目录
 
@@ -71,6 +82,12 @@
 > 监控功能取决于远程主机可用命令。SFTP 存在已记录的实现限制；符号链接不会作为普通文件复制。
 
 ## 近期版本亮点
+
+### [v0.9.1](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1)
+
+Fernruf 0.9.1 在 macOS、Windows 和 Linux 上将服务器卡片的高度统一为 205 像素。收到监控数据时，按钮和 CPU、内存、磁盘用量条的位置保持不变。
+
+“自动”开关位于服务器地址旁，“解锁”按钮位于状态旁。将鼠标悬停在“需要密码”上即可查看说明。可在卡片内滚动查看较长的名称和消息。
 
 ### v0.9.0
 
@@ -147,7 +164,7 @@ SSH / SFTP          user-owned SFTP storage
 
 | 项目 | 主要方式 | 主要特点 |
 | --- | --- | --- |
-| [**Fernruf**](https://dimadr.github.io/fernruf-site/) | 使用系统 OpenSSH 的本地桌面应用 | 集成监控、历史记录和双面板 SFTP；支持在用户自己的存储上进行可选加密同步 |
+| [**Fernruf**](https://dimadr.github.io/fernruf-site/zh.html) | 使用系统 OpenSSH 的本地桌面应用 | 集成监控、历史记录和双面板 SFTP；支持在用户自己的存储上进行可选加密同步 |
 | [Termius](https://www.termius.com/pricing) | 跨平台 SSH 客户端，含本地与订阅功能 | 主机管理、SSH/SFTP 及跨设备同步 |
 | [Tabby](https://tabby.sh/about/features) | 可扩展的跨平台终端 | SSH、本地 shell、串口连接、标签页、分屏和插件 |
 | [OmnySSH](https://github.com/timhartmann7/omnyssh) | 基于 Rust 的 GUI/TUI 服务器管理器 | 实时监控、SSH 终端、双面板 SFTP 和管理工具 |
@@ -157,9 +174,9 @@ SSH / SFTP          user-owned SFTP storage
 
 ### 平台说明
 
-- **macOS：** 需 Apple Silicon 与 macOS 13+。v0.9.0 DMG 采用 ad-hoc 签名，未公证，首次启动可能被 Gatekeeper 阻止。
-- **Windows：** 需 Windows 10/11 x64。可使用 NSIS 安装程序或便携版 ZIP（`Fernruf.exe`）。两者均未数字签名，源码见 [`windows-foundation` 分支](https://github.com/dimadr/Fernruf/tree/windows-foundation)。
-- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
+- **macOS:** `shasum -a 256 Fernruf_0.9.1_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.1_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.1_amd64.AppImage`
 
 > [!WARNING]
 > **SFTP 文件覆盖限制：** 现有远程文件不得超过 `32 MiB`，发布替换期间该文件名暂时不可用。中断的传输可通过恢复日志与钥匙串密钥在原始 Mac 上恢复。详见 [SECURITY.md](SECURITY.md)。
@@ -210,6 +227,7 @@ node --test tests/*.test.mjs
 | `0.8.5 RC` | SSH 文件事务式恢复、SFTP 恢复、FSAL-1.0、首个 macOS ARM64 公开版本 | 已发布 |
 | **`0.8.6 RC`** | SFTP 重命名安全性、备份/同步可靠性、App Lock 及 SSH 进程修复 (macOS ARM64, Windows x64) | **已发布** |
 | **`0.9.0`** | macOS · Windows · Linux · Deutsch | **已发布** |
+| **`0.9.1`** | 紧凑型服务器卡片 · macOS · Windows · Linux | **已发布** |
 | `1.0` | 独立安全审计、稳定性完善及首个跨平台稳定版本 | 已规划 |
 
 ## 支持与反馈
@@ -223,5 +241,5 @@ Fernruf 是依据 [Fernruf Source Available License 1.0 (FSAL-1.0)](LICENSE)（[
 项目目前处于预发行阶段，请保留独立备份并在关键基础设施中使用前做好评估。
 
 - **第三方依赖许可证：** [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)
-- **项目网站：** [dimadr.github.io/fernruf-site/](https://dimadr.github.io/fernruf-site/)
+- **项目网站：** [dimadr.github.io/fernruf-site/](https://dimadr.github.io/fernruf-site/zh.html)
 - **维护者：** [dimadr](https://github.com/dimadr)

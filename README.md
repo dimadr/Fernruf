@@ -10,18 +10,29 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 
 ## Downloads
 
-| Platform | Package | Requirements | Checksums & Notes |
+| Platform | Package | Requirements | How to use & Checksums |
 | --- | --- | --- | --- |
-| **macOS** | [Download DMG](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
-| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) | Windows 10/11 · x64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
-| **Linux** | [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) · [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) | Debian 13 / Ubuntu 26.04 · x86-64 | [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
+| **macOS** | [Fernruf_0.9.1_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | Open the image and drag Fernruf to Applications · [Release notes](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [Standalone (`Fernruf.exe`)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) | Windows 10/11 · x64 | Run the NSIS installer, extract the portable ZIP, or run `Fernruf.exe` · [Release notes](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.deb) | Debian 13 / Ubuntu 26.04 Desktop · x86-64 | `chmod +x` + run AppImage, or `sudo apt install ./Fernruf_0.9.1_amd64.deb` · [Release notes](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
 
 > [!NOTE]
-> **Fernruf 0.9.0 Release** · macOS · Windows · Linux · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS)
+> **Fernruf 0.9.1 Release** · macOS · Windows · Linux · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS).
+> Fernruf uses system OpenSSH. The macOS app is ad-hoc signed and not notarized by Apple; Windows binaries are unsigned. **Linux testing note:** App Lock behaviour across suspend and resume still needs verification on physical x86-64 hardware.
+
+### Verify your download
+
+Download [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) and compare the entry for your file with the local SHA-256 digest (run from the download directory and substitute your filename if needed):
+
+- **macOS:** `shasum -a 256 Fernruf_0.9.1_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.1_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.1_amd64.AppImage`
 
 ## Screenshot
 
-![Fernruf dashboard on macOS](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+![Fernruf server dashboard showing nine compact cards](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
+*English interface · AI-generated illustration with sample servers*
 
 ## Table of Contents
 
@@ -71,6 +82,12 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 > Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files.
 
 ## Recent Release Highlights
+
+### [v0.9.1](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1)
+
+Fernruf 0.9.1 keeps server cards 205 px tall on macOS, Windows and Linux. Buttons and CPU, RAM and disk bars stay aligned as metrics arrive.
+
+Auto sits beside the server address and Unlock beside the lock status. Hover over Password required for details. Long names and messages scroll within the card.
 
 ### v0.9.0
 
@@ -157,9 +174,9 @@ Public positioning summary based on linked official documentation as of `2026-12
 
 ### Platform Notes
 
-- **macOS:** Requires macOS 13+ on Apple Silicon. The v0.9.0 DMG is ad-hoc signed, not notarized; Gatekeeper may block first launch.
-- **Windows:** Requires Windows 10/11 x64. Use the NSIS installer or extract the portable ZIP and run `Fernruf.exe`. Both artifacts are unsigned. Windows sources live in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux** · Debian 13 / Ubuntu 26.04 (x86-64) · DEB / AppImage · [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port)
+- **macOS:** `shasum -a 256 Fernruf_0.9.1_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.1_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.1_amd64.AppImage`
 
 > [!WARNING]
 > **SFTP replacement limit:** The existing remote file must be no larger than `32 MiB`, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for details.
@@ -210,6 +227,7 @@ node --test tests/*.test.mjs
 | `0.8.5 RC` | Transactional SSH file restore, SFTP recovery, FSAL-1.0, first public macOS ARM64 release | Published |
 | **`0.8.6 RC`** | SFTP rename safety, backup/sync reliability, App Lock & SSH lifecycle fixes (macOS ARM64, Windows x64) | **Published** |
 | **`0.9.0`** | macOS · Windows · Linux · Deutsch | **Released** |
+| **`0.9.1`** | Compact server cards · macOS · Windows · Linux | **Released** |
 | `1.0` | Independent security audit, stabilization, and first stable cross-platform release | Planned |
 
 ## Support and Feedback
