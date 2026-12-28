@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 · 2026-12-28 (UTC+3)
+
+- Server cards now stay 205 px tall. The six actions and CPU, RAM and disk bars line up across cards, even when metrics are unavailable.
+- Auto sits beside the address and Unlock beside the lock status. Hover over Password required for details. Long names and messages scroll within the card.
+
 ## 0.9.0 Release · 2026-12-19 (UTC+3)
 
 - Completed German interface labels and adapted SSH host verification, PIN and Credential Manager messages for Windows.
