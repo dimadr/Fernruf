@@ -12,9 +12,9 @@ SSH terminals, live server metrics, historical charts, and a dual-pane SFTP file
 
 | Platform | Package | Requirements | How to use & Checksums |
 | --- | --- | --- | --- |
-| **macOS** | [Fernruf_0.9.1_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | Open the image and drag Fernruf to Applications · [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) |
-| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [Standalone (`Fernruf.exe`)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) | Windows 10/11 · x64 | Run the NSIS installer, extract the portable ZIP, or run `Fernruf.exe` · [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1 (https://github.com/dimadr/Fernruf/releases/tag/v0.9.1)) |
-| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.deb) | Debian 13.8 / Ubuntu 26.04.1 · x86-64 | `chmod +x` + run AppImage, or `sudo apt install ./Fernruf_0.9.1_amd64.deb` · [Release notes & SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) |
+| **macOS** | [Fernruf_0.9.1_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | Open the image and drag Fernruf to Applications · [Release notes](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Windows** | [Installer (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [Standalone (`Fernruf.exe`)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) | Windows 10/11 · x64 | Run the NSIS installer, extract the portable ZIP, or run `Fernruf.exe` · [Release notes](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.deb) | Debian 13 / Ubuntu 26.04 Desktop · x86-64 | `chmod +x` + run AppImage, or `sudo apt install ./Fernruf_0.9.1_amd64.deb` · [Release notes](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
 
 > [!NOTE]
 > **Fernruf 0.9.1 Release** · macOS · Windows · Linux · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS).
@@ -30,7 +30,9 @@ Download [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1
 
 ## Screenshot
 
-![Fernruf dashboard (screenshot on macOS; identical interface and features on macOS, Windows, and Linux)](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+![Fernruf server dashboard showing nine compact cards](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
+*English interface · AI-generated illustration with sample servers*
 
 ## Table of Contents
 
@@ -80,6 +82,12 @@ Download [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1
 > Monitoring depends on the commands available on the remote host. SFTP has documented implementation limits; symbolic links are not copied as ordinary files.
 
 ## Recent Release Highlights
+
+### [v0.9.1](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1)
+
+Fernruf 0.9.1 keeps server cards 205 px tall on macOS, Windows and Linux. Buttons and CPU, RAM and disk bars stay aligned as metrics arrive.
+
+Auto sits beside the server address and Unlock beside the lock status. Hover over Password required for details. Long names and messages scroll within the card.
 
 ### v0.9.0
 
@@ -170,9 +178,9 @@ Public positioning summary based on linked official documentation as of `2026-12
 
 All three platforms provide the same core Fernruf features and use the system OpenSSH client:
 
-- **macOS:** Requires macOS 13+ on Apple Silicon (ARM64). Open `Fernruf_0.9.0_aarch64.dmg` and drag Fernruf to Applications. The DMG is ad-hoc signed, not notarized by Apple; Gatekeeper may warn on first launch.
-- **Windows:** Requires Windows 10/11 x64. Use the NSIS installer (`Fernruf_0.9.0_x64-setup.exe`), extract the portable ZIP (`Fernruf_0.9.0_x64-portable.zip`), or run standalone `Fernruf.exe` (the same executable as in the ZIP). Windows binaries are unsigned; SmartScreen may warn on first launch. Windows sources live in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux:** Targets Debian 13 / Ubuntu 26.04 (x86-64). Install `Fernruf_0.9.0_amd64.deb` via `sudo apt install ./Fernruf_0.9.0_amd64.deb`, or run `chmod +x Fernruf_0.9.0_amd64.AppImage && ./Fernruf_0.9.0_amd64.AppImage`. App Lock behaviour across suspend and resume still needs verification on physical x86-64 hardware. Linux sources live in the [`linux-port` branch](https://github.com/dimadr/Fernruf/tree/linux-port).
+- **macOS:** Requires macOS 13+ on Apple Silicon (ARM64). Open `Fernruf_0.9.1_aarch64.dmg` and drag Fernruf to Applications. The app has an ad hoc signature and has not been notarized by Apple. Gatekeeper may warn on first launch.
+- **Windows:** Requires Windows 10/11 x64. Use the NSIS installer (`Fernruf_0.9.1_x64-setup.exe`), extract the portable ZIP (`Fernruf_0.9.1_x64-portable.zip`), or run standalone `Fernruf.exe` (the same executable as in the ZIP). Windows binaries are unsigned; SmartScreen may warn on first launch. Windows sources live in the [`windows-foundation` branch](https://github.com/dimadr/Fernruf/tree/windows-foundation).
+- **Linux:** Targets Debian 13 / Ubuntu 26.04 Desktop (x86-64). Install `Fernruf_0.9.1_amd64.deb` via `sudo apt install ./Fernruf_0.9.1_amd64.deb`, or run `chmod +x Fernruf_0.9.1_amd64.AppImage && ./Fernruf_0.9.1_amd64.AppImage`. App Lock behaviour across suspend and resume still needs verification on physical x86-64 hardware. Linux sources live in the [`linux-port` branch](https://github.com/dimadr/Fernruf/tree/linux-port).
 
 > [!WARNING]
 > **SFTP replacement limit:** The existing remote file must be no larger than `32 MiB`, and its name is temporarily unavailable during publication. Interrupted transfers can be recovered on the originating Mac using the retained recovery journal and Keychain key. See [SECURITY.md](SECURITY.md) for details.
@@ -223,6 +231,7 @@ node --test tests/*.test.mjs
 | `0.8.5 RC` | Transactional SSH file restore, SFTP recovery, FSAL-1.0, first public macOS ARM64 release | Published |
 | **`0.8.6 RC`** | SFTP rename safety, backup/sync reliability, App Lock & SSH lifecycle fixes (macOS ARM64, Windows x64) | Published |
 | **`0.9.0`** | **macOS · Windows · Linux · Deutsch** (cross-platform feature & release parity) | **Released** |
+| **`0.9.1`** | Compact server cards · macOS · Windows · Linux | **Released** |
 | `1.0` | Independent security audit, stabilization, and first stable cross-platform release | Planned |
 
 ## Support and Feedback

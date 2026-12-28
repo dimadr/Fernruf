@@ -4,7 +4,7 @@
 
 Легковесный локальный SSH-клиент и инструмент управления серверами для системных администраторов, разработчиков и любителей self-hosting.
 
-[English](README.md) · [Deutsch](README.de.md) · [简体中文](README.zh-CN.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Сайт](https://dimadr.github.io/fernruf-site/)
+[English](README.md) · [Deutsch](README.de.md) · [简体中文](README.zh-CN.md) · [Безопасность](SECURITY.md) · [Синхронизация](SYNC.md) · [Журнал изменений](CHANGELOG.md) · [Сайт](https://dimadr.github.io/fernruf-site/ru.html)
 
 SSH-терминал, оперативный мониторинг серверов, история метрик и двухпанельный SFTP-файловый менеджер в одном настольном приложении. В основе — системный **OpenSSH**, а не проприетарный сервис подключения. Все основные возможности одинаковы на **macOS**, **Windows** и **Linux**.
 
@@ -12,25 +12,27 @@ SSH-терминал, оперативный мониторинг серверо
 
 | Платформа | Пакет | Требования | Использование и контрольные суммы |
 | --- | --- | --- | --- |
-| **macOS** | [Fernruf_0.9.0_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/Fernruf_0.9.0_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | Откройте образ и перетащите Fernruf в «Программы» · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0) |
-| **Windows** | [Установщик (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf_0.9.0_x64-portable.zip) · [Отдельный `Fernruf.exe`](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-windows/Fernruf.exe) | Windows 10/11 · x64 | Запустите установщик NSIS, распакуйте ZIP или запустите `Fernruf.exe` · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-windows) |
-| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.0-linux/Fernruf_0.9.0_amd64.deb) | Debian 13 / Ubuntu 26.04 · x86-64 | `chmod +x` и запуск AppImage или `sudo apt install ./Fernruf_0.9.0_amd64.deb` · [Описание релиза и SHA-256](https://github.com/dimadr/Fernruf/releases/tag/v0.9.0-linux) |
+| **macOS** | [Fernruf_0.9.1_aarch64.dmg](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_aarch64.dmg) | macOS 13+ · Apple Silicon (ARM64) | Откройте образ и перетащите Fernruf в «Программы» · [Описание релиза](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Windows** | [Установщик (.exe)](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-setup.exe) · [Portable ZIP](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_x64-portable.zip) · [Отдельный `Fernruf.exe`](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf.exe) | Windows 10/11 · x64 | Запустите установщик NSIS, распакуйте ZIP или запустите `Fernruf.exe` · [Описание релиза](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
+| **Linux** | [AppImage](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.AppImage) · [DEB](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/Fernruf_0.9.1_amd64.deb) | Debian 13 / Ubuntu 26.04 Desktop · x86-64 | `chmod +x` и запуск AppImage или `sudo apt install ./Fernruf_0.9.1_amd64.deb` · [Описание релиза](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1) · [SHA-256](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) |
 
 > [!NOTE]
-> **Релиз Fernruf 0.9.0** · macOS · Windows · Linux · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS).
+> **Релиз Fernruf 0.9.1** · macOS · Windows · Linux · [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS).
 > Fernruf использует системный OpenSSH. Приложение для macOS имеет ad-hoc подпись и не нотариализовано Apple; бинарные файлы Windows не подписаны. **Примечание по тестированию Linux:** поведение App Lock при переходе в сон и выходе из него ещё требует проверки на физическом x86-64.
 
 ### Проверка загрузки
 
-Скачайте [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.0/SHA256SUMS) и сравните запись для вашего файла с локально вычисленной суммой SHA-256 (выполните команду в каталоге загрузки и при необходимости подставьте имя файла):
+Скачайте [SHA256SUMS](https://github.com/dimadr/Fernruf/releases/download/v0.9.1/SHA256SUMS) и сравните запись для вашего файла с локально вычисленной суммой SHA-256 (выполните команду в каталоге загрузки и при необходимости подставьте имя файла):
 
-- **macOS:** `shasum -a 256 Fernruf_0.9.0_aarch64.dmg`
-- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.0_x64-setup.exe`
-- **Linux:** `sha256sum Fernruf_0.9.0_amd64.AppImage`
+- **macOS:** `shasum -a 256 Fernruf_0.9.1_aarch64.dmg`
+- **Windows PowerShell:** `Get-FileHash -Algorithm SHA256 .\Fernruf_0.9.1_x64-setup.exe`
+- **Linux:** `sha256sum Fernruf_0.9.1_amd64.AppImage`
 
 ## Интерфейс
 
-![Интерфейс Fernruf (скриншот на macOS; интерфейс и функции одинаковы на macOS, Windows и Linux)](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+![Панель Fernruf с девятью компактными карточками серверов](https://raw.githubusercontent.com/dimadr/fernruf-site/main/assets/dashboard.webp)
+
+*Интерфейс на английском · Иллюстрация с демонстрационными серверами создана с помощью ИИ*
 
 ## Содержание
 
@@ -80,6 +82,12 @@ SSH-терминал, оперативный мониторинг серверо
 > Мониторинг зависит от доступных на удалённом хосте команд. SFTP имеет ограничения реализации; символические ссылки не копируются как обычные файлы.
 
 ## Изменения в последних релизах
+
+### [v0.9.1](https://github.com/dimadr/Fernruf/releases/tag/v0.9.1)
+
+В Fernruf 0.9.1 высота карточек на macOS, Windows и Linux составляет 205 пикселей. Кнопки и шкалы CPU, RAM и диска остаются на своих местах при поступлении метрик.
+
+Переключатель «Авто» теперь рядом с адресом сервера, а кнопка разблокировки — рядом со статусом. Наведите указатель на «Требуется пароль», чтобы увидеть пояснение. Длинные имена и сообщения можно прокручивать внутри карточки.
 
 ### v0.9.0
 
@@ -158,7 +166,7 @@ SSH / SFTP          user-owned SFTP storage
 
 | Проект | Подход | Сильные стороны |
 | --- | --- | --- |
-| [**Fernruf**](https://dimadr.github.io/fernruf-site/) | Локальное приложение на системном OpenSSH | Мониторинг с историей, двухпанельный SFTP, необязательная синхронизация на своём сервере |
+| [**Fernruf**](https://dimadr.github.io/fernruf-site/ru.html) | Локальное приложение на системном OpenSSH | Мониторинг с историей, двухпанельный SFTP, необязательная синхронизация на своём сервере |
 | [Termius](https://www.termius.com/pricing) | Кроссплатформенный SSH-клиент с бесплатными и подписочными функциями | Организация хостов, SSH/SFTP, синхронизация на соответствующих тарифах |
 | [Tabby](https://tabby.sh/about/features) | Расширяемый терминал | SSH, локальные оболочки, serial, вкладки, разделение панелей, плагины |
 | [OmnySSH](https://github.com/timhartmann7/omnyssh) | Менеджер серверов на Rust с GUI и TUI | Мониторинг, SSH, двухпанельный SFTP, инструменты администрирования |
@@ -170,9 +178,9 @@ SSH / SFTP          user-owned SFTP storage
 
 Все три платформы предлагают одинаковый основной функционал Fernruf и используют системный клиент OpenSSH:
 
-- **macOS:** требуется macOS 13+ на Apple Silicon (ARM64). Откройте `Fernruf_0.9.0_aarch64.dmg` и перетащите Fernruf в «Программы». DMG имеет ad-hoc подпись и не нотариализован Apple; Gatekeeper может блокировать первый запуск.
-- **Windows:** требуется Windows 10/11 x64. Используйте установщик NSIS (`Fernruf_0.9.0_x64-setup.exe`), распакуйте portable ZIP (`Fernruf_0.9.0_x64-portable.zip`) или запустите отдельный `Fernruf.exe` (тот же файл, что и в архиве). Бинарные файлы не подписаны; SmartScreen может показать предупреждение. Исходный код Windows — в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
-- **Linux:** целевые системы — Debian 13 / Ubuntu 26.04 (x86-64). Установите `Fernruf_0.9.0_amd64.deb` командой `sudo apt install ./Fernruf_0.9.0_amd64.deb` или запустите AppImage (`chmod +x Fernruf_0.9.0_amd64.AppImage && ./Fernruf_0.9.0_amd64.AppImage`). Работа App Lock при переходе в сон и выходе из него ещё требует проверки на физическом оборудовании x86-64. Исходный код Linux — в ветке [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port).
+- **macOS:** требуется macOS 13+ на Apple Silicon (ARM64). Откройте `Fernruf_0.9.1_aarch64.dmg` и перетащите Fernruf в «Программы». У приложения подпись ad hoc без нотариального заверения Apple. Gatekeeper может блокировать первый запуск.
+- **Windows:** требуется Windows 10/11 x64. Используйте установщик NSIS (`Fernruf_0.9.1_x64-setup.exe`), распакуйте portable ZIP (`Fernruf_0.9.1_x64-portable.zip`) или запустите отдельный `Fernruf.exe` (тот же файл, что и в архиве). Бинарные файлы не подписаны; SmartScreen может показать предупреждение. Исходный код Windows — в ветке [`windows-foundation`](https://github.com/dimadr/Fernruf/tree/windows-foundation).
+- **Linux:** целевые системы — Debian 13 / Ubuntu 26.04 Desktop (x86-64). Установите `Fernruf_0.9.1_amd64.deb` командой `sudo apt install ./Fernruf_0.9.1_amd64.deb` или запустите AppImage (`chmod +x Fernruf_0.9.1_amd64.AppImage && ./Fernruf_0.9.1_amd64.AppImage`). Работа App Lock при переходе в сон и выходе из него ещё требует проверки на физическом оборудовании x86-64. Исходный код Linux — в ветке [`linux-port`](https://github.com/dimadr/Fernruf/tree/linux-port).
 
 > [!WARNING]
 > **Ограничение перезаписи SFTP:** размер существующего удалённого файла — не более `32 MiB`; имя назначения временно недоступно при публикации. Прерванную передачу можно восстановить на исходном Mac с помощью журнала восстановления и ключа Keychain. Подробности — в [SECURITY.md](SECURITY.md).
@@ -223,6 +231,7 @@ node --test tests/*.test.mjs
 | `0.8.5 RC` | Транзакционное восстановление SSH-файлов, восстановление SFTP, FSAL-1.0, первый публичный релиз macOS ARM64 | Опубликовано |
 | **`0.8.6 RC`** | Безопасное переименование SFTP, надёжность бэкапов и синка, App Lock и жизненный цикл SSH (macOS ARM64, Windows x64) | Опубликовано |
 | **`0.9.0`** | **macOS · Windows · Linux · Deutsch** (единый функционал и версия на всех платформах) | **Выпущено** |
+| **`0.9.1`** | Компактные карточки серверов · macOS · Windows · Linux | **Выпущено** |
 | `1.0` | Независимый аудит безопасности, стабилизация и первый стабильный кроссплатформенный релиз | План |
 
 ## Поддержка и обратная связь
@@ -236,5 +245,5 @@ Fernruf — бесплатное программное обеспечение �
 Проект находится на стадии предварительного релиза. Храните независимые резервные копии и оценивайте пригодность перед использованием на критичной инфраструктуре.
 
 - **Лицензии сторонних зависимостей:** [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)
-- **Сайт проекта:** [dimadr.github.io/fernruf-site/](https://dimadr.github.io/fernruf-site/)
+- **Сайт проекта:** [dimadr.github.io/fernruf-site/](https://dimadr.github.io/fernruf-site/ru.html)
 - **Автор проекта:** [dimadr](https://github.com/dimadr)
